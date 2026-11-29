@@ -408,8 +408,13 @@ onMounted(() => void loadClasses())
         description="Daftar siswa terdaftar dalam penugasan (Mode Baca)."
       >
         <template #actions>
-          <RouterLink class="st-btnlink" to="/app/sessions">Lihat Sesi Terkait</RouterLink>
-          <RouterLink class="st-btnlink" to="/app/reports">Rekap Kehadiran Kelas</RouterLink>
+          <RouterLink class="st-btnlink" to="/app/sessions">Buka Sesi Presensi</RouterLink>
+          <RouterLink
+            class="st-btnlink"
+            :to="{ path: '/app/reports', query: { class_id: activeClassId } }"
+          >
+            Rekap Kehadiran Kelas
+          </RouterLink>
         </template>
       </UiPageHeader>
 
@@ -443,7 +448,7 @@ onMounted(() => void loadClasses())
             aria-label="Cari siswa"
           />
           <UiSelect v-model="statusFilter" aria-label="Filter status">
-            <option value="">Semua Anggota Aktif</option>
+            <option value="">Semua Status</option>
             <option value="active">Aktif</option>
             <option value="inactive">Nonaktif</option>
           </UiSelect>

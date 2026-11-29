@@ -240,6 +240,36 @@ describe('master data view (Stitch B02)', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['students', 'Cari siswa', api.listStudents],
+    ['classes', 'Cari kelas', api.listClasses],
+  ] as const)('mereset pencarian tanpa filter lain pada %s', async (tab, label, apiList) => {
+    const { wrapper } = await mountAt(`/app/master-data/${tab}`)
+    const input = wrapper.get<HTMLInputElement>(`input[aria-label="${label}"]`)
+    const findReset = () =>
+      wrapper.findAll('button').find((button) => button.text().trim() === 'Reset')
+    expect(findReset()).toBeUndefined()
+
+    await input.setValue('  data tidak ditemukan  ')
+    await wrapper.get('form[role="search"]').trigger('submit')
+    await flushPromises()
+    expect(apiList).toHaveBeenLastCalledWith(
+      expect.objectContaining({ search: 'data tidak ditemukan', offset: 0 }),
+    )
+
+    // Clearing the draft with the native search-field X does not clear the applied query.
+    await input.setValue('')
+    expect(findReset()).toBeDefined()
+    await findReset()!.trigger('click')
+    await flushPromises()
+    expect(input.element.value).toBe('')
+    expect(apiList).toHaveBeenLastCalledWith(
+      expect.objectContaining({ search: undefined, offset: 0 }),
+    )
+    expect(findReset()).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('menampilkan tingkat tersimpan dan mengirim perubahan tingkat kelas', async () => {
     const { wrapper } = await mountAt('/app/master-data/classes')
     await wrapper

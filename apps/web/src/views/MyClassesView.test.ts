@@ -31,7 +31,7 @@ const detail = {
   ...kelas,
   students: [
     { id: 's-1', student_number: '2401', full_name: 'Raka Pratama', is_active: true },
-    { id: 's-2', student_number: '2402', full_name: 'Sinta Aulia', is_active: true },
+    { id: 's-2', student_number: '2402', full_name: 'Sinta Aulia', is_active: false },
   ],
 }
 
@@ -40,6 +40,8 @@ function testRouter() {
     history: createMemoryHistory(),
     routes: [
       { path: '/app/my-classes', name: 'my-classes', component: { template: '<div />' } },
+      { path: '/app/sessions', component: { template: '<div />' } },
+      { path: '/app/reports', component: { template: '<div />' } },
       {
         path: '/app/my-classes/:classId',
         name: 'my-class-detail',
@@ -125,6 +127,18 @@ describe('my classes view (Stitch B02-07/08)', () => {
     expect(wrapper.text()).toContain('Raka Pratama')
     expect(wrapper.text()).toContain('Terdaftar Aktif')
     expect(wrapper.text()).toContain('Mode Baca')
+    const links = wrapper.findAll('a')
+    expect(links.find((link) => link.text() === 'Buka Sesi Presensi')?.attributes('href')).toBe(
+      '/app/sessions',
+    )
+    expect(links.find((link) => link.text() === 'Rekap Kehadiran Kelas')?.attributes('href')).toBe(
+      '/app/reports?class_id=class-1',
+    )
+    const status = wrapper.get<HTMLSelectElement>('select[aria-label="Filter status"]')
+    expect(status.element.selectedOptions[0]?.textContent).toBe('Semua Status')
+    expect(wrapper.text()).toContain('Sinta Aulia')
+    await status.setValue('active')
+    expect(wrapper.text()).not.toContain('Sinta Aulia')
     wrapper.unmount()
   })
 })

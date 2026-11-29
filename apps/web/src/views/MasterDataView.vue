@@ -199,6 +199,9 @@ const studentClassOptions = computed(() => {
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const activeFilterCount = computed(() => (classFilter.value ? 1 : 0) + (statusFilter.value ? 1 : 0))
+const canResetList = computed(() =>
+  Boolean(searchText.value.trim() || search.value || activeFilterCount.value),
+)
 
 function formatError(error: unknown): string {
   if (error instanceof ApiError) {
@@ -887,13 +890,21 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         <span v-if="activeFilterCount > 0" class="st-chip"
           >Filter Aktif: {{ activeFilterCount }} Kategori</span
         >
-        <UiButton v-if="activeFilterCount > 0" variant="text" size="sm" @click="resetFilters"
+        <UiButton v-if="canResetList" variant="text" size="sm" @click="resetFilters"
           >Reset</UiButton
         >
       </form>
 
       <div class="st-card">
-        <UiDataTable caption="Daftar siswa" :busy="isLoading">
+        <UiDataTable
+          caption="Daftar siswa"
+          :busy="isLoading"
+          :mobile-scroll-hint="
+            !isLoading && rows.length
+              ? 'Geser tabel ke samping untuk melihat semua kolom dan tindakan.'
+              : undefined
+          "
+        >
           <thead>
             <tr>
               <th scope="col">Nomor Siswa</th>
@@ -996,10 +1007,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         />
         <UiButton variant="secondary" type="submit">Cari</UiButton>
         <span class="st-toolbar__spacer" />
-        <span v-if="activeFilterCount > 0" class="st-chip"
-          >Filter Aktif: {{ activeFilterCount }} Kategori</span
-        >
-        <UiButton v-if="activeFilterCount > 0" variant="text" size="sm" @click="resetFilters"
+        <UiButton v-if="canResetList" variant="text" size="sm" @click="resetFilters"
           >Reset</UiButton
         >
       </form>

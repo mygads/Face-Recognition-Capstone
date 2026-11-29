@@ -90,6 +90,10 @@ const grantGroups = (permList: string[]): { group: string; perms: string[] }[] =
 const allOperationalSelected = (permList: string[]): boolean =>
   permList.length > 0 && permList.every((p) => grants.value.extra_permissions.includes(p))
 
+const partlyOperationalSelected = (permList: string[]): boolean =>
+  !allOperationalSelected(permList) &&
+  permList.some((p) => grants.value.extra_permissions.includes(p))
+
 type ManagedRole = 'ADMIN' | 'TEACHER' | 'LABORANT'
 const managedRole = (detail: AccountDetail | null): ManagedRole => {
   if (!detail) return 'TEACHER'
@@ -176,6 +180,7 @@ async function onGroupGrantChange(event: Event, permissions: string[]): Promise<
   const input = event.currentTarget as HTMLInputElement
   await updateGrants(permissions, input.checked)
   input.checked = allOperationalSelected(permissions)
+  input.indeterminate = partlyOperationalSelected(permissions)
 }
 const editName = ref('')
 const editActive = ref(true)
@@ -931,6 +936,7 @@ function closeCreate(): void {
                     <input
                       type="checkbox"
                       :checked="allOperationalSelected(group.perms)"
+                      :indeterminate.prop="partlyOperationalSelected(group.perms)"
                       :disabled="isUpdatingGrants || isSavingAccount"
                       @change="onGroupGrantChange($event, group.perms)"
                     />

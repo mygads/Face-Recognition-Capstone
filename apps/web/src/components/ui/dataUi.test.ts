@@ -23,6 +23,16 @@ describe('shared data UI', () => {
     expect(wrapper.get('td').text()).toBe('Siswa Contoh')
   })
 
+  it('renders the mobile scroll hint only for tables that opt into it', async () => {
+    const wrapper = mount(UiDataTable, { props: { caption: 'Daftar siswa' } })
+    expect(wrapper.find('.st-datatable__mobile-hint').exists()).toBe(false)
+    const mobileScrollHint = 'Geser tabel ke samping.'
+    await wrapper.setProps({ mobileScrollHint })
+    expect(wrapper.get('.st-datatable__mobile-hint').text()).toBe(mobileScrollHint)
+    expect(wrapper.attributes('aria-label')).toBe('Daftar siswa')
+    expect(wrapper.get('caption').text()).toBe('Daftar siswa')
+  })
+
   it('paginates with a visible range, accessible current page and real boundary guards', async () => {
     const wrapper = mount(UiPagination, {
       props: { page: 3, totalPages: 3, total: 47, pageSize: 20, label: 'siswa' },

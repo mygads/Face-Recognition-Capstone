@@ -213,6 +213,21 @@ describe('drawer kelola staf per role', () => {
     }
   })
 
+  it('menandai kelompok secara campuran ketika baru sebagian izin diberikan', async () => {
+    const wrapper = await openDrawer(['LABORANT'], true, {
+      base_permissions: [],
+      extra_permissions: ['session_view'],
+      grantable: ['session_view', 'session_operate'],
+    })
+    try {
+      const checkbox = wrapper.get<HTMLInputElement>('label.accounts-view__select-all input')
+      expect(checkbox.element.checked).toBe(false)
+      expect(checkbox.element.indeterminate).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('memilih semua izin tambahan dengan prasyarat sebelum izin turunannya', async () => {
     const grantable = [
       'attendance_correct_closed',

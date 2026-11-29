@@ -4,6 +4,7 @@ defineProps<{
   tableClass?: string
   tableTestId?: string
   busy?: boolean
+  mobileScrollHint?: string
 }>()
 </script>
 
@@ -15,6 +16,7 @@ defineProps<{
     :aria-busy="busy || undefined"
     tabindex="0"
   >
+    <p v-if="mobileScrollHint" class="st-datatable__mobile-hint">{{ mobileScrollHint }}</p>
     <table class="st-table" :class="tableClass" :data-testid="tableTestId">
       <caption class="visually-hidden">
         {{
@@ -31,6 +33,21 @@ defineProps<{
   max-inline-size: 100%;
   min-inline-size: 0;
   overscroll-behavior-inline: contain;
+}
+.st-datatable__mobile-hint {
+  display: none;
+  margin: 0;
+  padding: 0.5rem 0.875rem;
+  border-bottom: 1px solid var(--st-border);
+  background: var(--st-surface-container-low);
+  color: var(--st-on-surface-variant);
+  font-size: var(--st-font-small);
+  line-height: 1.45;
+}
+@media (max-width: 640px) {
+  .st-datatable__mobile-hint {
+    display: block;
+  }
 }
 .st-datatable:focus-visible {
   outline: 2px solid var(--st-primary-container);
