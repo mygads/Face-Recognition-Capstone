@@ -32,11 +32,13 @@ async function stubFallbackFirst(page: Page): Promise<void> {
 
 async function stubLocalAgentPreview(
   page: Page,
+  baseURL: string | undefined,
   options: { failFirstStream?: boolean } = {},
 ): Promise<void> {
   let sessionNumber = 0
   let streamRequestNumber = 0
-  const origin = 'http://127.0.0.1:4173'
+  if (!baseURL) throw new Error('Enrollment preview fixture requires a Playwright baseURL')
+  const origin = new URL(baseURL).origin
   const headers = {
     'access-control-allow-origin': origin,
     'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
@@ -179,9 +181,12 @@ async function stubEnrollmentRoster(page: Page): Promise<void> {
   )
 }
 
-test('enrollment reconnects AI_EDGE stream after an expired preview token', async ({ page }) => {
+test('enrollment reconnects AI_EDGE stream after an expired preview token', async ({
+  page,
+  baseURL,
+}) => {
   await stubFallbackFirst(page)
-  await stubLocalAgentPreview(page, { failFirstStream: true })
+  await stubLocalAgentPreview(page, baseURL, { failFirstStream: true })
   await stubEnrollmentRoster(page)
   await loginAsLaborant(page)
   await page.getByTestId('enrollment-link').click()
@@ -209,9 +214,10 @@ test('enrollment reconnects AI_EDGE stream after an expired preview token', asyn
 
 test('laborant captures a student, confirms identity, and advances to the next student', async ({
   page,
+  baseURL,
 }) => {
   await stubFallbackFirst(page)
-  await stubLocalAgentPreview(page)
+  await stubLocalAgentPreview(page, baseURL)
   const templateStatus: Record<string, 'not_enrolled' | 'enrolled' | 'needs_reenrollment'> = {
     [roster[0].id]: 'not_enrolled',
     [roster[1].id]: 'needs_reenrollment',
@@ -341,13 +347,13 @@ test('laborant captures a student, confirms identity, and advances to the next s
       }),
   )
   await page.getByTestId('start-enrollment-capture').click()
-  await expect(page.getByText(/capture dimulai dalam 3 detik/i)).toBeVisible()
+  await expect(page.getByText(/Pengambilan gambar dimulai dalam 3 detik/i)).toBeVisible()
   const capturePoses = (await observedCapturePoses).join(' ')
   expect(capturePoses).toContain('Lihat lurus ke kamera')
   expect(capturePoses).toContain('Putar sedikit ke kiri')
   expect(capturePoses).toContain('Putar sedikit ke kanan')
   expect(capturePoses).toContain('Kembali menghadap lurus')
-  await expect(page.getByText(/4 dari 4 frame diterima, 0 tidak digunakan/i)).toBeVisible({
+  await expect(page.getByText(/4 dari 4 gambar diterima, 0 tidak digunakan/i)).toBeVisible({
     timeout: 10_000,
   })
   await expect(

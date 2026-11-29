@@ -248,9 +248,7 @@ describe('device installation setup', () => {
       .find((button) => button.text().trim() === 'Siapkan kamera')
     expect(addButton).toBeDefined()
     await addButton!.trigger('click')
-    expect(wrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe(
-      'Siapkan PC kamera',
-    )
+    expect(wrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Siapkan PC kamera')
     await wrapper.get('[data-testid="register-device-name"]').setValue('Camera PC 2')
     await wrapper.get('[data-testid="register-device-lab"]').setValue('lab-1')
     await wrapper.get('[data-testid="submit-device-registration"]').trigger('click')
@@ -277,9 +275,7 @@ describe('device installation setup', () => {
       .find((button) => button.text().trim() === 'Ubah')
     expect(editButton).toBeDefined()
     await editButton!.trigger('click')
-    expect(editWrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe(
-      'Ubah perangkat',
-    )
+    expect(editWrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Ubah perangkat')
     expect(editWrapper.get('[data-testid="submit-device-registration"]').text()).toContain(
       'Simpan perubahan',
     )
@@ -290,12 +286,12 @@ describe('device installation setup', () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Terdaftar aktif; agent belum mengirim heartbeat.')
+    expect(wrapper.text()).toContain('Perangkat terdaftar, tetapi agent belum melaporkan status.')
     expect(
       wrapper.findAll('button').some((button) => button.text().trim() === 'Lanjutkan setup'),
     ).toBe(true)
     expect(wrapper.find('button[aria-label="Jeda kamera"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Timeout 60 detik')
+    expect(wrapper.text()).toContain('Batas waktu 60 detik')
     wrapper.unmount()
   })
 
@@ -315,7 +311,7 @@ describe('device installation setup', () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
 
-    expect(wrapper.get('[data-label="Status"]').text()).toContain('Kamera dijeda admin.')
+    expect(wrapper.get('[data-label="Status"]').text()).toContain('Kamera dijeda oleh admin.')
     wrapper.unmount()
   })
 
@@ -335,7 +331,7 @@ describe('device installation setup', () => {
     await flushPromises()
 
     expect(api.deleteDevice).toHaveBeenCalledWith(device.device_id, { permanent: false })
-    expect(wrapper.text()).toContain('Belum ada perangkat yang cocok.')
+    expect(wrapper.text()).toContain('Belum ada perangkat dalam daftar ini.')
     expect(
       wrapper.findAll('button').some((button) => button.text().trim() === 'Siapkan kamera'),
     ).toBe(true)
@@ -357,7 +353,7 @@ describe('device installation setup', () => {
     const editButton = wrapper.findAll('button').find((button) => button.text().trim() === 'Ubah')
     expect(editButton?.attributes('disabled')).toBeUndefined()
     await editButton!.trigger('click')
-    expect(wrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe('Ubah perangkat')
+    expect(wrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Ubah perangkat')
     await wrapper.get('.st-modal__foot button').trigger('click')
     await flushPromises()
 

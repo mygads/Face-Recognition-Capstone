@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
@@ -71,6 +73,7 @@ const search = ref('')
 const classFilter = ref('')
 const statusFilter = ref('')
 const isLoading = ref(false)
+let rowsLoadVersion = 0
 const errorMessage = ref<string | null>(null)
 const formError = ref<string | null>(null)
 const nisAvailability = computed(() => {
@@ -106,6 +109,16 @@ const importMapping = ref({
   class_code_column: 'Kode Kelas',
 })
 const importPreview = ref<StudentImportPreview | null>(null)
+const importPreviewPage = ref(1)
+const importPreviewPageSize = 8
+const importPreviewRows = computed(() => {
+  const preview = importPreview.value?.rows ?? []
+  return [...preview.filter((row) => !row.valid), ...preview.filter((row) => row.valid)]
+})
+const visibleImportRows = computed(() => {
+  const start = (importPreviewPage.value - 1) * importPreviewPageSize
+  return importPreviewRows.value.slice(start, start + importPreviewPageSize)
+})
 const importError = ref<string | null>(null)
 const isDownloadingTemplate = ref(false)
 
@@ -186,6 +199,9 @@ const studentClassOptions = computed(() => {
 })
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const activeFilterCount = computed(() => (classFilter.value ? 1 : 0) + (statusFilter.value ? 1 : 0))
+const canResetList = computed(() =>
+  Boolean(searchText.value.trim() || search.value || activeFilterCount.value),
+)
 
 function formatError(error: unknown): string {
   if (error instanceof ApiError) {
@@ -204,6 +220,7 @@ function syncTabFromRoute(): void {
 }
 
 async function loadRows(): Promise<void> {
+  const version = ++rowsLoadVersion
   isLoading.value = true
   errorMessage.value = null
   try {
@@ -220,12 +237,19 @@ async function loadRows(): Promise<void> {
         : tab.value === 'classes'
           ? await listClasses(query)
           : await listLaboratories(query)
+    if (version !== rowsLoadVersion) return
+    const lastPage = Math.max(1, Math.ceil(result.pagination.total / pageSize))
+    if (page.value > lastPage) {
+      page.value = lastPage
+      await loadRows()
+      return
+    }
     rows.value = result.items as (Student | SchoolClass | Laboratory)[]
     total.value = result.pagination.total
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (version === rowsLoadVersion) errorMessage.value = formatError(error)
   } finally {
-    isLoading.value = false
+    if (version === rowsLoadVersion) isLoading.value = false
   }
 }
 
@@ -255,18 +279,17 @@ async function refreshAll(): Promise<void> {
   }
 }
 
-function setTab(next: string): void {
-  const nextTab = next as MasterTab
-  if (nextTab === tab.value && !route.params.id) return
+function clearListFilters(): void {
   searchText.value = ''
   search.value = ''
   classFilter.value = ''
   statusFilter.value = ''
-  // Kosongkan baris sebelum navigasi: rows bertipe union (siswa/kelas/lab) dan
-  // fetch pengganti bersifat async, sehingga baris tab lama sempat ter-render
-  // sebagai tipe tab baru (mis. UiAvatar menerima name undefined lalu crash).
-  rows.value = []
-  total.value = 0
+  page.value = 1
+}
+
+function setTab(next: string): void {
+  const nextTab = next as MasterTab
+  if (nextTab === tab.value && !route.params.id) return
   void router.push(tabPaths[nextTab])
 }
 
@@ -467,10 +490,11 @@ async function submitForm(): Promise<void> {
         location: String(form.value.location ?? '').trim() || null,
       }
       if (editingId.value) {
-        await updateLaboratory(editingId.value, {
+        const updated = await updateLaboratory(editingId.value, {
           ...payload,
           is_active: Boolean(form.value.is_active),
         })
+        if (labDetail.value?.id === updated.id) labDetail.value = updated
       } else {
         await createLaboratory(payload)
       }
@@ -534,6 +558,7 @@ async function previewImport(): Promise<void> {
   importPreview.value = null
   try {
     importPreview.value = await previewStudentImport(importFile.value, importMapping.value)
+    importPreviewPage.value = 1
   } catch (error) {
     importError.value = formatError(error)
   } finally {
@@ -712,11 +737,7 @@ function onStatusFilterChange(value: string): void {
 }
 
 function resetFilters(): void {
-  searchText.value = ''
-  search.value = ''
-  classFilter.value = ''
-  statusFilter.value = ''
-  page.value = 1
+  clearListFilters()
   void loadRows()
 }
 
@@ -729,7 +750,15 @@ function goToPage(nextPage: number): void {
 watch(
   () => route.fullPath,
   () => {
+    const previousTab = tab.value
     syncTabFromRoute()
+    if (previousTab !== tab.value) {
+      clearListFilters()
+      // The same component is reused by tab clicks, sidebar links and back/forward.
+      // Never render rows from the previous table or reuse its filters.
+      rows.value = []
+      total.value = 0
+    }
     void refreshAll()
   },
 )
@@ -831,7 +860,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         <button type="button" class="st-link" @click="loadClassOptions">Coba lagi</button>
       </p>
 
-      <form class="st-toolbar" @submit.prevent="submitSearch">
+      <form class="st-toolbar st-data-toolbar" role="search" @submit.prevent="submitSearch">
         <UiSearchInput
           v-model="searchText"
           placeholder="Cari nomor siswa atau nama…"
@@ -861,83 +890,97 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         <span v-if="activeFilterCount > 0" class="st-chip"
           >Filter Aktif: {{ activeFilterCount }} Kategori</span
         >
-        <UiButton v-if="activeFilterCount > 0" variant="text" size="sm" @click="resetFilters"
+        <UiButton v-if="canResetList" variant="text" size="sm" @click="resetFilters"
           >Reset</UiButton
         >
       </form>
 
       <div class="st-card">
-        <div class="st-tablewrap">
-          <table class="st-table">
-            <thead>
-              <tr>
-                <th scope="col">Nomor Siswa</th>
-                <th scope="col">Nama Siswa</th>
-                <th scope="col">Kelas</th>
-                <th scope="col">Status</th>
-                <th scope="col" class="st-table__actions">Aksi</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="isLoading">
-                <td colspan="5" class="st-table__muted">Memuat data siswa…</td>
-              </tr>
-              <tr v-for="row in rows as Student[]" v-else :key="row.id">
-                <td class="st-table__mono">{{ row.student_number }}</td>
-                <td>
-                  <span class="st-identity">
-                    <UiAvatar :name="row.full_name" />
-                    <span>{{ row.full_name }}</span>
-                  </span>
-                </td>
-                <td>{{ classNamesOf(row) }}</td>
-                <td>
-                  <UiBadge :tone="row.is_active ? 'present' : 'neutral'">{{
-                    row.is_active ? 'Aktif' : 'Nonaktif'
-                  }}</UiBadge>
-                </td>
-                <td class="st-table__actions">
-                  <button type="button" class="st-link" @click="openStudentDetail(row)">
-                    Detail
-                  </button>
-                  <button
-                    v-if="canManage"
-                    type="button"
-                    class="st-link"
-                    :disabled="!canManageStudentRecords"
-                    :title="
-                      !canManageStudentRecords ? 'Buat kelas aktif terlebih dahulu.' : undefined
-                    "
-                    :data-testid="`edit-student-${row.id}`"
-                    @click="openEditStudent(row)"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    v-if="canManage"
-                    type="button"
-                    class="st-link st-link--danger"
-                    :data-testid="`delete-student-${row.id}`"
-                    @click="requestDeleteStudent(row)"
-                  >
-                    Hapus
-                  </button>
-                </td>
-              </tr>
-              <tr v-if="!isLoading && rows.length === 0">
-                <td colspan="5">
-                  <UiEmptyState
-                    title="Belum ada siswa"
-                    description="Tambah siswa baru atau impor dari berkas."
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <UiDataTable
+          caption="Daftar siswa"
+          :busy="isLoading"
+          :mobile-scroll-hint="
+            !isLoading && rows.length
+              ? 'Geser tabel ke samping untuk melihat semua kolom dan tindakan.'
+              : undefined
+          "
+        >
+          <thead>
+            <tr>
+              <th scope="col">Nomor Siswa</th>
+              <th scope="col">Nama Siswa</th>
+              <th scope="col">Kelas</th>
+              <th scope="col">Status</th>
+              <th scope="col" class="st-table__actions">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="isLoading">
+              <td colspan="5" class="st-table__empty">
+                <UiEmptyState title="Memuat data siswa…" />
+              </td>
+            </tr>
+            <tr v-for="row in rows as Student[]" v-else :key="row.id">
+              <td class="st-table__mono">{{ row.student_number }}</td>
+              <td>
+                <span class="st-identity">
+                  <UiAvatar :name="row.full_name" />
+                  <span>{{ row.full_name }}</span>
+                </span>
+              </td>
+              <td>{{ classNamesOf(row) }}</td>
+              <td>
+                <UiBadge :tone="row.is_active ? 'present' : 'neutral'">{{
+                  row.is_active ? 'Aktif' : 'Nonaktif'
+                }}</UiBadge>
+              </td>
+              <td class="st-table__actions">
+                <UiRowAction title="Lihat detail siswa" icon="view" @click="openStudentDetail(row)">
+                  Detail
+                </UiRowAction>
+                <UiRowAction
+                  v-if="canManage"
+                  :disabled="!canManageStudentRecords"
+                  :title="
+                    !canManageStudentRecords ? 'Buat kelas aktif terlebih dahulu.' : 'Edit siswa'
+                  "
+                  :data-testid="`edit-student-${row.id}`"
+                  icon="edit"
+                  @click="openEditStudent(row)"
+                >
+                  Edit
+                </UiRowAction>
+                <UiRowAction
+                  v-if="canManage"
+                  :data-testid="`delete-student-${row.id}`"
+                  title="Hapus data siswa"
+                  icon="delete"
+                  danger
+                  @click="requestDeleteStudent(row)"
+                >
+                  Hapus
+                </UiRowAction>
+              </td>
+            </tr>
+            <tr v-if="!isLoading && rows.length === 0">
+              <td colspan="5" class="st-table__empty">
+                <UiEmptyState
+                  :title="
+                    search || activeFilterCount ? 'Tidak ada siswa yang cocok' : 'Belum ada siswa'
+                  "
+                  :description="
+                    search || activeFilterCount ? 'Ubah kata kunci atau klik Reset.' : undefined
+                  "
+                />
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
         <UiPagination
           :page="page"
           :total-pages="totalPages"
+          :page-size="pageSize"
+          :disabled="isLoading"
           :total="total"
           label="siswa"
           @update:page="goToPage"
@@ -956,7 +999,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         </template>
       </UiPageHeader>
 
-      <form class="st-toolbar" @submit.prevent="submitSearch">
+      <form class="st-toolbar st-data-toolbar" role="search" @submit.prevent="submitSearch">
         <UiSearchInput
           v-model="searchText"
           placeholder="Cari nama kelas…"
@@ -964,79 +1007,86 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         />
         <UiButton variant="secondary" type="submit">Cari</UiButton>
         <span class="st-toolbar__spacer" />
-        <span v-if="activeFilterCount > 0" class="st-chip"
-          >Filter Aktif: {{ activeFilterCount }} Kategori</span
-        >
-        <UiButton v-if="activeFilterCount > 0" variant="text" size="sm" @click="resetFilters"
+        <UiButton v-if="canResetList" variant="text" size="sm" @click="resetFilters"
           >Reset</UiButton
         >
       </form>
 
       <div class="st-card">
-        <div class="st-tablewrap">
-          <table class="st-table">
-            <thead>
-              <tr>
-                <th scope="col">Nama Kelas</th>
-                <th scope="col">Tingkat</th>
-                <th scope="col">Tahun Ajaran</th>
-                <th scope="col">Status</th>
-                <th scope="col" class="st-table__actions">Aksi</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="isLoading">
-                <td colspan="5" class="st-table__muted">Memuat data kelas…</td>
-              </tr>
-              <tr v-for="row in rows as SchoolClass[]" v-else :key="row.id">
-                <td>
-                  <span class="st-identity">
-                    <UiAvatar :name="row.name" />
-                    <span
-                      ><strong>{{ row.code }}</strong
-                      ><br /><span class="st-table__muted">{{ row.name }}</span></span
-                    >
-                  </span>
-                </td>
-                <td>Kelas {{ row.grade }}</td>
-                <td>{{ row.academic_year }}</td>
-                <td>
-                  <UiBadge :tone="row.is_active ? 'present' : 'neutral'">{{
-                    row.is_active ? 'Aktif' : 'Nonaktif'
-                  }}</UiBadge>
-                </td>
-                <td class="st-table__actions">
-                  <button type="button" class="st-link" @click="selectClass(row.id)">
-                    Detail Kelas →
-                  </button>
-                  <button v-if="canManage" type="button" class="st-link" @click="openEditRow(row)">
-                    Edit
-                  </button>
-                  <button
-                    v-if="canManage"
-                    type="button"
-                    class="st-link st-link--danger"
-                    :data-testid="`delete-class-${row.id}`"
-                    @click="requestDeleteClass(row)"
+        <UiDataTable caption="Daftar kelas" :busy="isLoading">
+          <thead>
+            <tr>
+              <th scope="col">Nama Kelas</th>
+              <th scope="col">Tingkat</th>
+              <th scope="col">Tahun Ajaran</th>
+              <th scope="col">Status</th>
+              <th scope="col" class="st-table__actions">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="isLoading">
+              <td colspan="5" class="st-table__muted">Memuat data kelas…</td>
+            </tr>
+            <tr v-for="row in rows as SchoolClass[]" v-else :key="row.id">
+              <td>
+                <span class="st-identity">
+                  <UiAvatar :name="row.name" />
+                  <span
+                    ><strong>{{ row.code }}</strong
+                    ><br /><span class="st-table__muted">{{ row.name }}</span></span
                   >
-                    Hapus
-                  </button>
-                </td>
-              </tr>
-              <tr v-if="!isLoading && rows.length === 0">
-                <td colspan="5">
-                  <UiEmptyState
-                    title="Belum ada kelas"
-                    description="Tambah kelas baru untuk tahun ajaran aktif."
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+                </span>
+              </td>
+              <td>Kelas {{ row.grade }}</td>
+              <td>{{ row.academic_year }}</td>
+              <td>
+                <UiBadge :tone="row.is_active ? 'present' : 'neutral'">{{
+                  row.is_active ? 'Aktif' : 'Nonaktif'
+                }}</UiBadge>
+              </td>
+              <td class="st-table__actions">
+                <UiRowAction title="Lihat detail kelas" icon="view" @click="selectClass(row.id)">
+                  Detail Kelas →
+                </UiRowAction>
+                <UiRowAction
+                  v-if="canManage"
+                  title="Edit kelas"
+                  icon="edit"
+                  @click="openEditRow(row)"
+                >
+                  Edit
+                </UiRowAction>
+                <UiRowAction
+                  v-if="canManage"
+                  :data-testid="`delete-class-${row.id}`"
+                  title="Hapus kelas"
+                  icon="delete"
+                  danger
+                  @click="requestDeleteClass(row)"
+                >
+                  Hapus
+                </UiRowAction>
+              </td>
+            </tr>
+            <tr v-if="!isLoading && rows.length === 0">
+              <td colspan="5" class="st-table__empty">
+                <UiEmptyState
+                  :title="search ? 'Tidak ada kelas yang cocok' : 'Belum ada kelas'"
+                  :description="
+                    search
+                      ? 'Ubah kata kunci atau klik Reset.'
+                      : 'Tambahkan kelas untuk tahun ajaran yang sesuai.'
+                  "
+                />
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
         <UiPagination
           :page="page"
           :total-pages="totalPages"
+          :page-size="pageSize"
+          :disabled="isLoading"
           :total="total"
           label="kelas"
           @update:page="goToPage"
@@ -1068,14 +1118,13 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             {{ classDetail.is_active ? 'Kelas Aktif' : 'Kelas Nonaktif' }}
           </p>
         </UiCard>
-        <UiCard title="Periode Aktif">
+        <UiCard title="Tahun ajaran">
           <p class="st-kpi">{{ classDetail.academic_year }}</p>
-          <p class="st-table__muted">Tahun ajaran berjalan</p>
         </UiCard>
-        <UiCard title="Total Roster">
-          <p class="st-kpi">{{ classDetail.students.length }} <small>Siswa Terdaftar</small></p>
+        <UiCard title="Jumlah siswa">
+          <p class="st-kpi">{{ classDetail.students.length }} <small>siswa terdaftar</small></p>
           <p class="st-table__muted">
-            {{ classDetail.students.filter((s) => s.is_active).length }} Aktif Mengikuti
+            {{ classDetail.students.filter((s) => s.is_active).length }} siswa aktif
           </p>
         </UiCard>
       </div>
@@ -1104,43 +1153,42 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               >Tambah Anggota</UiButton
             >
           </form>
-          <div class="st-tablewrap">
-            <table class="st-table">
-              <thead>
-                <tr>
-                  <th scope="col">Nomor Siswa</th>
-                  <th scope="col">Nama Lengkap</th>
-                  <th scope="col">Status Keanggotaan</th>
-                  <th v-if="canManage" scope="col" class="st-table__actions">Aksi</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="member in classDetail.students" :key="member.id">
-                  <td class="st-table__mono">{{ member.student_number }}</td>
-                  <td>
-                    <span class="st-identity">
-                      <UiAvatar :name="member.full_name" />
-                      <span>{{ member.full_name }}</span>
-                    </span>
-                  </td>
-                  <td>
-                    <UiBadge :tone="member.is_active ? 'present' : 'neutral'">{{
-                      member.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
-                    }}</UiBadge>
-                  </td>
-                  <td v-if="canManage" class="st-table__actions">
-                    <button
-                      type="button"
-                      class="st-link st-link--danger"
-                      @click="removeStudent(member.id)"
-                    >
-                      Keluarkan
-                    </button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
+          <UiDataTable caption="Anggota kelas">
+            <thead>
+              <tr>
+                <th scope="col">Nomor Siswa</th>
+                <th scope="col">Nama Lengkap</th>
+                <th scope="col">Status Keanggotaan</th>
+                <th v-if="canManage" scope="col" class="st-table__actions">Aksi</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="member in classDetail.students" :key="member.id">
+                <td class="st-table__mono">{{ member.student_number }}</td>
+                <td>
+                  <span class="st-identity">
+                    <UiAvatar :name="member.full_name" />
+                    <span>{{ member.full_name }}</span>
+                  </span>
+                </td>
+                <td>
+                  <UiBadge :tone="member.is_active ? 'present' : 'neutral'">{{
+                    member.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
+                  }}</UiBadge>
+                </td>
+                <td v-if="canManage" class="st-table__actions">
+                  <UiRowAction
+                    title="Keluarkan siswa dari kelas"
+                    icon="remove"
+                    danger
+                    @click="removeStudent(member.id)"
+                  >
+                    Keluarkan
+                  </UiRowAction>
+                </td>
+              </tr>
+            </tbody>
+          </UiDataTable>
         </div>
         <div v-else>
           <ul class="st-list">
@@ -1155,7 +1203,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               </div>
             </li>
             <li v-if="classTeachers.length === 0" class="st-list__item st-table__muted">
-              Belum ada guru penugasan pada kelas ini.
+              Belum ada guru yang ditugaskan ke kelas ini.
             </li>
           </ul>
         </div>
@@ -1203,6 +1251,8 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           <UiPagination
             :page="page"
             :total-pages="totalPages"
+            :page-size="pageSize"
+            :disabled="isLoading"
             :total="total"
             label="laboratorium"
             @update:page="goToPage"
@@ -1261,7 +1311,8 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             </ul>
             <h3 class="st-section">3. Kelas yang Dilayani</h3>
             <p class="st-table__muted">
-              Laboran hanya melihat enrollment kelas yang dilayani lab penugasannya.
+              Laboran hanya dapat melihat pendaftaran wajah siswa dari kelas yang dilayani
+              laboratorium penugasannya.
             </p>
             <p v-if="labMappingMessage" class="st-alert st-alert--success" role="status">
               {{ labMappingMessage }}
@@ -1325,8 +1376,9 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
 
     <UiModal
       v-if="pendingDelete"
+      alert
       :title="pendingDelete.kind === 'student' ? 'Hapus data siswa?' : 'Hapus kelas?'"
-      @close="pendingDelete = null"
+      @close="!isDeleting && (pendingDelete = null)"
     >
       <p v-if="pendingDelete.kind === 'student'">
         Data <strong>{{ pendingDelete.item.full_name }}</strong> akan diperiksa keterkaitannya. Jika
@@ -1368,7 +1420,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               ? 'Tambah Kelas'
               : 'Tambah Laboratorium'
       "
-      subtitle="Formulir master - isi identitas lalu simpan ke data master."
+      subtitle="Isi data yang diperlukan, lalu simpan."
       @close="isFormOpen = false"
     >
       <p v-if="formError" class="st-alert st-alert--error" role="alert">{{ formError }}</p>
@@ -1395,9 +1447,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               required
               @update:model-value="form.student_number = $event"
             />
-            <p class="st-field__hintbox">
-              Nomor siswa harus unik dan belum terdaftar di tahun ajaran aktif.
-            </p>
+            <p class="st-field__hintbox">Gunakan nomor siswa yang belum terdaftar di sistem.</p>
           </UiField>
           <UiField label="Nama Lengkap Siswa" required>
             <UiInput
@@ -1406,7 +1456,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               required
               @update:model-value="form.full_name = $event"
             />
-            <p class="st-table__muted">Nama ini akan tercantum pada display presensi lab.</p>
+            <p class="st-table__muted">Nama ini akan ditampilkan di layar presensi laboratorium.</p>
           </UiField>
           <UiField label="Rombongan Belajar (Kelas)">
             <UiSelect
@@ -1424,15 +1474,15 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               tahun ajaran sebelumnya.
             </p>
           </UiField>
-          <UiField label="Status Akademik Siswa" required>
+          <UiField v-if="editingId" label="Status Akademik Siswa" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" />
-                <span><strong>Aktif</strong><small>Akses penuh modul &amp; lab</small></span>
+                <span><strong>Aktif</strong><small>Tercatat sebagai siswa aktif</small></span>
               </label>
               <label class="st-radio-card" :class="{ 'st-radio-card--active': !form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="false" name="is_active" />
-                <span><strong>Nonaktif</strong><small>Skorsing / penundaan</small></span>
+                <span><strong>Nonaktif</strong><small>Tercatat sebagai siswa nonaktif</small></span>
               </label>
             </div>
           </UiField>
@@ -1474,7 +1524,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               @update:model-value="form.academic_year = $event"
             />
           </UiField>
-          <UiField label="Status" required>
+          <UiField v-if="editingId" label="Status" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" /> Aktif
@@ -1510,7 +1560,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               @update:model-value="form.location = $event"
             />
           </UiField>
-          <UiField label="Status" required>
+          <UiField v-if="editingId" label="Status" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" /> Aktif
@@ -1522,6 +1572,9 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             </div>
           </UiField>
         </template>
+        <p v-if="!editingId" class="st-table__muted">
+          Data baru dibuat dengan status Aktif. Ubah status melalui menu Edit setelah disimpan.
+        </p>
       </form>
       <template #footer>
         <UiButton variant="secondary" @click="isFormOpen = false">Batal</UiButton>
@@ -1529,14 +1582,14 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
       </template>
     </UiDrawer>
 
-    <!-- ============ DRAWER DETAIL SISWA ============ -->
-    <UiDrawer
+    <!-- ============ MODAL DETAIL SISWA ============ -->
+    <UiModal
       v-if="isStudentDrawerOpen"
       :title="studentDetail?.full_name ?? 'Detail Siswa'"
-      subtitle="Profil siswa dan status keanggotaan kelas."
       @close="closeStudentDrawer"
     >
       <div v-if="studentDetail">
+        <p class="st-table__muted">Profil siswa dan status keanggotaan kelas.</p>
         <dl class="st-def">
           <div>
             <dt>Nomor Siswa</dt>
@@ -1581,7 +1634,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         </p>
       </div>
       <p v-else class="st-table__muted">Memuat detail siswa…</p>
-    </UiDrawer>
+    </UiModal>
 
     <!-- ============ MODAL IMPOR SISWA (B02-03) ============ -->
     <UiModal v-if="isImportOpen" title="Impor Data Siswa" wide @close="isImportOpen = false">
@@ -1620,34 +1673,43 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           <p class="st-kpi">{{ importPreview.invalid_rows }}</p>
         </UiCard>
       </div>
-      <div class="st-tablewrap">
-        <table v-if="importPreview" class="st-table">
-          <thead>
-            <tr>
-              <th scope="col">Baris</th>
-              <th scope="col">Nomor Siswa</th>
-              <th scope="col">Nama Siswa</th>
-              <th scope="col">Kelas</th>
-              <th scope="col">Status Validasi</th>
-              <th scope="col">Keterangan</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="row in importPreview.rows.slice(0, 8)" :key="row.row_number">
-              <td>{{ row.row_number }}</td>
-              <td class="st-table__mono">{{ row.student_number }}</td>
-              <td>{{ row.full_name }}</td>
-              <td>{{ row.class_code }}</td>
-              <td>
-                <UiBadge :tone="row.valid ? 'present' : 'absent'">{{
-                  row.valid ? 'Valid' : 'Error'
-                }}</UiBadge>
-              </td>
-              <td class="st-table__muted">{{ row.errors.join('; ') || 'Format lengkap' }}</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <p v-if="importPreview?.invalid_rows" class="st-table__muted">
+        Baris yang perlu koreksi ditampilkan terlebih dahulu. Nomor baris mengikuti berkas asli.
+      </p>
+      <UiDataTable v-if="importPreview" caption="Pratinjau impor siswa">
+        <thead>
+          <tr>
+            <th scope="col">Baris</th>
+            <th scope="col">Nomor Siswa</th>
+            <th scope="col">Nama Siswa</th>
+            <th scope="col">Kelas</th>
+            <th scope="col">Status Validasi</th>
+            <th scope="col">Keterangan</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="row in visibleImportRows" :key="row.row_number">
+            <td>{{ row.row_number }}</td>
+            <td class="st-table__mono">{{ row.student_number }}</td>
+            <td>{{ row.full_name }}</td>
+            <td>{{ row.class_code }}</td>
+            <td>
+              <UiBadge :tone="row.valid ? 'present' : 'absent'">{{
+                row.valid ? 'Valid' : 'Error'
+              }}</UiBadge>
+            </td>
+            <td class="st-table__muted">{{ row.errors.join('; ') || 'Format lengkap' }}</td>
+          </tr>
+        </tbody>
+      </UiDataTable>
+      <UiPagination
+        v-if="importPreview"
+        v-model:page="importPreviewPage"
+        :total-pages="Math.max(1, Math.ceil(importPreviewRows.length / importPreviewPageSize))"
+        :page-size="importPreviewPageSize"
+        :total="importPreviewRows.length"
+        label="baris pratinjau impor"
+      />
       <template #footer>
         <UiButton variant="secondary" @click="isImportOpen = false">Batal</UiButton>
         <UiButton

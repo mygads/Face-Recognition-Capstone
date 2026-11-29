@@ -155,6 +155,30 @@ describe('schedule view (Stitch B02-09/10)', () => {
     wrapper.unmount()
   })
 
+  it('menampilkan satu dialog saja saat detail beralih ke ubah atau hapus', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const detailButton = w.get('.st-schedule__actions button')
+    expect(detailButton.get('[aria-hidden="true"]').text()).toBe('visibility')
+    for (const action of ['Ubah Jadwal', 'Hapus Jadwal']) {
+      await detailButton.trigger('click')
+      await w
+        .get('[role="dialog"]')
+        .findAll('button')
+        .find((b) => b.text().includes(action))!
+        .trigger('click')
+      expect(w.findAll('[role="dialog"]')).toHaveLength(1)
+      expect(w.get('[role="dialog"]').text()).toContain(
+        action === 'Ubah Jadwal' ? 'Ubah Jadwal Praktikum' : 'Hapus jadwal?',
+      )
+      await w.get('[role="dialog"] button[aria-label="Tutup"]').trigger('click')
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+    }
+    w.unmount()
+  })
+
   it('menghapus jadwal dari daftar setelah konfirmasi dan menampilkan hasilnya', async () => {
     const r = router()
     r.push('/app/schedules')
@@ -174,6 +198,52 @@ describe('schedule view (Stitch B02-09/10)', () => {
     expect(api.deleteSchedule).toHaveBeenCalledWith('sch-1')
     expect(wrapper.text()).toContain('Jadwal dihapus permanen.')
     expect(wrapper.find('[data-testid="delete-schedule-sch-1"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('menunggu pilihan guru sebelum membuka form dan menetapkan guru akun yang terkunci', async () => {
+    const teachers = [{ id: 'teacher-1', full_name: 'Dewi Lestari', opening_mode: 'automatic' }]
+    let complete!: (value: typeof teachers) => void
+    api.listScheduleTeachers.mockReturnValueOnce(
+      new Promise<typeof teachers>((resolve) => (complete = resolve)),
+    )
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const add = wrapper.findAll('button').find((button) => button.text().includes('Tambah Jadwal'))!
+    expect(add.attributes('disabled')).toBeDefined()
+    expect(add.attributes('aria-busy')).toBe('true')
+    await add.trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    complete(teachers)
+    await flushPromises()
+    expect(add.attributes('disabled')).toBeUndefined()
+    await add.trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    const teacher = dialog.findAll('select').at(3)!
+    expect(teacher.attributes('disabled')).toBeDefined()
+    expect(teacher.element.value).toBe('teacher-1')
+    wrapper.unmount()
+  })
+
+  it('menawarkan muat ulang jika data pilihan belum tersedia', async () => {
+    api.listScheduleTeachers.mockRejectedValueOnce(new Error('Network'))
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const add = wrapper.findAll('button').find((button) => button.text().includes('Tambah Jadwal'))!
+    expect(add.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Pilihan jadwal belum dapat dimuat')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Muat ulang pilihan')!
+      .trigger('click')
+    await flushPromises()
+    expect(add.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -204,8 +274,9 @@ describe('schedule view (Stitch B02-09/10)', () => {
       .find((b) => b.text() === 'Simpan jadwal')!
       .trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Konflik Jadwal Laboratorium Terdeteksi')
-    const alt = wrapper.findAll('button').find((b) => b.text().includes('Pindah ke Lab Fisika'))
+    expect(wrapper.text()).toContain('Jadwal bertabrakan')
+    expect(wrapper.text()).toContain('Jika hanya laboratorium yang bentrok')
+    const alt = wrapper.findAll('button').find((b) => b.text().includes('Pilih Lab Fisika'))
     expect(alt?.text()).toContain('Lab Fisika')
     await alt!.trigger('click')
     expect((wrapper.vm as unknown as { form: { laboratory_id: string } }).form.laboratory_id).toBe(

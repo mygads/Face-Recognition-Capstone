@@ -91,6 +91,39 @@ def request(
     return asyncio.run(send())
 
 
+def test_kiosk_patch_preserves_omitted_camera_label_and_clears_null(
+    kiosk_database: sessionmaker[Session],
+) -> None:
+    with kiosk_database() as session:
+        laboratory = session.query(Laboratory).one()
+        device = session.query(Device).one()
+        lab_id, device_id = str(laboratory.id), str(device.id)
+    created = post_json(
+        "/api/v1/kiosks",
+        {
+            "device_id": device_id,
+            "laboratory_id": lab_id,
+            "display_name": "Layar uji",
+            "camera_label": "Kamera depan",
+        },
+    )
+    assert created.status_code == 201
+    path = f"/api/v1/kiosks/{created.json()['id']}"
+
+    patched = request("PATCH", path, {"token_ttl_hours": 4})
+    assert patched.status_code == 200
+    assert patched.json()["camera_label"] == "Kamera depan"
+    assert patched.json()["token_ttl_hours"] == 4
+
+    cleared = request("PATCH", path, {"camera_label": None})
+    assert cleared.status_code == 200
+    assert cleared.json()["camera_label"] is None
+    reread = request("GET", "/api/v1/kiosks")
+    assert reread.status_code == 200
+    assert reread.json()["items"][0]["camera_label"] is None
+    assert reread.json()["items"][0]["token_ttl_hours"] == 4
+
+
 def test_kiosk_token_ttl_hours_crud_and_session(
     kiosk_database: sessionmaker[Session],
 ) -> None:

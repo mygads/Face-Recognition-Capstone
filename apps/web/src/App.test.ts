@@ -38,14 +38,12 @@ describe('application shell', () => {
     wrapper.unmount()
   })
 
-  it('toggles and persists the selected color theme', async () => {
-    localStorage.setItem('presensi.theme', 'light')
+  it('ignores an old dark preference and shows no theme control', async () => {
+    localStorage.setItem('presensi.theme', 'dark')
     const wrapper = await mountAt('/app/dashboard')
 
-    await wrapper.get('[data-testid="theme-toggle"]').trigger('click')
-
-    expect(document.documentElement.dataset.theme).toBe('dark')
-    expect(localStorage.getItem('presensi.theme')).toBe('dark')
+    expect(wrapper.find('[data-testid="theme-toggle"]').exists()).toBe(false)
+    expect(document.documentElement.dataset.theme).not.toBe('dark')
     wrapper.unmount()
   })
 })

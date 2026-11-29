@@ -89,6 +89,7 @@ const pageRoot = ref<HTMLElement | null>(null)
 const previewToken = ref<string | null>(null)
 const devices = ref<Device[]>([])
 const selectedDeviceId = ref('')
+const devicesLoading = ref(true)
 const deviceLoadError = ref<string | null>(null)
 const selectedDevice = computed(
   () => devices.value.find((device) => device.device_id === selectedDeviceId.value) ?? null,
@@ -105,6 +106,8 @@ function syncSelectionToUrl(): void {
 }
 
 async function loadDevices(): Promise<void> {
+  devicesLoading.value = true
+  deviceLoadError.value = null
   try {
     const devicePage = await listDevices({ limit: 100, offset: 0, is_active: true })
     devices.value = devicePage.items
@@ -118,6 +121,8 @@ async function loadDevices(): Promise<void> {
   } catch (err) {
     deviceLoadError.value =
       err instanceof Error ? err.message : 'Daftar perangkat AI_EDGE tidak dapat dimuat.'
+  } finally {
+    devicesLoading.value = false
   }
 }
 
@@ -236,7 +241,7 @@ const placeholderTitle = computed(() => {
   if (devicePairingUnverified.value) return 'Identitas kamera belum terverifikasi'
   if (!selectedDeviceId.value) return 'Belum ada perangkat kamera'
   if (errorMessage.value) return 'Preview belum tersedia'
-  if (transport.value === 'stream' && !streamAlive.value) return 'Menghubungkan ke stream…'
+  if (transport.value === 'stream' && !streamAlive.value) return 'Menyambungkan video kamera…'
   return isStarting.value ? 'Menghubungkan ke agent…' : 'Preview belum tersedia'
 })
 const lastFrameAt = ref<number | null>(null)
@@ -487,11 +492,11 @@ const recognitionMessage = computed(() => {
       return 'Pencocokan preview berjalan untuk kelas terjadwal di laboratorium ini. Hasilnya belum menjadi presensi.'
     case 'checking':
     case 'collecting':
-      return 'Menyesuaikan wajah. Hadapkan wajah ke kamera dan tahan sebentar.'
+      return 'Sedang memeriksa wajah. Hadap lurus ke kamera dan tahan sebentar.'
     case 'accepted':
       return previewStatus.value.display_name
         ? 'Identitas cocok. Mengirim presensi untuk konfirmasi server.'
-        : 'Identitas cocok, tetapi nama roster tidak tersedia.'
+        : 'Identitas cocok, tetapi nama tidak tersedia dalam daftar siswa pada sesi ini.'
     case 'retry_frontal':
       if (previewStatus.value.recognition_reason_code === 'single_identity_gallery') {
         return 'Belum cukup pembanding untuk memastikan identitas. Gunakan sesi dengan lebih dari satu siswa terdaftar.'
@@ -694,7 +699,15 @@ onBeforeUnmount(() => {
                 : 'Menunggu kamera'
           }}
         </UiBadge>
-        <UiButton variant="secondary" type="button" @click="toggleFullscreen">
+        <UiButton
+          variant="secondary"
+          type="button"
+          :aria-pressed="isFullscreen"
+          @click="toggleFullscreen"
+        >
+          <span class="st-material-icon" aria-hidden="true">{{
+            isFullscreen ? 'fullscreen_exit' : 'fullscreen'
+          }}</span>
           {{ isFullscreen ? 'Keluar layar penuh' : 'Layar penuh' }}
         </UiButton>
       </template>
@@ -704,7 +717,11 @@ onBeforeUnmount(() => {
       title="Perangkat kamera"
       subtitle="Pilih kamera yang akan diperiksa."
     >
-      <label v-if="devices.length > 1" class="st-field">
+      <p v-if="devicesLoading" class="st-table__muted" role="status">Memuat perangkat kamera…</p>
+      <p v-else-if="deviceLoadError" class="st-alert st-alert--error" role="alert">
+        {{ deviceLoadError }}
+      </p>
+      <label v-else-if="devices.length > 1" class="st-field">
         <span>Pilih perangkat kamera</span>
         <UiSelect
           :model-value="selectedDeviceId"
@@ -713,22 +730,30 @@ onBeforeUnmount(() => {
           @change="onDeviceChange"
         >
           <option v-for="device in devices" :key="device.device_id" :value="device.device_id">
-            {{ device.name }} · {{ device.laboratory_name }} ·
-            {{ deviceHealthLabel(device.health_status) }}
+            {{
+              [
+                device.name,
+                device.laboratory_name,
+                device.health_status ? deviceHealthLabel(device.health_status) : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            }}
           </option>
         </UiSelect>
       </label>
       <p v-else-if="selectedDevice" class="st-table__muted" data-testid="preview-single-device">
-        <strong>{{ selectedDevice.name }}</strong> · {{ selectedDevice.laboratory_name }} ·
-        {{ deviceHealthLabel(selectedDevice.health_status) }}
+        <strong>{{ selectedDevice.name }}</strong
+        ><template v-if="selectedDevice.laboratory_name">
+          · {{ selectedDevice.laboratory_name }}</template
+        ><template v-if="selectedDevice.health_status">
+          · {{ deviceHealthLabel(selectedDevice.health_status) }}</template
+        >
       </p>
       <p v-else class="st-alert st-alert--error" role="status">
         Belum ada perangkat aktif.
         <RouterLink to="/app/devices">Daftarkan perangkat AI_EDGE</RouterLink>
         terlebih dahulu.
-      </p>
-      <p v-if="deviceLoadError" class="st-alert st-alert--error" role="alert">
-        {{ deviceLoadError }}
       </p>
     </UiCard>
     <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>
@@ -788,7 +813,7 @@ onBeforeUnmount(() => {
           <UiBadge tone="late">Frame beku</UiBadge>
           <span>Frame terakhir {{ frameAgeLabel }} lalu - koneksi mungkin beku.</span>
         </p>
-        <figcaption>Video hanya ditampilkan sementara dan tidak disimpan.</figcaption>
+        <figcaption>Halaman pratinjau ini tidak menyimpan video.</figcaption>
       </figure>
 
       <aside
@@ -818,10 +843,10 @@ onBeforeUnmount(() => {
           data-testid="preview-session-required"
         >
           <span>Langkah selanjutnya</span>
-          <strong>Buka sesi untuk memeriksa nama</strong>
+          <strong>Buka sesi untuk memeriksa identitas</strong>
           <p>
-            Acuan wajah yang sudah terdaftar dipakai saat siswa ada di daftar sesi aktif. Pilih
-            jadwal dan kelas siswa yang benar.
+            Pilih jadwal dan kelas yang benar. Pengenalan hanya memeriksa acuan wajah siswa dalam
+            daftar sesi aktif.
           </p>
           <RouterLink
             v-if="!isFullscreen"
@@ -883,11 +908,27 @@ onBeforeUnmount(() => {
         <dl v-if="!sessionRequired">
           <div>
             <dt>Sesi praktikum</dt>
-            <dd>{{ previewStatus?.session_active ? 'Aktif' : 'Belum aktif' }}</dd>
+            <dd>
+              {{
+                previewStatus
+                  ? previewStatus.session_active
+                    ? 'Aktif'
+                    : 'Belum aktif'
+                  : 'Status belum tersedia'
+              }}
+            </dd>
           </div>
           <div>
             <dt>Kondisi kamera</dt>
-            <dd>{{ previewStatus?.camera_open ? 'Terhubung' : 'Tidak terhubung' }}</dd>
+            <dd>
+              {{
+                previewStatus
+                  ? previewStatus.camera_open
+                    ? 'Terhubung'
+                    : 'Tidak terhubung'
+                  : 'Status belum tersedia'
+              }}
+            </dd>
           </div>
         </dl>
         <p v-if="previewStatus?.session_active" class="camera-preview-view__privacy">

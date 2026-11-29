@@ -121,6 +121,35 @@ def ensure_schedule_operate(
         raise ApiProblem(404, "schedule_not_found", "Jadwal tidak ditemukan.")
 
 
+def delegated_schedule_management(principal: AuthenticatedUser) -> bool:
+    from presensi_api.api.security.roles import Permission
+
+    return (
+        RoleCode.ADMIN not in principal.roles
+        and RoleCode.TEACHER not in principal.roles
+        and RoleCode.LABORANT in principal.roles
+        and {Permission.SCHEDULE_MANAGE, Permission.SCHEDULE_READ}
+        <= principal.permissions
+    )
+
+
+def ensure_schedule_manage(
+    session: Session, principal: AuthenticatedUser, schedule: PracticumSchedule
+) -> None:
+    if is_admin(principal):
+        return
+    if RoleCode.TEACHER in principal.roles and (
+        schedule.teacher_user_id == principal.id
+        or is_substitute_teacher(session, principal.id, schedule.class_id)
+    ):
+        return
+    if delegated_schedule_management(principal) and (
+        schedule.laboratory_id in laborant_lab_ids(session, principal.id)
+    ):
+        return
+    raise ApiProblem(404, "schedule_not_found", "Jadwal tidak ditemukan.")
+
+
 def class_ids_in_laborant_scope(
     session: Session, principal: AuthenticatedUser
 ) -> set[UUID]:

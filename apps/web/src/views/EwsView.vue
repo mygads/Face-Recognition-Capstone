@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
 import { computed, onMounted, ref } from 'vue'
 import {
   ApiError,
@@ -35,14 +38,32 @@ const canViewReports = computed(() => {
   return perms.includes('reports_read')
 })
 const page = ref<AtRiskPage | null>(null)
+const currentPage = ref(1)
+const pageSize = 20
+const triggerLimit = 5
+const watchlistTimezone = 'Asia/Jakarta'
+const watchlistDateFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: watchlistTimezone,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil((page.value?.pagination.total ?? 0) / pageSize)),
+)
 const selectedStudent = ref<string | null>(null)
 const notes = ref<EwsFollowUp[]>([])
 const triggerRows = ref<AttendanceReportRow[]>([])
 const triggersLoading = ref(false)
+const notesLoading = ref(false)
+const notesError = ref<string | null>(null)
+const triggersError = ref<string | null>(null)
+const isSavingNotes = ref(false)
+let detailVersion = 0
 const noteText = ref('')
 const isLoading = ref(false)
 const error = ref<string | null>(null)
-const detailError = ref<string | null>(null)
+const noteActionError = ref<string | null>(null)
 const message = ref<string | null>(null)
 const selectedStudentNumber = computed(() => selectedRow.value?.student_number ?? '')
 const selectedRow = computed(
@@ -58,9 +79,13 @@ const riskTone = computed(() => {
 const riskLabel = computed(() =>
   riskTone.value === 'absent' ? 'Tingkat Risiko: Tinggi' : 'Tingkat Risiko: Sedang',
 )
-const triggerList = computed(() =>
-  triggerRows.value.filter((r) => r.status === 'absent' || r.status === 'late').slice(0, 5),
-)
+
+function watchlistDate(value: Date): string {
+  const parts = watchlistDateFormatter.formatToParts(value)
+  return ['year', 'month', 'day']
+    .map((type) => parts.find((part) => part.type === type)?.value)
+    .join('-')
+}
 
 function sourceLabel(source: AttendanceReportRow['source']): string {
   if (source === 'face_recognition') return 'Rekaman biometrik'
@@ -74,11 +99,12 @@ function formatError(err: unknown): string {
   return 'Data peringatan dini belum dapat dimuat.'
 }
 
-async function load(): Promise<void> {
+async function load(nextPage = currentPage.value): Promise<void> {
   isLoading.value = true
   error.value = null
   try {
-    page.value = await listAtRiskStudents({ limit: 50, offset: 0 })
+    page.value = await listAtRiskStudents({ limit: pageSize, offset: (nextPage - 1) * pageSize })
+    currentPage.value = nextPage
   } catch (err) {
     error.value = formatError(err)
   } finally {
@@ -86,56 +112,128 @@ async function load(): Promise<void> {
   }
 }
 
-async function openStudent(studentId: string): Promise<void> {
-  selectedStudent.value = studentId
+function isCurrentDetail(studentId: string, version: number): boolean {
+  return selectedStudent.value === studentId && detailVersion === version
+}
+
+function resetDetail(): void {
+  notes.value = []
+  triggerRows.value = []
   noteText.value = ''
   message.value = null
-  detailError.value = null
-  triggerRows.value = []
+  noteActionError.value = null
+  notesError.value = null
+  triggersError.value = null
+  notesLoading.value = false
+  triggersLoading.value = false
+  isSavingNotes.value = false
+}
+
+function closeDetail(): void {
+  detailVersion += 1
+  selectedStudent.value = null
+  resetDetail()
+}
+
+async function loadNotes(studentId: string, version: number): Promise<void> {
+  notesError.value = null
+  notesLoading.value = true
   try {
-    notes.value = await listEwsFollowUps(studentId)
+    const result = await listEwsFollowUps(studentId)
+    if (isCurrentDetail(studentId, version)) notes.value = result
   } catch (err) {
-    detailError.value = formatError(err)
+    if (isCurrentDetail(studentId, version)) {
+      notes.value = []
+      notesError.value = formatError(err)
+    }
+  } finally {
+    if (isCurrentDetail(studentId, version)) notesLoading.value = false
   }
+}
+
+async function loadTriggerRows(studentId: string, version: number): Promise<void> {
+  if (!canViewReports.value) return
   triggersLoading.value = true
   try {
     const windowDays = page.value?.effective_window_days ?? 30
     const ends = new Date()
     const starts = new Date(ends.getTime() - windowDays * 24 * 60 * 60 * 1000)
-    const rows = await listAttendanceReportRows({
-      starts_on: starts.toISOString().slice(0, 10),
-      ends_on: ends.toISOString().slice(0, 10),
+    const query = {
+      starts_on: watchlistDate(starts),
+      ends_on: watchlistDate(ends),
+      timezone_name: watchlistTimezone,
       student_id: studentId,
-      limit: 10,
-    })
-    triggerRows.value = rows.items ?? []
-  } catch {
-    triggerRows.value = []
+      limit: triggerLimit,
+    }
+    // Filter before pagination; recent present sessions must not hide older triggers.
+    const [absences, lateArrivals] = await Promise.all([
+      listAttendanceReportRows({ ...query, status: 'absent' }),
+      listAttendanceReportRows({ ...query, status: 'late' }),
+    ])
+    if (isCurrentDetail(studentId, version) && canViewReports.value) {
+      triggerRows.value = [...absences.items, ...lateArrivals.items]
+        .sort((a, b) => Date.parse(b.session_opened_at) - Date.parse(a.session_opened_at))
+        .slice(0, triggerLimit)
+    }
+  } catch (err) {
+    if (isCurrentDetail(studentId, version) && canViewReports.value) {
+      triggersError.value = formatError(err)
+    }
   } finally {
-    triggersLoading.value = false
+    if (isCurrentDetail(studentId, version)) triggersLoading.value = false
   }
 }
 
-async function addNote(): Promise<void> {
-  if (!selectedStudent.value || !noteText.value.trim()) return
+function openStudent(studentId: string): void {
+  const version = ++detailVersion
+  resetDetail()
+  selectedStudent.value = studentId
+  void loadNotes(studentId, version)
+  void loadTriggerRows(studentId, version)
+}
+
+async function saveNoteAction(
+  action: (studentId: string) => Promise<unknown>,
+  afterSave?: () => void,
+): Promise<void> {
+  const studentId = selectedStudent.value
+  const version = detailVersion
+  if (!studentId || !canFollowUp.value || isSavingNotes.value || notesLoading.value) return
+  isSavingNotes.value = true
+  noteActionError.value = null
+  message.value = null
   try {
-    await createEwsFollowUp(selectedStudent.value, noteText.value.trim())
-    noteText.value = ''
-    notes.value = await listEwsFollowUps(selectedStudent.value)
-    message.value = 'Catatan tindak lanjut tersimpan.'
+    await action(studentId)
+    if (!isCurrentDetail(studentId, version)) return
+    afterSave?.()
+    await loadNotes(studentId, version)
   } catch (err) {
-    detailError.value = formatError(err)
+    if (isCurrentDetail(studentId, version)) noteActionError.value = formatError(err)
+  } finally {
+    if (isCurrentDetail(studentId, version)) isSavingNotes.value = false
   }
 }
 
-async function markDone(note: EwsFollowUp): Promise<void> {
-  if (!selectedStudent.value) return
-  try {
-    await updateEwsFollowUp(selectedStudent.value, note.id, 'done')
-    notes.value = await listEwsFollowUps(selectedStudent.value)
-  } catch (err) {
-    detailError.value = formatError(err)
-  }
+function addNote(): void {
+  const draft = noteText.value.trim()
+  if (!draft) return
+  void saveNoteAction(
+    (studentId) => createEwsFollowUp(studentId, draft),
+    () => {
+      noteText.value = ''
+      message.value = 'Catatan tindak lanjut tersimpan.'
+    },
+  )
+}
+
+function markDone(note: EwsFollowUp): void {
+  if (!notes.value.some((current) => current.id === note.id)) return
+  void saveNoteAction(
+    (studentId) => updateEwsFollowUp(studentId, note.id, 'done'),
+    () => {
+      message.value = 'Catatan tindak lanjut ditandai selesai.'
+    },
+  )
 }
 
 onMounted(() => void load())
@@ -146,7 +244,7 @@ onMounted(() => void load())
     <UiPageHeader
       eyebrow="Pemantauan"
       title="Sistem Peringatan Dini (Early Warning System)"
-      description="Pemantauan otomatis indikator ketidakhadiran dan keterlambatan praktikum siswa berdasarkan ambang batas akademik definitif."
+      description="Pantau ketidakhadiran dan keterlambatan praktikum berdasarkan ambang dan periode yang ditetapkan."
     >
       <template #actions>
         <UiButton
@@ -154,33 +252,33 @@ onMounted(() => void load())
           variant="primary"
           type="button"
           @click="page && openStudent(page.items[0].student_id)"
-          >Form Bimbingan Baru</UiButton
+          >Buka detail siswa pertama</UiButton
         >
       </template>
     </UiPageHeader>
     <p v-if="page" class="st-table__muted" data-testid="ews-thresholds">
-      Jendela {{ page.effective_window_days }} hari · ambang absen
+      Periode pantau: {{ page.effective_window_days }} hari · ambang absen
       {{ page.effective_absence_pct_threshold }}% · ambang terlambat
-      {{ page.effective_late_count_threshold }}x
+      {{ page.effective_late_count_threshold }} kali
     </p>
-    <p v-if="isLoading" class="st-table__muted">Memuat watchlist…</p>
+    <p v-if="isLoading" class="st-table__muted">Memuat daftar pantauan…</p>
     <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
 
     <div v-if="page" class="st-kpi">
       <UiStat
         label="Ambang keterlambatan"
-        :value="`> ${page.effective_late_count_threshold} sesi`"
-        caption="Maksimal toleransi kehadiran terlambat per semester"
+        :value="`≥ ${page.effective_late_count_threshold} sesi`"
+        caption="Sesi terlambat dalam jendela pantau"
         tone="warning"
       />
       <UiStat
         label="Ambang ketidakhadiran (absen)"
-        :value="`> ${page.effective_absence_pct_threshold}%`"
-        caption="Batas tanpa keterangan sah sebelum sanksi praktikum"
+        :value="`≥ ${page.effective_absence_pct_threshold}%`"
+        caption="Persentase absen dalam jendela pantau"
         tone="danger"
       />
       <UiStat
-        label="Total terpantau watchlist"
+        label="Siswa dalam pantauan"
         :value="`${page.pagination.total} siswa`"
         :caption="`${page.items.length} siswa pada halaman ini`"
         tone="info"
@@ -188,99 +286,113 @@ onMounted(() => void load())
     </div>
 
     <UiCard
-      title="Watchlist siswa terpantau EWS"
-      subtitle="Daftar siswa yang mencapai ambang batas anomali presensi pada periode semester berjalan."
+      title="Daftar pantauan siswa"
+      subtitle="Siswa yang mencapai ambang ketidakhadiran atau keterlambatan dalam periode pantau."
     >
-      <div class="st-tablewrap">
-        <table class="st-table">
-          <thead>
-            <tr>
-              <th scope="col">No</th>
-              <th scope="col">Nomor siswa</th>
-              <th scope="col">Nama siswa</th>
-              <th scope="col">Kelas</th>
-              <th scope="col">Indikator pemicu</th>
-              <th scope="col">Jumlah kejadian</th>
-              <th scope="col">Status</th>
-              <th scope="col"><span class="st-table__actions">Aksi</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="page && !page.items.length && !isLoading">
-              <td colspan="8"><UiEmptyState title="Belum ada siswa yang perlu perhatian" /></td>
-            </tr>
-            <tr
-              v-for="(st, i) in page?.items ?? []"
-              v-else
-              :key="st.student_id"
-              data-testid="ews-row"
-            >
-              <td class="st-table__num">{{ String(i + 1).padStart(2, '0') }}</td>
-              <td class="st-table__mono">{{ st.student_number }}</td>
-              <td>
-                <span class="st-table__who"
-                  ><UiAvatar :name="st.full_name" />{{ st.full_name }}</span
-                >
-              </td>
-              <td>{{ st.class_name }}</td>
-              <td>
-                <UiBadge
-                  :tone="
-                    page && st.absence_pct >= page.effective_absence_pct_threshold
-                      ? 'absent'
-                      : 'late'
-                  "
-                >
-                  {{
-                    page && st.absence_pct >= page.effective_absence_pct_threshold
-                      ? 'Akumulasi Absen'
-                      : 'Akumulasi Terlambat'
-                  }}
-                </UiBadge>
-              </td>
-              <td class="st-table__mono">
-                {{ st.absence_pct }}% absen · {{ st.late_count }}x terlambat
-              </td>
-              <td>
-                <UiBadge
-                  :tone="
-                    page && st.absence_pct >= page.effective_absence_pct_threshold
-                      ? 'absent'
-                      : 'late'
-                  "
-                >
-                  {{
-                    page && st.absence_pct >= page.effective_absence_pct_threshold
-                      ? 'Perlu Tindak Lanjut'
-                      : 'Dipantau'
-                  }}
-                </UiBadge>
-              </td>
-              <td class="st-table__actions">
-                <button class="st-rowbtn" type="button" @click="openStudent(st.student_id)">
-                  Detail siswa
-                </button>
-                <RouterLink
-                  v-if="canViewReports"
-                  class="st-link"
-                  :to="`/app/reports?student_number=${st.student_number}`"
-                  data-testid="ews-to-report"
-                  >Riwayat →</RouterLink
-                >
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <UiDataTable caption="Siswa yang perlu perhatian" :busy="isLoading">
+        <thead>
+          <tr>
+            <th scope="col" class="st-table__numeric">No.</th>
+            <th scope="col">Nomor siswa</th>
+            <th scope="col">Nama siswa</th>
+            <th scope="col">Kelas</th>
+            <th scope="col">Indikator pemicu</th>
+            <th scope="col">Jumlah kejadian</th>
+            <th scope="col">Status</th>
+            <th scope="col" class="st-table__actions">Aksi</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!page?.items.length">
+            <td colspan="8" class="st-table__empty">
+              <UiEmptyState
+                :title="
+                  isLoading
+                    ? 'Memuat data peringatan dini…'
+                    : error
+                      ? 'Peringatan dini belum dapat dimuat'
+                      : 'Belum ada siswa yang perlu perhatian'
+                "
+              />
+            </td>
+          </tr>
+          <tr
+            v-for="(st, i) in page?.items ?? []"
+            v-else
+            :key="st.student_id"
+            data-testid="ews-row"
+          >
+            <td class="st-table__numeric">{{ (currentPage - 1) * pageSize + i + 1 }}</td>
+            <td class="st-table__mono">{{ st.student_number }}</td>
+            <td>
+              <span class="st-table__who"><UiAvatar :name="st.full_name" />{{ st.full_name }}</span>
+            </td>
+            <td>{{ st.class_name }}</td>
+            <td>
+              <UiBadge
+                :tone="
+                  page && st.absence_pct >= page.effective_absence_pct_threshold ? 'absent' : 'late'
+                "
+              >
+                {{
+                  page && st.absence_pct >= page.effective_absence_pct_threshold
+                    ? 'Akumulasi Absen'
+                    : 'Akumulasi Terlambat'
+                }}
+              </UiBadge>
+            </td>
+            <td class="st-table__mono">
+              {{ st.absence_pct }}% absen · {{ st.late_count }} kali terlambat
+            </td>
+            <td>
+              <UiBadge
+                :tone="
+                  page && st.absence_pct >= page.effective_absence_pct_threshold ? 'absent' : 'late'
+                "
+              >
+                {{
+                  page && st.absence_pct >= page.effective_absence_pct_threshold
+                    ? 'Perlu Tindak Lanjut'
+                    : 'Dipantau'
+                }}
+              </UiBadge>
+            </td>
+            <td class="st-table__actions">
+              <UiRowAction
+                title="Lihat detail siswa"
+                icon="view"
+                @click="openStudent(st.student_id)"
+              >
+                Detail siswa
+              </UiRowAction>
+              <UiRowAction
+                v-if="canViewReports"
+                icon="history"
+                title="Lihat riwayat kehadiran"
+                :to="`/app/reports?student_number=${st.student_number}`"
+                data-testid="ews-to-report"
+                >Riwayat</UiRowAction
+              >
+            </td>
+          </tr>
+        </tbody>
+      </UiDataTable>
+      <UiPagination
+        :page="currentPage"
+        :total-pages="totalPages"
+        :page-size="pageSize"
+        :total="page?.pagination.total ?? 0"
+        :disabled="isLoading"
+        label="siswa terpantau"
+        @update:page="load"
+      />
     </UiCard>
 
-    <UiDrawer
-      v-if="selectedStudent !== null"
-      title="Detail peringatan dini"
-      @close="selectedStudent = null"
-    >
+    <UiDrawer v-if="selectedStudent !== null" title="Detail peringatan dini" @close="closeDetail">
       <div v-if="selectedStudent" data-testid="ews-detail">
-        <p v-if="detailError" class="st-alert st-alert--error" role="alert">{{ detailError }}</p>
+        <p v-if="noteActionError" class="st-alert st-alert--error" role="alert">
+          {{ noteActionError }}
+        </p>
         <p v-if="message" class="st-alert st-alert--success" role="status">{{ message }}</p>
         <div v-if="selectedRow" class="st-ewshead">
           <p class="st-ewshead__name">
@@ -293,7 +405,7 @@ onMounted(() => void load())
               >Status: {{ openNotesCount > 0 ? 'Terbuka' : 'Dipantau' }}</UiBadge
             >
           </p>
-          <p class="st-table__muted">{{ notes[0]?.author_name ?? 'Guru pengampu' }}</p>
+          <p v-if="notes[0]?.author_name" class="st-table__muted">{{ notes[0].author_name }}</p>
         </div>
         <div class="st-ewssec">
           <div class="st-ewssec__head">
@@ -301,19 +413,27 @@ onMounted(() => void load())
             <UiBadge :tone="riskTone">{{ riskLabel }}</UiBadge>
           </div>
           <p v-if="selectedRow" class="st-table__muted">
-            {{ selectedRow.absent_count }}x absen · {{ selectedRow.late_count }}x terlambat dari
-            {{ selectedRow.total_sessions }} sesi terpantau.
+            {{ selectedRow.absent_count }} kali absen · {{ selectedRow.late_count }} kali terlambat
+            dari {{ selectedRow.total_sessions }} sesi terpantau.
           </p>
         </div>
         <div class="st-ewssec">
           <div class="st-ewssec__head">
             <h3>Sesi terkait pemicu EWS</h3>
-            <span class="st-chip">{{ triggerList.length }} sesi perlu perhatian</span>
+            <span v-if="canViewReports && !triggersLoading && !triggersError" class="st-chip"
+              >{{ triggerRows.length }} sesi ditampilkan</span
+            >
           </div>
-          <p v-if="triggersLoading" class="st-table__muted">Memuat sesi terkait…</p>
-          <ol v-else-if="triggerList.length" class="st-ewslist">
+          <p v-if="!canViewReports" class="st-table__muted">
+            Rincian sesi membutuhkan izin Lihat Laporan. Ringkasan pemicu di atas tetap tersedia.
+          </p>
+          <p v-else-if="triggersLoading" class="st-table__muted">Memuat sesi terkait…</p>
+          <p v-else-if="triggersError" class="st-alert st-alert--error" role="alert">
+            Rincian sesi belum dapat dimuat. {{ triggersError }}
+          </p>
+          <ol v-else-if="triggerRows.length" class="st-ewslist">
             <li
-              v-for="(row, idx) in triggerList"
+              v-for="(row, idx) in triggerRows"
               :key="row.attendance_record_id ?? row.session_id"
               class="st-ewslist__item"
             >
@@ -332,20 +452,30 @@ onMounted(() => void load())
               }}</UiBadge>
             </li>
           </ol>
-          <p v-else class="st-table__muted">Tidak ada sesi absen/terlambat pada jendela pantau.</p>
+          <p v-else class="st-table__muted">
+            Tidak ada catatan absen atau terlambat dalam periode pantau.
+          </p>
         </div>
         <div class="st-ewssec">
           <div class="st-ewssec__head">
-            <h3>Riwayat tindak lanjut guru</h3>
-            <span class="st-table__muted">{{ openNotesCount }} catatan aktif</span>
+            <h3>Riwayat tindak lanjut</h3>
+            <span v-if="!notesLoading && !notesError" class="st-table__muted"
+              >{{ openNotesCount }} catatan aktif</span
+            >
           </div>
         </div>
-        <ul class="st-list">
+        <p v-if="notesLoading" class="st-table__muted" role="status">Memuat tindak lanjut…</p>
+        <p v-else-if="notesError" class="st-alert st-alert--error" role="alert">
+          Riwayat tindak lanjut belum dapat dimuat. {{ notesError }}
+        </p>
+        <p v-else-if="!notes.length" class="st-table__muted">Belum ada catatan tindak lanjut.</p>
+        <ul v-else class="st-list">
           <li v-for="n in notes" :key="n.id" class="st-list__item" data-testid="ews-note">
             <div>
               <p class="st-listrow__title">{{ n.author_name ?? 'Petugas' }}</p>
               <p class="st-listrow__desc">
-                {{ n.status }} · {{ formatDateTimeLocal(n.created_at) }}
+                {{ n.status === 'done' ? 'Selesai' : 'Terbuka' }} ·
+                {{ formatDateTimeLocal(n.created_at) }}
               </p>
               <p>{{ n.note }}</p>
             </div>
@@ -353,6 +483,7 @@ onMounted(() => void load())
               v-if="n.status === 'open' && canFollowUp"
               variant="secondary"
               type="button"
+              :disabled="isSavingNotes"
               @click="markDone(n)"
               >Tandai selesai</UiButton
             >
@@ -370,6 +501,7 @@ onMounted(() => void load())
               data-testid="ews-note-input"
               maxlength="2000"
               required
+              :disabled="isSavingNotes"
               rows="3"
             />
           </label>
@@ -380,9 +512,14 @@ onMounted(() => void load())
               :to="`/app/reports?student_number=${selectedStudentNumber}`"
               >Lihat Laporan Siswa</RouterLink
             >
-            <UiButton type="submit" variant="primary" data-testid="ews-note-save"
-              >+ Tambah Tindak Lanjut</UiButton
+            <UiButton
+              type="submit"
+              variant="primary"
+              data-testid="ews-note-save"
+              :disabled="isSavingNotes || notesLoading || !noteText.trim()"
             >
+              {{ isSavingNotes ? 'Menyimpan…' : 'Tambah tindak lanjut' }}
+            </UiButton>
           </div>
         </form>
         <RouterLink

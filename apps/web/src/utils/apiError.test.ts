@@ -26,6 +26,35 @@ describe('formatApiError', () => {
       'Kelas: Wajib dipilih. · Nama pertemuan: Wajib diisi.',
     )
   })
+  it('membedakan field kosong, batas panjang, dan batas angka', () => {
+    const err = apiError('Request validation failed.', [
+      {
+        field: 'body.reason',
+        message: 'String should have at least 10 characters',
+        code: 'string_too_short',
+      },
+      {
+        field: 'body.reason',
+        message: 'String should have at most 120 characters',
+        code: 'string_too_long',
+      },
+      { field: 'body.code', message: 'Field required', code: 'missing' },
+      {
+        field: 'body.weekday',
+        message: 'Input should be a valid integer, invalid text',
+        code: 'int_parsing',
+      },
+      {
+        field: 'body.weekday',
+        message: 'Input should be less than or equal to 6',
+        code: 'less_than_equal',
+      },
+    ])
+    expect(formatApiError(err, 'Gagal.')).toBe(
+      'Alasan: Isi minimal 10 karakter. · Alasan: Isi maksimal 120 karakter. · ' +
+        'Kode: Wajib diisi. · Hari: Masukkan bilangan bulat. · Hari: Nilai maksimal 6.',
+    )
+  })
   it('memakai pesan server bila tidak ada detail', () => {
     const err = apiError('Siswa sudah memiliki catatan presensi.')
     expect(formatApiError(err, 'Gagal.')).toBe('Siswa sudah memiliki catatan presensi.')

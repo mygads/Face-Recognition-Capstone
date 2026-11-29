@@ -3,7 +3,10 @@ import { stubNoActiveBrowserSession } from './session-fixture'
 
 test('AI_EDGE dashboard shows its single preview and accepted student identity', async ({
   page,
+  baseURL,
 }) => {
+  if (!baseURL) throw new Error('Camera preview fixture requires a Playwright baseURL')
+  const origin = new URL(baseURL).origin
   let attendanceRecorded = false
   let recognitionState = 'waiting_for_calibration'
   await page.route('**/api/v1/**', (route) =>
@@ -99,7 +102,7 @@ test('AI_EDGE dashboard shows its single preview and accepted student identity',
       'base64',
     )
     const headers = {
-      'Access-Control-Allow-Origin': 'http://127.0.0.1:4173',
+      'Access-Control-Allow-Origin': origin,
       'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Presensi-Preview-Token',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Cache-Control': 'no-store',

@@ -90,6 +90,34 @@ async function openDrawer(
 }
 
 describe('drawer kelola staf per role', () => {
+  it('membuka halaman akun berikutnya dari API dan tetap menampilkan tabel', async () => {
+    const wrapper = await openDrawer(['TEACHER'], false)
+    try {
+      api.listAccounts.mockResolvedValueOnce({
+        items: [account('akun-21', ['LABORANT'])],
+        pagination: { total: 21, limit: 20, offset: 0 },
+      })
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Muat ulang')!
+        .trigger('click')
+      await flushPromises()
+      expect(wrapper.get('table').text()).toContain('Nama akun-21')
+
+      api.listAccounts.mockResolvedValueOnce({
+        items: [account('akun-22', ['LABORANT'])],
+        pagination: { total: 21, limit: 20, offset: 20 },
+      })
+      await wrapper.get('button[aria-label="Halaman 2"]').trigger('click')
+      await flushPromises()
+      expect(api.listAccounts).toHaveBeenLastCalledWith({ limit: 20, offset: 20 })
+      expect(wrapper.get('table').text()).toContain('Nama akun-22')
+      expect(wrapper.get('[aria-current="page"]').text()).toBe('2')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('guru: hanya seksi guru + mode sesi, tanpa seksi laboran', async () => {
     const wrapper = await openDrawer(['TEACHER'], true, {
       base_permissions: ['session_view', 'reports_read'],
@@ -103,7 +131,7 @@ describe('drawer kelola staf per role', () => {
       expect(wrapper.text()).toContain('Penugasan guru')
       expect(wrapper.text()).toContain('Mode pembukaan sesi (guru)')
       expect(wrapper.text()).not.toContain('Penugasan laboran')
-      expect(wrapper.text()).not.toContain('Hak akses opsional')
+      expect(wrapper.text()).not.toContain('Hak akses tambahan diperbarui')
       expect(wrapper.text()).toContain('Akses bawaan guru')
       expect(wrapper.text()).toContain('Pantau Sesi')
       expect(wrapper.text()).toContain('Lihat Laporan')
@@ -185,6 +213,21 @@ describe('drawer kelola staf per role', () => {
     }
   })
 
+  it('menandai kelompok secara campuran ketika baru sebagian izin diberikan', async () => {
+    const wrapper = await openDrawer(['LABORANT'], true, {
+      base_permissions: [],
+      extra_permissions: ['session_view'],
+      grantable: ['session_view', 'session_operate'],
+    })
+    try {
+      const checkbox = wrapper.get<HTMLInputElement>('label.accounts-view__select-all input')
+      expect(checkbox.element.checked).toBe(false)
+      expect(checkbox.element.indeterminate).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('memilih semua izin tambahan dengan prasyarat sebelum izin turunannya', async () => {
     const grantable = [
       'attendance_correct_closed',
@@ -226,6 +269,95 @@ describe('drawer kelola staf per role', () => {
     } finally {
       wrapper.unmount()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it.each([
+    { initial: [], checked: true, operation: 'grantOptionalPermission' as const },
+    { initial: ['reports_read'], checked: false, operation: 'revokeOptionalPermission' as const },
+  ])(
+    'mengembalikan tampilan centang apabila server menolak $operation',
+    async ({ initial, checked, operation }) => {
+      const wrapper = await openDrawer(['LABORANT'], true, {
+        base_permissions: [],
+        extra_permissions: initial,
+        grantable: ['reports_read'],
+      })
+      try {
+        api[operation].mockRejectedValueOnce(new Error('dependency denied'))
+        const box = wrapper
+          .get('li.accounts-view__permission-item')
+          .get<HTMLInputElement>('input[type="checkbox"]')
+        expect(box.element.checked).toBe(!checked)
+        await box.setValue(checked)
+        await flushPromises()
+        expect(api[operation]).toHaveBeenLastCalledWith('akun-1', 'reports_read')
+        expect(wrapper.get('[role="alert"]').text()).toMatch(/tidak dapat diproses/)
+        expect(box.element.checked).toBe(!checked)
+        expect(box.element.disabled).toBe(false)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('mencegah penonaktifan staf tanpa alasan yang berisi', async () => {
+    const wrapper = await openDrawer(['TEACHER'])
+    try {
+      api.updateStaffAccount.mockClear()
+      const settings = wrapper.get('section[aria-labelledby="account-settings-heading"]')
+      await settings.get('select').setValue('false')
+      const reason = settings.get('input[maxlength="500"]')
+      expect(reason.attributes('required')).toBeDefined()
+      await reason.setValue('   ')
+      await settings.get('form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('Masukkan alasan penonaktifan')
+      expect(api.updateStaffAccount).not.toHaveBeenCalled()
+      api.updateStaffAccount.mockResolvedValueOnce({
+        ...account('akun-1', ['TEACHER']),
+        is_active: false,
+      })
+      await reason.setValue('  Selesai uji  ')
+      await settings.get('form').trigger('submit')
+      await flushPromises()
+      expect(api.updateStaffAccount).toHaveBeenLastCalledWith(
+        'akun-1',
+        expect.objectContaining({ is_active: false, deactivation_reason: 'Selesai uji' }),
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('menyegarkan penugasan dan akses bawaan setelah perubahan role', async () => {
+    const wrapper = await openDrawer(['LABORANT'], true, {
+      base_permissions: ['device_operate'],
+      extra_permissions: [],
+      grantable: [],
+    })
+    try {
+      expect(wrapper.get('[data-testid="base-permissions"]').text()).toContain(
+        'Operasikan Perangkat',
+      )
+      api.updateStaffAccount.mockResolvedValueOnce(account('akun-1', ['TEACHER']))
+      api.listPermissionGrants.mockResolvedValueOnce({
+        base_permissions: ['session_view'],
+        extra_permissions: [],
+        grantable: ['attendance_correct_closed'],
+      })
+      await wrapper.get('[data-testid="edit-role"]').setValue('TEACHER')
+      await wrapper
+        .get('section[aria-labelledby="account-settings-heading"] form')
+        .trigger('submit')
+      await flushPromises()
+      expect(api.listTeacherAssignments).toHaveBeenLastCalledWith('akun-1')
+      expect(wrapper.text()).toContain('Penugasan guru')
+      const basePermissions = wrapper.get('[data-testid="base-permissions"]').text()
+      expect(basePermissions).toContain('Pantau Sesi')
+      expect(basePermissions).not.toContain('Operasikan Perangkat')
+    } finally {
+      wrapper.unmount()
     }
   })
 

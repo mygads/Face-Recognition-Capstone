@@ -123,7 +123,7 @@ hardware target, atau benchmark deployment belum diukur di PC/STB nyata.
 Sisa tugas manual (butuh hardware lab): **P0-5** kalibrasi threshold lokal ·
 **P2-1** field test + benchmark hardware · **P2-2** sisa kamera fisik +
 field test (Postgres live + Playwright parity sudah TERBUKTI via
-`scripts/live-uat.py` 25 checks). Detail status/pemilik:
+`scripts/live-uat.py` pada database sintetis bersih). Detail status/pemilik:
 [docs/backlog.md](docs/backlog.md).
 
 Catatan: `docs/final-audit.md` (2026-10-02) sudah basi dan dihapus saat

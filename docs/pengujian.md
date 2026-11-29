@@ -171,7 +171,7 @@ tanpa mock (data sintetis saja): bootstrap login, ganti password, akun
 guru, lab/kelas/siswa/membership, jadwal, buka sesi, registrasi device +
 kredensial + heartbeat, recognition event → `attendance_recorded`,
 idempotensi event-UUID, snapshot dashboard, GZip on-the-wire, tutup sesi
-(25 checks). Playwright `attendance-live-parity.spec.ts` memverifikasi
+(pada database sintetis bersih; jalur ulang dapat memakai jumlah cek berbeda). Playwright `attendance-live-parity.spec.ts` memverifikasi
 paritas API+web nyata. Sisa manual: kamera fisik + field test.
 
 ```bash

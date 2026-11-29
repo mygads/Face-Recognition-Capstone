@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from presensi_api.api.security.dependencies import get_current_user
-from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
+from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceSession,
@@ -625,3 +625,95 @@ def test_class_delete_archives_schedules_and_prevents_new_sessions(
     with api_database() as session:
         stored_schedule = session.get(PracticumSchedule, UUID(created.json()["id"]))
         assert stored_schedule is not None and stored_schedule.is_active is False
+
+
+def test_delegated_laborant_can_manage_assigned_schedule_without_operating_session(
+    api_database: sessionmaker[Session],
+) -> None:
+    class_a, class_b, labs = setup_master_data()
+    teacher_a = str(UUID(int=43))
+    teacher_b = str(UUID(int=44))
+    start = upcoming_weekday(1) + timedelta(days=7)
+    created_account = request(
+        "POST",
+        "/api/v1/accounts",
+        {
+            "email": "scheduler@example.test",
+            "full_name": "Test delegated scheduler",
+            "role": "LABORANT",
+            "password": "ScheduleAccount1!",
+        },
+    )
+    assert created_account.status_code == 201, created_account.text
+    account = created_account.json()
+    for classroom, lab, teacher in (
+        (class_a, labs["a"], teacher_a),
+        (class_b, labs["b"], teacher_b),
+    ):
+        assert request(
+            "POST",
+            "/api/v1/accounts/class-laboratories",
+            {"class_id": classroom["id"], "laboratory_id": lab["id"]},
+        ).is_success
+        assert request(
+            "POST",
+            f"/api/v1/accounts/{teacher}/teacher-assignments",
+            {"class_id": classroom["id"], "starts_on": start.isoformat()},
+        ).is_success
+    assert request(
+        "POST",
+        f"/api/v1/accounts/{account['id']}/laborant-assignments",
+        {"laboratory_id": labs["a"]["id"]},
+    ).is_success
+    principal = AuthenticatedUser(
+        id=UUID(account["id"]),
+        email=account["email"],
+        full_name=account["full_name"],
+        roles=frozenset({RoleCode.LABORANT}),
+        extra_permissions=frozenset(
+            {Permission.SCHEDULE_READ, Permission.SCHEDULE_MANAGE}
+        ),
+    )
+    assert Permission.SESSION_OPERATE not in principal.permissions
+    app.dependency_overrides[get_current_user] = lambda: principal
+    teacher_endpoint = "/api/v1/schedules/teachers"
+    assert request("GET", teacher_endpoint).json() == []
+    scoped_teacher_endpoint = (
+        teacher_endpoint + f"?class_id={class_a['id']}&laboratory_id={labs['a']['id']}"
+    )
+    candidates = request(
+        "GET", scoped_teacher_endpoint + f"&effective_on={start.isoformat()}"
+    )
+    assert candidates.status_code == 200, candidates.text
+    assert [choice["id"] for choice in candidates.json()] == [teacher_a]
+    assert (
+        request(
+            "GET",
+            scoped_teacher_endpoint + f"&effective_on={start - timedelta(days=1)}",
+        ).json()
+        == []
+    )
+
+    endpoint = "/api/v1/schedules"
+    payload_a = payload(
+        class_a["id"],
+        labs["a"]["id"],
+        teacher_a,
+        effective_from=start.isoformat(),
+        effective_through=start.isoformat(),
+    )
+    response = request("POST", endpoint, payload_a)
+    assert response.status_code == 201, response.text
+    schedule_path = f"{endpoint}/{response.json()['id']}"
+    edited = request("PATCH", schedule_path, {"subject": "Jadwal Laboran diedit"})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["subject"] == "Jadwal Laboran diedit"
+    assert request("POST", endpoint, payload_a).status_code == 409
+    duplicate = request(
+        "POST",
+        schedule_path + "/duplicates",
+        {"additional_weeks": 1, "start_date": (start + timedelta(days=7)).isoformat()},
+    )
+    assert duplicate.status_code == 201, duplicate.text
+    assert len(duplicate.json()["duplicates"]) == 1
+    assert request("DELETE", schedule_path).is_success

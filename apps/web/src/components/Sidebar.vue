@@ -5,13 +5,14 @@ import { useAuthStore } from '../stores/auth'
 
 defineOptions({ name: 'AppSidebar' })
 
-defineProps<{
+const props = defineProps<{
   collapsed: boolean
   mobileOpen: boolean
 }>()
 
 const emit = defineEmits<{
   navigate: []
+  expand: []
 }>()
 
 interface MenuChild {
@@ -295,6 +296,12 @@ const menuGroups = computed<MenuGroup[]>(() => {
       to: '/app/camera-preview',
       testid: 'camera-preview-link',
     })
+    infra.push({
+      label: 'Layar Presensi',
+      icon: 'visibility',
+      to: '/app/kiosks',
+      testid: 'kiosks-link',
+    })
   }
   if (infra.length) {
     const akademikIdx = groups.findIndex((g) => g.heading === 'Presensi')
@@ -314,6 +321,11 @@ function isEntryActive(entry: Pick<MenuEntry, 'to' | 'activeWhen' | 'children'>)
 }
 
 function toggleGroup(key: string): void {
+  if (props.collapsed) {
+    expandedGroups.value[key] = true
+    emit('expand')
+    return
+  }
   expandedGroups.value[key] = !expandedGroups.value[key]
 }
 </script>
@@ -355,6 +367,8 @@ function toggleGroup(key: string): void {
             :class="{ 'app-sidebar__link--active': isEntryActive(entry) }"
             :to="entry.to"
             :data-testid="entry.testid"
+            :aria-label="entry.label"
+            :title="collapsed ? entry.label : undefined"
             @click="emit('navigate')"
           >
             <span class="st-material-icon" aria-hidden="true">{{ entry.icon }}</span>
@@ -365,7 +379,12 @@ function toggleGroup(key: string): void {
               class="app-sidebar__link app-sidebar__group-toggle"
               :class="{ 'app-sidebar__link--active': isEntryActive(entry) }"
               type="button"
-              :aria-expanded="entry.groupKey ? expandedGroups[entry.groupKey] : true"
+              :aria-label="entry.label"
+              :title="collapsed ? entry.label : undefined"
+              :aria-expanded="
+                !collapsed && (entry.groupKey ? expandedGroups[entry.groupKey] : true)
+              "
+              :aria-controls="`app-sidebar-group-${entry.groupKey}`"
               @click="entry.groupKey && toggleGroup(entry.groupKey)"
             >
               <span class="st-material-icon" aria-hidden="true">{{ entry.icon }}</span>
@@ -375,7 +394,8 @@ function toggleGroup(key: string): void {
               >
             </button>
             <div
-              v-if="!entry.groupKey || expandedGroups[entry.groupKey]"
+              v-show="!collapsed && (!entry.groupKey || expandedGroups[entry.groupKey])"
+              :id="`app-sidebar-group-${entry.groupKey}`"
               class="app-sidebar__group-children"
             >
               <RouterLink

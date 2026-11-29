@@ -25,6 +25,7 @@ const devices = [
   {
     device_id: 'dev-1',
     name: 'Pintu Masuk 01',
+    laboratory_id: 'lab-1',
     laboratory_name: 'Lab Kimia 1',
     health_status: 'online',
     last_seen_at: '2026-11-06T06:20:00Z',
@@ -34,9 +35,11 @@ const sessions = [
   {
     id: 'sess-1',
     status: 'active',
+    opened_at: '2026-11-06T06:20:00Z',
     opened_automatically: true,
     subject: 'Praktikum Kimia: Uji Larutan',
     class_name: 'XI IPA 1',
+    laboratory_id: 'lab-1',
     laboratory_name: 'Lab Kimia 1',
     teacher_name: 'Bu Rani',
     student_count: 28,
@@ -145,7 +148,7 @@ describe('dashboard admin ala Stitch B01-03', () => {
     expect(text).toContain('Pantau presensi, kondisi kamera, dan siswa yang perlu perhatian.')
     expect(text).toContain('Sesi Praktikum Aktif')
     expect(text).toContain('Kesiapan Perangkat Kamera')
-    expect(text).toContain('Aksi Cepat Operasional')
+    expect(text).toContain('Aksi cepat')
     expect(text).toContain('Siswa Terpantau EWS')
     expect(text).toContain('Lab Kimia 1')
     expect(text).toContain('Buka Sesi Presensi')
@@ -203,6 +206,46 @@ describe('dashboard admin ala Stitch B01-03', () => {
     })
     expect(wrapper.get('[data-testid="report-total"]').text()).toBe('9')
     expect(wrapper.get('[data-testid="report-present"]').text()).toBe('5')
+    await dateInput.setValue('')
+    expect(wrapper.text()).toContain('Pilih tanggal rekap')
+    expect(wrapper.find('[data-testid="report-total"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('menyaring KPI sesi dan perangkat berdasarkan lab, tetapi memberi label pada EWS global', async () => {
+    api.listLaboratories.mockResolvedValue({
+      items: [...labs, { id: 'lab-2', code: 'FIS2', name: 'Lab Fisika 2', is_active: true }],
+    })
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    await flushPromises()
+    await wrapper.get('select[aria-label="Filter laboratorium"]').setValue('lab-2')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="dashboard-active-session-status"]').text()).toBe(
+      'Tidak aktif',
+    )
+    expect(wrapper.text()).toContain('Online 0%')
+    expect(wrapper.text()).toContain('Seluruh sekolah')
+    expect(api.getAttendanceReportSummary).toHaveBeenLastCalledWith(
+      expect.objectContaining({ laboratory_id: 'lab-2' }),
+    )
+    wrapper.unmount()
+  })
+
+  it('membedakan kegagalan memuat data dari nilai nol dan menyediakan percobaan ulang', async () => {
+    api.listDevices.mockRejectedValueOnce(new Error('device data unavailable'))
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Angka atau daftar yang kosong belum tentu nol')
+    const retry = wrapper.findAll('button').find((button) => button.text() === 'Muat ulang')
+    expect(retry).toBeDefined()
+    await retry?.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Angka atau daftar yang kosong belum tentu nol')
+    expect(wrapper.text()).toContain('Online 100%')
     wrapper.unmount()
   })
 })
@@ -222,6 +265,35 @@ describe('dashboard guru ala Stitch B01-04', () => {
     expect(html).not.toContain('similarity')
     expect(wrapper.findAll('[data-testid="at-risk-row"]')).toHaveLength(1)
   })
+})
+
+describe('running sessions across dashboard roles', () => {
+  it.each([
+    ['admin', adminAccount, 'Praktikum Override'],
+    ['teacher', teacherAccount, 'Praktikum Override'],
+    ['laborant', laboranAccount(['session_view']), '1 sesi berjalan pada lab penugasan Anda'],
+  ])(
+    'includes a manual override that is still running for %s',
+    async (_role, account, expected) => {
+      api.listAttendanceSessions.mockImplementation(async ({ status }) => ({
+        items:
+          status === 'manual_override'
+            ? [{ ...sessions[0], status: 'manual_override', subject: 'Praktikum Override' }]
+            : [],
+      }))
+      const wrapper = mount(DashboardView, {
+        global: { plugins: [piniaWith(account), testRouter()] },
+      })
+      await flushPromises()
+      expect(wrapper.text()).toContain(expected)
+      expect(api.listAttendanceSessions).toHaveBeenCalledWith({
+        status: 'manual_override',
+        limit: 100,
+        offset: 0,
+      })
+      wrapper.unmount()
+    },
+  )
 })
 
 describe('dashboard laboran ala Stitch B01-06/B01-07', () => {
@@ -249,5 +321,37 @@ describe('dashboard laboran ala Stitch B01-06/B01-07', () => {
     expect(text).toContain('Preview kamera')
     expect(text).toContain('Pantau sesi')
     expect(text).toContain('Lihat laporan')
+  })
+
+  it('tidak menyebut tersinkron jika kamera belum melaporkan antrean', async () => {
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(laboranAccount()), testRouter()] },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Status antrean belum tersedia')
+    expect(wrapper.text()).not.toContain('Tersinkron')
+  })
+
+  it('hanya menampilkan data antrean dari perangkat online dengan laporan', async () => {
+    api.listDevices.mockResolvedValue({
+      items: [
+        { ...devices[0], pending_events: 3, dead_letter_events: 2 },
+        {
+          ...devices[0],
+          device_id: 'dev-2',
+          health_status: 'offline',
+          pending_events: 99,
+          dead_letter_events: 99,
+        },
+      ],
+    })
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(laboranAccount()), testRouter()] },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('3 menunggu')
+    expect(wrapper.text()).toContain('2 gagal dikirim')
+    expect(wrapper.text()).toContain('1 dari 2 perangkat')
+    expect(wrapper.text()).not.toContain('99 menunggu')
   })
 })

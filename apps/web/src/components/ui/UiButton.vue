@@ -76,7 +76,7 @@ const cls = computed(() => [
 .st-btn--danger {
   background: var(--st-danger);
   border-color: var(--st-danger);
-  color: #fff;
+  color: var(--st-on-danger);
 }
 .st-btn--disabled,
 .st-btn:disabled {

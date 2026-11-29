@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { todayLocalISO } from '../utils/dateFormat'
 import {
   createSchedule,
@@ -46,11 +46,27 @@ type ScheduleForm = {
 
 const weekdays = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu']
 const auth = useAuthStore()
-const canAssignTeacher = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
+const isAdministrator = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
+const isDelegatedScheduler = computed(
+  () =>
+    !isAdministrator.value &&
+    (auth.account?.roles.includes('LABORANT') ?? false) &&
+    !(auth.account?.roles.includes('TEACHER') ?? false) &&
+    (auth.account?.permissions.includes('schedule_read') ?? false) &&
+    (auth.account?.permissions.includes('schedule_manage') ?? false),
+)
+const canAssignTeacher = computed(() => isAdministrator.value || isDelegatedScheduler.value)
 const rows = ref<Schedule[]>([])
 const classes = ref<SchoolClass[]>([])
 const laboratories = ref<Laboratory[]>([])
 const teachers = ref<ScheduleTeacher[]>([])
+const scopedTeachers = ref<ScheduleTeacher[]>([])
+const scopedTeachersLoading = ref(false)
+const scopedTeachersError = ref(false)
+const originalSchedule = ref<Schedule | null>(null)
+let teachersRequest = 0
+const optionsState = ref<'loading' | 'ready' | 'error'>('loading')
+const optionsError = ref<string | null>(null)
 const total = ref(0)
 const page = ref(0)
 const pageSize = 10
@@ -66,6 +82,85 @@ const isFormOpen = ref(false)
 const editingId = ref<string | null>(null)
 const selected = ref<Schedule | null>(null)
 const form = ref<ScheduleForm>(emptyForm())
+const legacyTeacher = computed<ScheduleTeacher | null>(() => {
+  const original = originalSchedule.value
+  if (!original) return null
+  if (
+    original.class_id !== form.value.class_id ||
+    original.laboratory_id !== form.value.laboratory_id ||
+    original.effective_from !== form.value.effective_from ||
+    (original.effective_through ?? '') !== form.value.effective_through
+  )
+    return null
+  return { id: original.teacher_user_id, full_name: original.teacher_name }
+})
+const availableTeachers = computed(() => {
+  if (!isDelegatedScheduler.value) return teachers.value
+  const choices = scopedTeachers.value
+  const legacy = legacyTeacher.value
+  return legacy && !choices.some(({ id }) => id === legacy.id) ? [...choices, legacy] : choices
+})
+const scopedTeacherHint = computed(() => {
+  if (!isDelegatedScheduler.value) return undefined
+  if (!form.value.class_id || !form.value.laboratory_id || !form.value.effective_from) {
+    return 'Pilih kelas, laboratorium, dan tanggal berlaku terlebih dahulu.'
+  }
+  if (scopedTeachersLoading.value) return 'Memuat daftar guru yang ditugaskan…'
+  if (scopedTeachersError.value) return 'Daftar guru belum dapat dimuat. Pilih ulang data jadwal.'
+  if (!availableTeachers.value.length) {
+    return 'Belum ada guru yang dapat dipilih. Minta admin menghubungkan kelas ke lab dan menugaskan guru pada tanggal jadwal.'
+  }
+  return 'Hanya guru aktif dengan penugasan kelas pada tanggal ini yang ditampilkan.'
+})
+
+async function loadScopedTeachers(): Promise<void> {
+  const request = ++teachersRequest
+  scopedTeachers.value = []
+  scopedTeachersError.value = false
+  const { class_id, laboratory_id, effective_from } = form.value
+  if (
+    !isFormOpen.value ||
+    !isDelegatedScheduler.value ||
+    !class_id ||
+    !laboratory_id ||
+    !effective_from
+  ) {
+    scopedTeachersLoading.value = false
+    if (isDelegatedScheduler.value && isFormOpen.value) form.value.teacher_user_id = ''
+    return
+  }
+  scopedTeachersLoading.value = true
+  try {
+    const choices = await listScheduleTeachers({
+      class_id,
+      laboratory_id,
+      effective_on: effective_from,
+    })
+    if (request !== teachersRequest) return
+    scopedTeachers.value = choices
+    if (!availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id)) {
+      form.value.teacher_user_id =
+        availableTeachers.value.length === 1 ? (availableTeachers.value[0]?.id ?? '') : ''
+    }
+  } catch {
+    if (request === teachersRequest) {
+      scopedTeachersError.value = true
+      form.value.teacher_user_id = legacyTeacher.value?.id ?? ''
+    }
+  } finally {
+    if (request === teachersRequest) scopedTeachersLoading.value = false
+  }
+}
+watch(
+  () => [
+    isFormOpen.value,
+    form.value.class_id,
+    form.value.laboratory_id,
+    form.value.effective_from,
+  ],
+  () => void loadScopedTeachers(),
+)
+
 const duplicateTarget = ref<Schedule | null>(null)
 const isDuplicateOpen = ref(false)
 const isDuplicating = ref(false)
@@ -254,17 +349,21 @@ async function loadRows(): Promise<void> {
 }
 
 async function loadOptions(): Promise<void> {
+  optionsState.value = 'loading'
+  optionsError.value = null
   try {
     const [classPage, labPage, teacherOptions] = await Promise.all([
       listClasses({ limit: 100, offset: 0, is_active: true }),
       listLaboratories({ limit: 100, offset: 0, is_active: true }),
-      listScheduleTeachers(),
+      isDelegatedScheduler.value ? Promise.resolve([]) : listScheduleTeachers(),
     ])
     classes.value = classPage.items
     laboratories.value = labPage.items
     teachers.value = teacherOptions
+    optionsState.value = 'ready'
   } catch (error) {
-    errorMessage.value = formatError(error)
+    optionsError.value = formatError(error)
+    optionsState.value = 'error'
   }
 }
 
@@ -279,7 +378,9 @@ function submitFilters(): void {
 }
 
 function openCreate(): void {
+  if (optionsState.value !== 'ready') return
   editingId.value = null
+  originalSchedule.value = null
   selected.value = null
   form.value = emptyForm()
   const ownTeacher = teachers.value.find((teacher) => teacher.id === auth.account?.id)
@@ -289,7 +390,8 @@ function openCreate(): void {
 }
 
 function openEdit(schedule: Schedule): void {
-  selected.value = schedule
+  selected.value = null
+  originalSchedule.value = schedule
   editingId.value = schedule.id
   form.value = {
     class_id: schedule.class_id,
@@ -358,6 +460,17 @@ async function submitForm(): Promise<void> {
   if (!form.value.laboratory_id) missing.push('Laboratorium')
   if (!form.value.teacher_user_id) missing.push('Guru')
   if (!form.value.subject.trim()) missing.push('Nama pertemuan')
+  if (
+    isDelegatedScheduler.value &&
+    (scopedTeachersLoading.value ||
+      !availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id))
+  ) {
+    formError.value =
+      scopedTeachersLoading.value || scopedTeachersError.value || !availableTeachers.value.length
+        ? (scopedTeacherHint.value ?? 'Pilih guru yang ditugaskan ke kelas ini.')
+        : 'Pilih guru yang ditugaskan ke kelas ini.'
+    return
+  }
   if (missing.length) {
     formError.value = 'Lengkapi dulu: ' + missing.join(', ') + '.'
     return
@@ -396,6 +509,12 @@ const isTeacher = computed(
     (auth.account?.roles.includes('TEACHER') ?? false) &&
     !(auth.account?.roles.includes('ADMIN') ?? false),
 )
+const isLaborant = computed(
+  () =>
+    (auth.account?.roles.includes('LABORANT') ?? false) &&
+    !(auth.account?.roles.includes('ADMIN') ?? false) &&
+    !isTeacher.value,
+)
 const canManageSchedule = computed(() => {
   const roles = auth.account?.roles ?? []
   if (roles.includes('ADMIN') || roles.includes('TEACHER')) return true
@@ -427,6 +546,24 @@ function changeWeekday(value: string): void {
   void loadRows()
 }
 
+const hasFilters = computed(
+  () =>
+    dayScope.value !== 'week' ||
+    weekdayFilter.value !== '' ||
+    statusFilter.value !== 'active' ||
+    Boolean(searchText.value || search.value),
+)
+
+function resetFilters(): void {
+  dayScope.value = 'week'
+  weekdayFilter.value = ''
+  statusFilter.value = 'active'
+  searchText.value = ''
+  search.value = ''
+  page.value = 0
+  void loadRows()
+}
+
 function changeStatus(value: string): void {
   statusFilter.value = value
   page.value = 0
@@ -434,6 +571,7 @@ function changeStatus(value: string): void {
 }
 
 function requestDelete(schedule: Schedule): void {
+  selected.value = null
   pendingDelete.value = schedule
   deleteError.value = null
 }
@@ -470,30 +608,52 @@ function goToPage(nextPage: number): void {
 <template>
   <div class="st-page">
     <UiPageHeader
-      :title="isTeacher ? 'Jadwal Saya' : 'Jadwal Praktikum'"
+      :title="isTeacher ? 'Jadwal Saya' : isLaborant ? 'Jadwal Laboratorium' : 'Jadwal Praktikum'"
       :description="
         isTeacher
           ? 'Jadwal praktikum untuk kelas penugasan Anda.'
-          : 'Agenda praktikum semua kelas, lab, dan guru.'
+          : isLaborant
+            ? 'Jadwal praktikum di laboratorium penugasan Anda.'
+            : 'Jadwal praktikum untuk semua kelas, laboratorium, dan guru.'
       "
     >
       <template #actions>
-        <UiButton v-if="canManageSchedule" variant="primary" @click="openCreate"
-          >+ Tambah Jadwal</UiButton
+        <UiButton
+          v-if="canManageSchedule"
+          variant="primary"
+          :disabled="optionsState !== 'ready'"
+          :aria-busy="optionsState === 'loading' ? 'true' : undefined"
+          @click="openCreate"
+          ><span class="st-material-icon" aria-hidden="true">add</span>Tambah Jadwal</UiButton
         >
-        <span v-else class="st-table__muted">Mode baca saja - membutuhkan izin Kelola Jadwal.</span>
+        <span v-else class="st-table__muted"
+          >Akses baca saja. Untuk mengubah jadwal, diperlukan izin Kelola Jadwal.</span
+        >
       </template>
     </UiPageHeader>
 
+    <p v-if="canManageSchedule && optionsState === 'loading'" class="st-table__muted" role="status">
+      Memuat pilihan kelas, laboratorium, dan guru…
+    </p>
+    <div v-else-if="canManageSchedule && optionsError" class="st-alert st-alert--error">
+      <p role="alert">Pilihan jadwal belum dapat dimuat. {{ optionsError }}</p>
+      <UiButton variant="secondary" size="sm" @click="loadOptions">Muat ulang pilihan</UiButton>
+    </div>
     <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>
     <p v-if="successMessage" class="st-alert st-alert--success" role="status">
       {{ successMessage }}
     </p>
 
-    <div class="st-toolbar">
+    <form
+      class="st-toolbar schedule-filters"
+      role="search"
+      aria-label="Cari dan saring jadwal"
+      @submit.prevent="submitFilters"
+    >
       <div class="st-scope" role="group" aria-label="Rentang jadwal">
         <button
           type="button"
+          :aria-pressed="dayScope === 'today'"
           :class="{ 'st-scope--active': dayScope === 'today' }"
           @click="setScope('today')"
         >
@@ -501,6 +661,7 @@ function goToPage(nextPage: number): void {
         </button>
         <button
           type="button"
+          :aria-pressed="dayScope === 'week'"
           :class="{ 'st-scope--active': dayScope === 'week' }"
           @click="setScope('week')"
         >
@@ -508,46 +669,65 @@ function goToPage(nextPage: number): void {
         </button>
         <button
           type="button"
+          :aria-pressed="dayScope === 'all'"
           :class="{ 'st-scope--active': dayScope === 'all' }"
           @click="setScope('all')"
         >
           Semua Jadwal
         </button>
       </div>
-      <UiSelect
-        :model-value="weekdayFilter"
-        aria-label="Filter hari"
-        @update:model-value="changeWeekday"
+      <label class="st-field"
+        ><span>Hari</span
+        ><UiSelect
+          :model-value="weekdayFilter"
+          aria-label="Filter hari"
+          @update:model-value="changeWeekday"
+        >
+          <option value="">Semua Hari</option>
+          <option v-for="(day, index) in weekdays" :key="day" :value="index">{{ day }}</option>
+        </UiSelect></label
       >
-        <option value="">Semua Hari</option>
-        <option v-for="(day, index) in weekdays" :key="day" :value="index">{{ day }}</option>
-      </UiSelect>
-      <UiSelect
-        :model-value="statusFilter"
-        aria-label="Filter status"
-        @update:model-value="changeStatus"
-      >
-        <option value="active">Terjadwal</option>
-        <option value="inactive">Nonaktif</option>
-        <option value="all">Semua status</option>
-      </UiSelect>
-    </div>
+      <label class="st-field"
+        ><span>Status</span
+        ><UiSelect
+          :model-value="statusFilter"
+          aria-label="Filter status"
+          @update:model-value="changeStatus"
+        >
+          <option value="active">Terjadwal</option>
+          <option value="inactive">Nonaktif</option>
+          <option value="all">Semua status</option>
+        </UiSelect>
+      </label>
+      <div class="schedule-filters__search">
+        <UiSearchInput
+          v-model="searchText"
+          placeholder="Cari mata pelajaran, kelas, atau lab…"
+          aria-label="Cari jadwal"
+        />
 
-    <form class="st-toolbar" @submit.prevent="submitFilters">
-      <UiSearchInput
-        v-model="searchText"
-        placeholder="Cari mata pelajaran, kelas, atau lab…"
-        aria-label="Cari jadwal"
-      />
-      <span class="st-toolbar__spacer" />
-      <UiButton variant="secondary" type="submit">Cari</UiButton>
+        <UiButton variant="secondary" type="submit"
+          ><span class="st-material-icon" aria-hidden="true">search</span>Cari</UiButton
+        >
+      </div>
+      <UiButton
+        v-if="hasFilters"
+        variant="text"
+        class="schedule-filters__reset"
+        @click="resetFilters"
+        >Reset filter</UiButton
+      >
     </form>
 
     <p v-if="isLoading" class="st-table__muted">Memuat jadwal…</p>
     <UiEmptyState
       v-else-if="!rows.length && !errorMessage"
       title="Belum ada jadwal yang cocok"
-      description="Ubah filter atau tambah jadwal baru."
+      :description="
+        canManageSchedule
+          ? 'Ubah filter atau tambah jadwal baru.'
+          : 'Coba kata kunci, hari, atau status lain.'
+      "
     />
     <div v-else class="st-grid2">
       <article v-for="schedule in rows" :key="schedule.id" class="st-card st-schedule">
@@ -568,32 +748,35 @@ function goToPage(nextPage: number): void {
             {{ schedule.laboratory_name }} · {{ schedule.class_name }} · {{ schedule.teacher_name }}
           </p>
           <div class="st-schedule__actions">
-            <button type="button" class="st-link" @click="selected = schedule">Detail</button>
+            <button type="button" class="st-rowbtn" @click="selected = schedule">
+              <span class="st-material-icon" aria-hidden="true">visibility</span>Detail
+            </button>
             <button
               v-if="canManageSchedule"
               type="button"
-              class="st-link"
+              class="st-rowbtn"
               @click="openEdit(schedule)"
             >
-              Ubah
+              <span class="st-material-icon" aria-hidden="true">edit</span> Ubah
             </button>
             <button
               v-if="canManageSchedule && schedule.is_active"
               type="button"
-              class="st-link"
+              class="st-rowbtn"
               :data-testid="`duplicate-schedule-${schedule.id}`"
               @click="openDuplicate(schedule)"
             >
-              Duplikasi mingguan
+              <span class="st-material-icon" aria-hidden="true">content_copy</span> Duplikasi
+              mingguan
             </button>
             <button
               v-if="canManageSchedule"
               type="button"
-              class="st-link st-link--danger"
+              class="st-rowbtn schedule-action--danger"
               :data-testid="`delete-schedule-${schedule.id}`"
               @click="requestDelete(schedule)"
             >
-              Hapus
+              <span class="st-material-icon" aria-hidden="true">delete</span> Hapus
             </button>
           </div>
         </div>
@@ -664,11 +847,14 @@ function goToPage(nextPage: number): void {
       </template>
     </UiDrawer>
 
-    <UiModal v-if="pendingDelete" title="Hapus jadwal?" @close="pendingDelete = null">
+    <UiModal
+      v-if="pendingDelete"
+      title="Hapus jadwal?"
+      @close="!isDeleting && (pendingDelete = null)"
+    >
       <p>
-        Jadwal <strong>{{ pendingDelete.subject }}</strong> akan diperiksa keterkaitannya. Jika
-        sudah memiliki riwayat sesi, jadwal diarsipkan agar presensi tetap tersimpan. Jika belum
-        pernah dipakai, jadwal dihapus permanen.
+        Jika <strong>{{ pendingDelete.subject }}</strong> memiliki riwayat sesi, jadwal akan
+        diarsipkan dan riwayat presensi tetap tersimpan. Jika tidak, jadwal dihapus permanen.
       </p>
       <p class="st-table__muted">Tutup sesi yang masih berlangsung sebelum menghapus jadwal.</p>
       <p v-if="deleteError" class="st-alert st-alert--error" role="alert">{{ deleteError }}</p>
@@ -689,12 +875,12 @@ function goToPage(nextPage: number): void {
 
     <UiModal
       v-if="isDuplicateOpen && duplicateTarget"
-      title="Duplikasi jadwal mingguan"
+      title="Salin jadwal mingguan"
       @close="closeDuplicate"
     >
       <p class="st-table__muted">
-        Buat pertemuan baru pada hari, jam, kelas, laboratorium, dan guru yang sama. Nama pertemuan
-        dibuat berurutan, misalnya “Pertemuan 2 - {{ duplicateTarget.subject }}”.
+        Salinan mengikuti hari, jam, kelas, laboratorium, dan guru pada jadwal sumber. Nomor
+        pertemuan dilanjutkan otomatis.
       </p>
       <p class="st-alert st-alert--warning" role="note">
         {{
@@ -801,17 +987,18 @@ function goToPage(nextPage: number): void {
     <UiDrawer
       v-if="isFormOpen"
       :title="editingId ? 'Ubah Jadwal Praktikum' : 'Tambah Jadwal Praktikum'"
-      subtitle="Atur pertemuan praktikum rutin mingguan untuk kelas penugasan."
-      @close="isFormOpen = false"
+      subtitle="Atur jadwal praktikum mingguan dan masa berlakunya."
+      @close="!isSaving && (isFormOpen = false)"
     >
       <p v-if="formError && !isConflictError" class="st-alert st-alert--error" role="alert">
         {{ formError }}
       </p>
       <div v-if="isConflictError" class="st-alert st-alert--error" role="alert">
-        <strong>Konflik Jadwal Laboratorium Terdeteksi</strong><br />
+        <strong>Jadwal bertabrakan</strong><br />
         {{ formError }}<br />
+        Jika waktunya bentrok, pilih jam lain untuk kelas, laboratorium, atau guru tersebut.
         <span v-if="conflictAlternatives.length">
-          Silakan pilih waktu lain atau
+          Jika hanya laboratorium yang bentrok, coba pilih lab lain:
           <button
             v-for="alt in conflictAlternatives"
             :key="alt.id"
@@ -819,7 +1006,7 @@ function goToPage(nextPage: number): void {
             class="st-link"
             @click="applyAltLab(alt.id)"
           >
-            Pindah ke {{ alt.name }}
+            Pilih {{ alt.name }}
           </button>
         </span>
       </div>
@@ -832,7 +1019,7 @@ function goToPage(nextPage: number): void {
             </option>
           </UiSelect>
         </UiField>
-        <UiField label="Nama Pertemuan / Praktikum" required>
+        <UiField label="Nama pertemuan" required>
           <UiInput v-model="form.subject" required name="subject" />
         </UiField>
         <UiField label="Hari" required>
@@ -860,15 +1047,24 @@ function goToPage(nextPage: number): void {
             </option>
           </UiSelect>
         </UiField>
-        <UiField label="Guru" required>
-          <UiSelect v-model="form.teacher_user_id" required :disabled="!canAssignTeacher">
+        <UiField label="Guru" required :hint="scopedTeacherHint">
+          <UiSelect
+            v-model="form.teacher_user_id"
+            required
+            :disabled="
+              !canAssignTeacher ||
+              (isDelegatedScheduler && (scopedTeachersLoading || !availableTeachers.length))
+            "
+          >
             <option value="" disabled>Pilih guru</option>
-            <option v-for="teacher in teachers" :key="teacher.id" :value="teacher.id">
-              {{ teacher.full_name }} -
-              {{
+            <option v-for="teacher in availableTeachers" :key="teacher.id" :value="teacher.id">
+              {{ teacher.full_name
+              }}{{
                 teacher.opening_mode === 'automatic'
-                  ? 'otomatis sesuai jadwal'
-                  : 'membuka sesi sendiri'
+                  ? ' · otomatis sesuai jadwal'
+                  : teacher.opening_mode === 'manual'
+                    ? ' · membuka sesi sendiri'
+                    : ''
               }}
             </option>
           </UiSelect>
@@ -904,3 +1100,66 @@ function goToPage(nextPage: number): void {
     </UiDrawer>
   </div>
 </template>
+
+<style scoped>
+.schedule-filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+}
+.schedule-filters__reset {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+.schedule-filters .st-scope {
+  grid-column: 1 / -1;
+  justify-self: start;
+  max-width: 100%;
+}
+.schedule-filters__search {
+  display: flex;
+  gap: var(--st-space-sm);
+  grid-column: 1 / -1;
+  align-items: center;
+}
+.schedule-filters__search > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.st-schedule__main {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.st-schedule__actions .st-rowbtn {
+  min-height: 36px;
+}
+.schedule-action--danger,
+.schedule-action--danger:hover {
+  color: var(--st-danger);
+}
+@media (min-width: 1040px) {
+  .schedule-filters {
+    grid-template-columns: minmax(200px, 1fr) repeat(2, minmax(120px, 180px));
+  }
+  .schedule-filters__search {
+    grid-row: 2;
+    grid-column: 1;
+  }
+}
+@media (max-width: 820px) {
+  .st-schedule__actions .st-rowbtn {
+    min-height: 44px;
+  }
+}
+@media (max-width: 600px) {
+  .st-schedule {
+    grid-template-columns: 1fr;
+  }
+  .st-schedule__time {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+  }
+}
+</style>

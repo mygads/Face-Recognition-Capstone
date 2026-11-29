@@ -1,7 +1,7 @@
 """P2-2 live UAT: real Postgres + real API over HTTP, synthetic data only.
 
 Reproducible end-to-end check (no mocks): bootstrap login, password change,
-teacher account, lab/class/students/memberships, schedule, session open,
+teacher account, lab/class/mapping/students/memberships, schedule, session open,
 device registration + credential, heartbeat, recognition event ->
 attendance_recorded, idempotency, dashboard snapshot, GZip on the wire,
 session close.
@@ -95,43 +95,28 @@ check("admin bersih change-flag", r.json().get("password_change_required") is Fa
 A = {"Authorization": f"Bearer {ADMIN}"}
 
 # 2. teacher account
+teacher_password = os.environ.get("TEACHER_PASSWORD", "GuruUat2026!x")
+teacher_email = "guru.uat." + SUFFIX + "@local.test"
 r = c.post(
     "/api/v1/accounts",
     headers=A,
     json={
         "full_name": "Guru UAT",
-        "email": "guru.uat." + SUFFIX + "@local.test",
+        "email": teacher_email,
         "role": "TEACHER",
+        "password": teacher_password,
     },
 )
 check("buat akun guru", r.status_code in (200, 201), r.text[:200])
 teacher = r.json()
 r = c.post(
     "/api/v1/auth/login",
-    data={
-        "username": "guru.uat." + SUFFIX + "@local.test",
-        "password": teacher["temporary_password"],
-    },
+    data={"username": teacher_email, "password": teacher_password},
 )
-check("login guru", r.status_code == 200, r.text[:120])
-tok_g = r.json()["access_token"]
-r = c.post(
-    "/api/v1/auth/change-password",
-    headers={"Authorization": f"Bearer {tok_g}"},
-    json={
-        "current_password": teacher["temporary_password"],
-        "new_password": os.environ.get("TEACHER_PASSWORD", "GuruUat2026!x"),
-    },
+check(
+    "login guru",
+    r.status_code == 200 and r.json().get("password_change_required") is False,
 )
-check("ganti sandi guru", r.status_code in (200, 201), r.text[:160])
-r = c.post(
-    "/api/v1/auth/login",
-    data={
-        "username": "guru.uat." + SUFFIX + "@local.test",
-        "password": os.environ.get("TEACHER_PASSWORD", "GuruUat2026!x"),
-    },
-)
-check("login guru bersih", r.status_code == 200, r.text[:120])
 TEACHER = r.json()["access_token"]
 T = {"Authorization": f"Bearer {TEACHER}"}
 
@@ -173,6 +158,12 @@ for nis, nm in [
     check(f"anggota kelas {nis}", r.status_code in (200, 201), r.text[:120])
 
 # 4. jadwal hari ini + buka sesi
+r = c.post(
+    "/api/v1/accounts/class-laboratories",
+    headers=A,
+    json={"class_id": cls["id"], "laboratory_id": lab["id"]},
+)
+check("hubungkan kelas dan laboratorium", r.status_code == 201, r.status_code)
 r = c.post(
     "/api/v1/schedules",
     headers=A,
@@ -265,9 +256,9 @@ check("dashboard snapshot", r.status_code == 200, r.text[:120])
 summ = r.json()["summary"]
 check("hadir tercatat 1", summ.get("present") == 1, str(summ))
 
-# 9. GZip live (minimum_size=1024: snapshot kecil 724B wajar tak dikompres;
-#    buktikan pada daftar sesi >1KB via raw socket agar httpx tak decode diam-diam)
-raw_path = "/api/v1/sessions?limit=100&offset=0"
+# 9. GZip live (small attendance responses are below its 1 KiB threshold).
+# Check OpenAPI on a raw socket to verify actual wire headers without decoding.
+raw_path = "/openapi.json"
 api_url = urlsplit(API)
 if api_url.scheme not in {"http", "https"} or api_url.hostname is None:
     raise RuntimeError("API_BASE must be an absolute HTTP(S) URL")

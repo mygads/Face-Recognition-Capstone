@@ -897,55 +897,55 @@ const kioskRecognitionMessage = computed(() => {
   }
   if (live.value?.status === 'scheduled') {
     return kioskFaceCount.value > 0
-      ? 'Pencocokan identitas dimulai setelah guru atau laboran membuka jadwal ini.'
+      ? 'Pemeriksaan identitas dimulai setelah guru atau laboran membuka sesi.'
       : 'Jadwal tersedia. Guru atau laboran perlu membuka sesi sebelum presensi dimulai.'
   }
   if (!live.value?.session_id) {
     return kioskFaceCount.value > 0
-      ? 'Wajah terlihat, tetapi belum dicocokkan. AI hanya mencari siswa pada roster sesi yang dibuka.'
-      : 'Kamera menunggu guru atau laboran membuka sesi agar roster siswa dapat dimuat.'
+      ? 'Wajah terdeteksi. Pengenalan baru dimulai setelah sesi dibuka.'
+      : 'Menunggu guru atau laboran membuka sesi presensi.'
   }
   if (agentDeviceMismatch.value) {
-    return 'Perangkat kamera berbeda dari kiosk ini. Identitas tidak akan diperiksa sampai perangkatnya cocok.'
+    return 'Layar ini terhubung ke kamera yang salah. Hubungi petugas laboratorium.'
   }
   if (agentPairingUnverified.value) {
     return 'Menunggu verifikasi pasangan perangkat kamera kiosk.'
   }
   if (agentCameraDown.value) {
-    return 'Kamera agent sedang dijeda atau tidak tersedia. Aktifkan kamera pada perangkat lab.'
+    return 'Kamera lab sedang dijeda atau tidak tersedia. Hubungi petugas laboratorium.'
   }
   if (agentHint.value?.recognition_state === 'waiting_for_calibration') {
     return 'Pengenalan wajah belum siap. Hubungi petugas untuk menyelesaikan kalibrasi.'
   }
   if (agentHint.value?.recognition_reason_code === 'single_identity_gallery') {
-    return 'Sesi hanya memiliki satu identitas dengan acuan wajah. AI menolak memastikan kecocokan tanpa pembanding agar tidak salah presensi. Gunakan penandaan manual atau uji dengan sesi yang memiliki minimal dua identitas terdaftar.'
+    return 'Acuan wajah dalam sesi ini belum cukup untuk memeriksa identitas. Minta guru atau petugas mencatat presensi secara manual.'
   }
   if (
     agentHint.value?.recognition_state === 'checking' ||
     agentHint.value?.recognition_state === 'collecting'
   ) {
-    return 'AI sedang memeriksa beberapa frame. Tahan posisi dan pastikan hanya satu siswa di depan kamera.'
+    return 'Sedang memeriksa wajah. Tahan posisi dan pastikan hanya satu siswa di depan kamera.'
   }
   if (agentHint.value?.recognition_state === 'retry_frontal') {
     return 'Wajah belum cukup jelas untuk dicocokkan. Hadapkan wajah lurus ke kamera.'
   }
   if (agentHint.value?.recognition_state === 'rejected') {
-    return 'Wajah terlihat, tetapi belum cocok atau kualitas frame belum cukup. Periksa posisi dan fokus kamera.'
+    return 'Wajah belum cocok atau gambar belum cukup jelas. Coba hadap lurus ke kamera.'
   }
   if (agentHint.value?.recognition_state === 'accepted') {
-    return 'Identitas cocok sementara. Menunggu Core API memvalidasi roster sebelum nama ditampilkan.'
+    return 'Kecocokan ditemukan. Nama akan muncul setelah presensi dikonfirmasi.'
   }
   if (agentHint.value && !agentHint.value.session_active) {
-    return 'Agent belum menerima roster sesi aktif. Pastikan sesi dibuka untuk lab dan kelas yang benar.'
+    return 'Daftar siswa sesi ini belum tersedia di kamera. Minta petugas memeriksa sesi, kelas, dan lab.'
   }
   if (!hintFresh.value || !agentHint.value) {
     return 'Menunggu status AI dari agent kamera. Nama hanya tampil setelah hasil presensi dikonfirmasi.'
   }
   if (agentHint.value.attendance_result === 'pending') {
-    return 'Wajah sedang diperiksa. Nama dan status akan tampil setelah Core API mengonfirmasi presensi.'
+    return 'Nama dan status akan tampil setelah presensi dikonfirmasi.'
   }
   if (agentHint.value.face_present) {
-    return 'Wajah terdeteksi. Nama kandidat tidak ditampilkan di kiosk; nama muncul setelah presensi cocok dan dikonfirmasi.'
+    return 'Wajah terdeteksi. Nama baru tampil setelah presensi dikonfirmasi.'
   }
   return 'Sesi aktif. Berdiri satu orang di depan kamera; nama akan tampil setelah presensi dikonfirmasi.'
 })
@@ -1057,7 +1057,7 @@ onBeforeUnmount(() => {
         <ol class="kiosk__steps">
           <li>Pilih laboratorium penempatan layar ini.</li>
           <li>Pilih kamera yang diizinkan untuk lab tersebut.</li>
-          <li>Masukkan PIN petugas 6 digit, lalu mulai layar.</li>
+          <li>Masukkan PIN untuk lab atau kiosk yang dipilih, lalu mulai layar.</li>
         </ol>
         <p class="kiosk__note">
           Layar ini berjalan mandiri tanpa login staf. PIN hanya dimasukkan saat aktivasi awal atau
@@ -1083,7 +1083,11 @@ onBeforeUnmount(() => {
                 >
               </label>
             </div>
-            <p v-if="isLoadingLabs" class="kiosk__muted">Memuat laboratorium…</p>
+            <p v-if="isLoadingLabs" class="kiosk__muted" role="status">Memuat laboratorium…</p>
+            <p v-else-if="!labs.length && !error" class="kiosk__muted" role="status">
+              Belum ada laboratorium yang tersedia. Minta admin menambahkan laboratorium sebelum
+              mengaktifkan layar ini.
+            </p>
           </fieldset>
           <fieldset class="kiosk__field">
             <legend>Kamera yang Diizinkan <span aria-hidden="true">*</span></legend>
@@ -1101,21 +1105,26 @@ onBeforeUnmount(() => {
                 <input v-model="deviceId" type="radio" :value="k.device_id" name="kiosk-cam" />
                 <span
                   ><strong>{{ k.display_name }}</strong
-                  ><small>{{ k.camera_label ?? 'Pintu Masuk 01' }}</small></span
+                  ><small>{{ k.camera_label || 'Kamera kiosk' }}</small></span
                 >
               </label>
             </div>
             <p v-if="deviceId" class="kiosk__muted" role="note">
-              Kamera kiosk dipilih otomatis - gunakan PIN kiosk layar ini, bukan PIN lab.
+              Gunakan PIN kiosk layar ini, bukan PIN lab.
             </p>
           </fieldset>
           <label class="kiosk__field kiosk__pin">
-            <span>PIN Petugas (6 Digit) <span aria-hidden="true">*</span></span>
-            <small class="kiosk__muted">Otorisasi Laboran/Admin</small>
+            <span>PIN Petugas <span aria-hidden="true">*</span></span>
+            <small class="kiosk__muted">{{
+              deviceId
+                ? 'Gunakan PIN kiosk yang dipilih.'
+                : 'Gunakan PIN laboratorium yang dipilih.'
+            }}</small>
             <UiInput
               v-model="pin"
               type="password"
               inputmode="numeric"
+              pattern="[0-9]{4,32}"
               minlength="4"
               maxlength="32"
               placeholder="••••••"
@@ -1128,7 +1137,12 @@ onBeforeUnmount(() => {
           <p v-if="fullscreenError" class="kiosk__error" role="alert">
             {{ fullscreenError }}
           </p>
-          <UiButton variant="primary" type="submit" :disabled="isLoadingDisplay" class="kiosk__cta">
+          <UiButton
+            variant="primary"
+            type="submit"
+            :disabled="isLoadingDisplay || !labId"
+            class="kiosk__cta"
+          >
             {{ isLoadingDisplay ? 'Memuat…' : 'Mulai Layar Presensi' }}
           </UiButton>
           <UiButton
@@ -1224,8 +1238,8 @@ onBeforeUnmount(() => {
             >
           </CameraFrame>
           <p v-if="agentDeviceMismatch" class="kiosk__muted" role="alert">
-            Layar ini dipasangkan ke kamera lain. Video disembunyikan agar tidak menyesatkan.
-            Hubungi operator untuk memasangkan ulang perangkat yang benar.
+            Video tidak ditampilkan karena layar ini dipasangkan ke kamera lain. Hubungi petugas
+            untuk memeriksa pasangan layar dan kamera.
           </p>
           <p v-else-if="agentPairingUnverified" class="kiosk__muted" role="note">
             Memverifikasi identitas kamera lab sebelum menampilkan video. Pastikan agent di PC ini
@@ -1253,14 +1267,31 @@ onBeforeUnmount(() => {
             class="kiosk__muted"
             role="note"
           >
-            Stream kamera lab tidak tersedia di PC ini. Mencoba menghubungkan ulang otomatis. Hasil
-            presensi tetap tampil.
+            Video dari kamera lab belum tersedia. Layar mencoba menyambung ulang secara otomatis.
+            Hasil presensi tetap tampil.
             <UiButton variant="text" type="button" @click="enableBrowserFallback()">
               Pakai kamera perangkat (diagnostik)
             </UiButton>
           </p>
+          <p
+            v-if="
+              showBrowserCamera && (cameraState === 'unavailable' || cameraState === 'insecure')
+            "
+            class="kiosk__muted"
+            role="status"
+            data-testid="display-diagnostic-error"
+          >
+            {{
+              cameraState === 'insecure'
+                ? 'Kamera perangkat memerlukan koneksi yang aman. Layar presensi tetap berjalan.'
+                : 'Kamera perangkat tidak dapat dibuka. Periksa izin kamera dan sambungannya. Layar presensi tetap berjalan.'
+            }}
+            <UiButton variant="text" type="button" @click="enableBrowserFallback()">
+              Coba lagi
+            </UiButton>
+          </p>
           <p v-if="streamState === 'polling'" class="kiosk__muted" role="note">
-            Mode polling 5 detik (stream realtime tidak tersedia).
+            Pembaruan langsung terputus. Hasil presensi diperbarui setiap 5 detik.
           </p>
           <div class="kiosk__board-actions">
             <UiButton

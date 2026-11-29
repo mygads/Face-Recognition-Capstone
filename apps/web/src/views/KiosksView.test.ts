@@ -21,7 +21,7 @@ vi.mock('../api/client', () => ({
   ...api,
 }))
 
-function adminPinia() {
+function staffPinia(role: 'ADMIN' | 'LABORANT') {
   const pinia = createPinia()
   useAuthStore(pinia).$patch({
     accessToken: 'unit-test-token',
@@ -30,13 +30,15 @@ function adminPinia() {
       id: 'admin-1',
       email: 'admin@example.test',
       full_name: 'Test Admin',
-      roles: ['ADMIN'],
+      roles: [role],
       must_change_password: false,
       permissions: [],
     },
   })
   return pinia
 }
+
+const adminPinia = () => staffPinia('ADMIN')
 
 const kiosk = {
   id: 'kiosk-1',
@@ -69,10 +71,19 @@ describe('kiosks view ttl', () => {
     api.revokeLaboratoryDisplayPin.mockResolvedValue(undefined)
   })
 
+  it('memberi petunjuk sesuai cakupan jika tidak ada kiosk untuk laboran', async () => {
+    api.listKiosks.mockResolvedValue({ items: [], pagination: { total: 0 } })
+    const wrapper = mount(KiosksView, { global: { plugins: [staffPinia('LABORANT')] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Belum ada layar di laboratorium penugasan Anda')
+    expect(wrapper.find('[data-testid="open-kiosk-registration"]').exists()).toBe(false)
+    expect(api.createKiosk).not.toHaveBeenCalled()
+  })
+
   it('menampilkan masa sesi default dan mengubahnya lewat modal edit layar', async () => {
     const wrapper = mount(KiosksView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
-    expect(wrapper.find('[data-testid="kiosk-row"]').text()).toContain('Default server')
+    expect(wrapper.find('[data-testid="kiosk-row"]').text()).toContain('Pengaturan server')
     await wrapper.get('[data-testid="edit-kiosk-kiosk-1"]').trigger('click')
     expect(wrapper.find('[data-testid="kiosk-edit-dialog"]').exists()).toBe(true)
     api.updateKiosk.mockResolvedValueOnce({ ...kiosk, token_ttl_hours: 8 })
@@ -84,6 +95,31 @@ describe('kiosks view ttl', () => {
       expect.objectContaining({ token_ttl_hours: 8 }),
     )
     expect(wrapper.find('[data-testid="kiosk-edit-dialog"]').exists()).toBe(false)
+  })
+
+  it('meminta konfirmasi sebelum mencabut akses kiosk', async () => {
+    const wrapper = mount(KiosksView, { global: { plugins: [adminPinia()] } })
+    await flushPromises()
+    api.revokeKiosk.mockResolvedValueOnce(undefined)
+
+    const action = wrapper.get('[data-testid="revoke-kiosk-kiosk-1"]')
+    await action.trigger('click')
+    expect(api.revokeKiosk).not.toHaveBeenCalled()
+    const dialog = wrapper.get('[data-testid="kiosk-revoke-dialog"]')
+    expect(dialog.attributes('role')).toBe('alertdialog')
+    await dialog
+      .findAll('button')
+      .find((button) => button.text() === 'Batal')!
+      .trigger('click')
+    expect(wrapper.find('[data-testid="kiosk-revoke-dialog"]').exists()).toBe(false)
+    expect(api.revokeKiosk).not.toHaveBeenCalled()
+
+    await action.trigger('click')
+    await wrapper.get('[data-testid="confirm-revoke-kiosk"]').trigger('click')
+    await flushPromises()
+    expect(api.revokeKiosk).toHaveBeenCalledExactlyOnceWith('kiosk-1')
+    expect(wrapper.find('[data-testid="kiosk-revoke-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('menampilkan Buat PIN jika layar belum memiliki PIN', async () => {

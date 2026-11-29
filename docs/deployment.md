@@ -215,8 +215,8 @@ sebelumnya + restore dump bila skema berubah.
 
 ### Acceptance live (server + API + web nyata, kedua profile)
 
-Jalankan UAT reprodusibel `scripts/live-uat.py` (25 checks: bootstrap→ganti
-sandi, guru, lab/kelas/siswa/membership, jadwal, buka sesi,
+Jalankan UAT reprodusibel `scripts/live-uat.py` (bootstrap→ganti
+sandi, guru, relasi kelas–lab, siswa/membership, jadwal, buka sesi,
 device+kredensial+heartbeat, event matched→`attendance_recorded`, idempoten
 event-UUID, dashboard, GZip on-the-wire, tutup sesi) plus Playwright
 `apps/web/e2e/attendance-live-parity.spec.ts` (paritas API+web nyata).

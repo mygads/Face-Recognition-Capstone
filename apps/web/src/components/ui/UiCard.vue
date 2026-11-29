@@ -32,15 +32,20 @@ defineProps<{ title?: string; subtitle?: string }>()
   gap: 12px;
   margin-bottom: var(--st-space-md);
 }
+.st-card__head > :first-child {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
 .st-card__title {
   margin: 0;
-  font-size: 1rem;
+  font-size: var(--st-font-section-title);
+  line-height: var(--st-leading-section-title);
   font-weight: 700;
   letter-spacing: -0.01em;
 }
 .st-card__subtitle {
   margin: 4px 0 0;
-  font-size: 0.82rem;
+  font-size: var(--st-font-section-subtitle);
   color: var(--st-text-muted);
 }
 </style>

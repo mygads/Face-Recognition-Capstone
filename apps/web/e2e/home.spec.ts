@@ -4,7 +4,11 @@ import { stubNoActiveBrowserSession } from './session-fixture'
 const fixtureToken = 'e2e-fixture-access-token'
 const fixturePassword = 'e2e-fixture-password'
 
-async function stubSuccessfulLogin(page: Page): Promise<{
+async function stubSuccessfulLogin(
+  page: Page,
+  role: 'TEACHER' | 'ADMIN' | 'LABORANT' = 'TEACHER',
+  laborantDeviceAccess = true,
+): Promise<{
   loginWasFormEncoded: () => boolean
   bearerHeaderWasPresent: () => boolean
   browserHeaderWasPresent: () => boolean
@@ -75,17 +79,22 @@ async function stubSuccessfulLogin(page: Page): Promise<{
         id: '9c6c68d0-9b70-4c80-a9bd-15c2a55ecb27',
         email: 'teacher@example.test',
         full_name: 'Test Teacher',
-        roles: ['TEACHER'],
-        permissions: [
-          'roster_read',
-          'laboratory_read',
-          'schedule_read',
-          'schedule_manage',
-          'session_operate',
-          'attendance_read',
-          'attendance_correct',
-          'reports_read',
-        ],
+        roles: [role],
+        permissions:
+          role === 'LABORANT'
+            ? laborantDeviceAccess
+              ? ['device_operate', 'laboratory_read']
+              : []
+            : [
+                'roster_read',
+                'laboratory_read',
+                'schedule_read',
+                'schedule_manage',
+                'session_operate',
+                'attendance_read',
+                'attendance_correct',
+                'reports_read',
+              ],
       },
     })
   })
@@ -162,18 +171,12 @@ test('login failure shows a safe message and stays on the login page', async ({ 
   expect(sensitiveValueWasLogged).toBe(false)
 })
 
-test('authenticated shell responds to theme and mobile navigation controls', async ({ page }) => {
+test('authenticated shell responds to mobile navigation controls', async ({ page }) => {
   await stubSuccessfulLogin(page)
   await submitTestLogin(page)
 
   await expect(page.getByRole('navigation', { name: 'Navigasi utama' })).toBeVisible()
-  const themeToggle = page.getByTestId('theme-toggle')
-  const currentTheme = await page.locator('html').getAttribute('data-theme')
-  await themeToggle.click()
-  await expect(page.locator('html')).toHaveAttribute(
-    'data-theme',
-    currentTheme === 'dark' ? 'light' : 'dark',
-  )
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
 
   await page.setViewportSize({ width: 768, height: 900 })
   await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
@@ -183,4 +186,176 @@ test('authenticated shell responds to theme and mobile navigation controls', asy
     'aria-expanded',
     'false',
   )
+})
+
+test('app stays light with dark system and saved preferences, without a heading toggle', async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.addInitScript(() => localStorage.setItem('presensi.theme', 'dark'))
+  await stubSuccessfulLogin(page, 'ADMIN')
+  await submitTestLogin(page)
+
+  const header = page.locator('.app-topbar')
+  const card = page.getByTestId('dashboard-attendance-summary')
+  const date = page.getByLabel('Filter tanggal')
+  const select = page.getByLabel('Filter laboratorium')
+  await expect(header).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(card).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(date).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(date).toHaveCSS('height', '44px')
+  await expect(select).toHaveCSS('height', '44px')
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark')
+  expect(await page.locator('html').evaluate((html) => getComputedStyle(html).colorScheme)).toMatch(
+    /light/,
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.reload()
+  await expect(header).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Keluar dari aplikasi' })).toBeVisible()
+})
+
+test('local icon font and keyboard navigation work on a narrow screen without a CDN', async ({
+  page,
+  context,
+}) => {
+  await page.setViewportSize({ width: 320, height: 720 })
+  const fonts = new Set<string>()
+  page.on('response', (response) => {
+    if (response.ok() && response.request().resourceType() === 'font') {
+      fonts.add(new URL(response.url()).pathname)
+    }
+  })
+  await context.route('**/*', (route) => {
+    const url = new URL(route.request().url())
+    return url.hostname === '127.0.0.1' ? route.continue() : route.abort()
+  })
+  await stubSuccessfulLogin(page)
+  await submitTestLogin(page)
+
+  const toggle = page.getByRole('button', { name: 'Buka atau ciutkan navigasi' })
+  await expect(toggle).toBeVisible()
+  await expect(page.locator('#app-sidebar')).toHaveJSProperty('inert', true)
+  const fontsAndControls = await page.locator('.app-topbar').evaluate(async (header) => {
+    await document.fonts.ready
+    const icon = header.querySelector<HTMLElement>('.st-material-icon')!
+    const range = document.createRange()
+    range.selectNodeContents(icon)
+    return {
+      iconFontLoaded: [...document.fonts].some(
+        (face) => face.family.includes('Material Symbols Outlined') && face.status === 'loaded',
+      ),
+      iconWidth: range.getBoundingClientRect().width,
+      fontSize: Number.parseFloat(getComputedStyle(icon).fontSize),
+      allControlsFit: [...header.querySelectorAll('a, button')]
+        .filter((item) => item.getClientRects().length > 0)
+        .every((item) => {
+          const { left, right } = item.getBoundingClientRect()
+          return left >= 0 && right <= window.innerWidth
+        }),
+    }
+  })
+  expect(fonts.has('/fonts/material-symbols-outlined.woff2')).toBe(true)
+  expect(fonts.has('/fonts/inter-latin.woff2')).toBe(true)
+  expect(fontsAndControls.iconFontLoaded).toBe(true)
+  expect(fontsAndControls.iconWidth).toBeGreaterThan(0)
+  expect(fontsAndControls.iconWidth).toBeLessThanOrEqual(fontsAndControls.fontSize + 1)
+  expect(fontsAndControls.allControlsFit).toBe(true)
+
+  await toggle.press('Enter')
+  await expect(page.locator('#app-sidebar')).toHaveJSProperty('inert', false)
+  await expect(page.locator('.app-sidebar__brand')).toBeFocused()
+  await expect(page.getByRole('dialog', { name: 'Menu navigasi' })).toBeVisible()
+  await expect(page.locator('.app-shell__workspace')).toHaveJSProperty('inert', true)
+  // Reverse from the first link to the last; then forward should wrap again.
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByRole('link', { name: 'Peringatan Dini' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.app-sidebar__brand')).toBeFocused()
+  for (let index = 0; index < 12; index += 1) {
+    await page.keyboard.press('Tab')
+    expect(
+      await page
+        .locator('#app-sidebar')
+        .evaluate((drawer) => drawer.contains(document.activeElement)),
+    ).toBe(true)
+  }
+  await page.keyboard.press('Escape')
+  await expect(page.locator('#app-sidebar')).toHaveJSProperty('inert', true)
+  await expect(page.locator('.app-shell__workspace')).toHaveJSProperty('inert', false)
+  await expect(toggle).toBeFocused()
+
+  await toggle.press('Enter')
+  await page.getByTestId('reports-link').press('Enter')
+  await expect(page).toHaveURL(/\/app\/reports$/)
+  await expect(page.locator('#main-content')).toBeFocused()
+})
+
+test('collapsed admin navigation can expand and retains meaningful breadcrumbs', async ({
+  page,
+}) => {
+  await stubSuccessfulLogin(page, 'ADMIN')
+  await submitTestLogin(page)
+  await expect(page.getByTestId('dashboard-link')).toBeVisible()
+
+  const toggle = page.getByRole('button', { name: 'Buka atau ciutkan navigasi' })
+  const group = page.getByRole('button', { name: 'Data Master', exact: true })
+  await toggle.click()
+  await expect(group).toHaveAttribute('aria-expanded', 'false')
+  await group.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(group).toHaveAttribute('aria-expanded', 'true')
+  await page.getByRole('link', { name: 'Siswa', exact: true }).click()
+  await expect(page).toHaveURL(/\/app\/master-data\/students$/)
+  await expect(
+    page.getByRole('navigation', { name: 'Jejak halaman' }).locator('[aria-current="page"]'),
+  ).toHaveText('Siswa')
+
+  await page.goto('/app/master-data')
+  await expect(page).toHaveURL(/\/app\/master-data\/students$/)
+  await expect(page.getByRole('link', { name: 'Siswa', exact: true })).toHaveClass(
+    /app-sidebar__link--active/,
+  )
+})
+
+test('laborant finds the scoped kiosk directory without admin controls', async ({ page }) => {
+  const list = (items: unknown[]) => ({
+    items,
+    pagination: { total: items.length, limit: 100, offset: 0 },
+  })
+  await page.route('**/api/v1/kiosks?**', (route) =>
+    route.fulfill({
+      json: list([
+        {
+          id: 'synthetic-kiosk',
+          device_id: 'synthetic-device',
+          laboratory_id: 'synthetic-lab',
+          display_name: 'Kiosk UAT',
+          camera_label: 'Kamera UAT',
+          has_pin: true,
+          is_active: true,
+        },
+      ]),
+    }),
+  )
+  await page.route(/\/api\/v1\/(devices|laboratories)\?/, (route) =>
+    route.fulfill({ json: list([]) }),
+  )
+  await stubSuccessfulLogin(page, 'LABORANT')
+  await submitTestLogin(page)
+  await page.getByTestId('kiosks-link').click()
+  await expect(page).toHaveURL(/\/app\/kiosks$/)
+  await expect(page.getByTestId('kiosk-row').getByText('Kiosk UAT')).toBeVisible()
+  await expect(page.getByTestId('open-kiosk-registration')).toHaveCount(0)
+  await expect(page.getByTestId('edit-kiosk-synthetic-kiosk')).toHaveCount(0)
+  await expect(page.getByTestId('kiosk-pin-action-synthetic-kiosk')).toHaveCount(0)
+})
+
+test('laborant without device access has no kiosk navigation', async ({ page }) => {
+  await stubSuccessfulLogin(page, 'LABORANT', false)
+  await submitTestLogin(page)
+  await expect(page.getByTestId('dashboard-link')).toBeVisible()
+  await expect(page.getByTestId('kiosks-link')).toHaveCount(0)
 })

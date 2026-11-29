@@ -1,13 +1,9 @@
 @use 'gentelella/scss/v4/tokens';
 
 :root {
-  color-scheme: light;
+  color-scheme: only light;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-}
-
-html[data-theme='dark'] {
-  color-scheme: dark;
 }
 
 * {
@@ -249,7 +245,6 @@ a:focus-visible {
 }
 
 .app-topbar__icon-button,
-.app-topbar__theme-button,
 .app-topbar__profile-link {
   display: inline-flex;
   min-height: 36px;
@@ -271,12 +266,6 @@ a:focus-visible {
   width: 36px;
 }
 
-.app-topbar__theme-button {
-  padding: 0 10px;
-  font-size: 0.78rem;
-  font-weight: 500;
-}
-
 .app-topbar__profile-link {
   min-height: 36px;
   padding: 0 10px;
@@ -287,15 +276,13 @@ a:focus-visible {
 }
 
 .app-topbar__icon-button:hover,
-.app-topbar__theme-button:hover,
 .app-topbar__profile-link:hover {
   border-color: var(--border-color);
   background: var(--bg-surface-secondary);
   color: var(--text);
 }
 
-.app-topbar__icon-button svg,
-.app-topbar__theme-button svg {
+.app-topbar__icon-button svg {
   width: 18px;
   height: 18px;
   stroke: currentColor;

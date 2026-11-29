@@ -1,29 +1,36 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, useSlots } from 'vue'
+import { ref, useId } from 'vue'
+import { useDialogFocus } from './useDialogFocus'
 
-const props = withDefaults(defineProps<{ title: string; wide?: boolean }>(), { wide: false })
+withDefaults(defineProps<{ title: string; wide?: boolean; alert?: boolean }>(), {
+  wide: false,
+  alert: false,
+})
 const emit = defineEmits<{ close: [] }>()
-
-function onKey(e: KeyboardEvent): void {
-  if (e.key === 'Escape') emit('close')
-}
-onMounted(() => window.addEventListener('keydown', onKey))
-onUnmounted(() => window.removeEventListener('keydown', onKey))
-void props
-void useSlots
+const modal = ref<HTMLElement | null>(null)
+const box = ref<HTMLElement | null>(null)
+const titleId = useId()
+useDialogFocus(modal, box, () => emit('close'))
 </script>
 
 <template>
-  <div class="st-modal" role="dialog" aria-modal="true" :aria-label="title">
+  <div
+    ref="modal"
+    class="st-modal"
+    :role="alert ? 'alertdialog' : 'dialog'"
+    aria-modal="true"
+    :aria-labelledby="titleId"
+  >
     <button
       class="st-modal__backdrop"
       type="button"
       aria-label="Tutup dialog"
+      tabindex="-1"
       @click="$emit('close')"
     />
-    <div class="st-modal__box" :class="{ 'st-modal__box--wide': wide }">
+    <div ref="box" class="st-modal__box" :class="{ 'st-modal__box--wide': wide }" tabindex="-1">
       <header class="st-modal__head">
-        <h2 class="st-modal__title">{{ title }}</h2>
+        <h2 :id="titleId" class="st-modal__title">{{ title }}</h2>
         <button class="st-modal__close" type="button" aria-label="Tutup" @click="$emit('close')">
           <span class="st-material-icon" aria-hidden="true">close</span>
         </button>
@@ -41,7 +48,7 @@ void useSlots
   z-index: 60;
   display: grid;
   place-items: center;
-  padding: 20px;
+  padding: clamp(0.75rem, 3vw, 1.25rem);
   font-family: var(--st-font);
 }
 .st-modal__backdrop {
@@ -59,7 +66,8 @@ void useSlots
   background: var(--st-surface);
   border-radius: var(--st-radius-lg);
   box-shadow: var(--st-shadow-md);
-  padding: 20px;
+  padding: clamp(1rem, 4vw, 1.375rem);
+  outline: none;
 }
 .st-modal__box--wide {
   width: min(720px, 100%);
@@ -72,21 +80,34 @@ void useSlots
   margin-bottom: 12px;
 }
 .st-modal__title {
+  min-inline-size: 0;
   margin: 0;
-  font-size: 1.05rem;
+  font-size: var(--st-font-section-title);
+  line-height: var(--st-leading-section-title);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
   font-weight: 700;
   color: var(--st-text-main);
 }
 .st-modal__close {
   display: inline-flex;
+  flex: none;
   border: 0;
   background: transparent;
   cursor: pointer;
   color: var(--st-text-muted);
-  padding: 4px;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  align-items: center;
+  justify-content: center;
+}
+.st-modal__body {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 .st-modal__foot {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;

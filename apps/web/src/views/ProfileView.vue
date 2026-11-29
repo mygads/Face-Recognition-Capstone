@@ -18,14 +18,17 @@ import {
 const auth = useAuthStore()
 const router = useRouter()
 const isTeacher = computed(() => auth.account?.roles.includes('TEACHER') ?? false)
+const roleLabels: Record<string, string> = { ADMIN: 'Admin', TEACHER: 'Guru', LABORANT: 'Laboran' }
 const openingMode = ref<'manual' | 'automatic'>('manual')
 const prefMessage = ref<string | null>(null)
+const prefReady = ref(false)
+const isSaving = ref(false)
 const prefError = ref<string | null>(null)
 const assignedClasses = ref<SchoolClass[]>([])
 
 function formatError(err: unknown): string {
   if (err instanceof ApiError) return err.message
-  return 'Preferensi belum dapat dimuat.'
+  return 'Data preferensi atau penugasan belum dapat dimuat. Muat ulang halaman untuk mencoba lagi.'
 }
 
 async function load(): Promise<void> {
@@ -33,6 +36,7 @@ async function load(): Promise<void> {
   try {
     const pref = await getOpeningPreference()
     openingMode.value = pref.opening_mode
+    prefReady.value = true
     const page = await listMyClasses({ limit: 100, offset: 0 })
     assignedClasses.value = page.items
   } catch (err) {
@@ -41,12 +45,18 @@ async function load(): Promise<void> {
 }
 
 async function save(): Promise<void> {
+  if (!prefReady.value || isSaving.value) return
+  isSaving.value = true
+  prefMessage.value = null
   prefError.value = null
   try {
     await saveOpeningPreference({ opening_mode: openingMode.value })
     prefMessage.value = 'Preferensi tersimpan. Berlaku untuk sesi berikutnya.'
   } catch (err) {
-    prefError.value = formatError(err)
+    prefError.value =
+      err instanceof ApiError ? err.message : 'Preferensi belum tersimpan. Coba lagi.'
+  } finally {
+    isSaving.value = false
   }
 }
 
@@ -72,31 +82,44 @@ onMounted(() => void load())
           <dd>{{ auth.account?.email }}</dd>
         </div>
         <div>
-          <dt>Role</dt>
-          <dd>{{ auth.account?.roles.join(', ') }}</dd>
+          <dt>Peran</dt>
+          <dd>{{ auth.account?.roles.map((role) => roleLabels[role] ?? role).join(', ') }}</dd>
         </div>
         <div>
-          <dt>Izin efektif</dt>
+          <dt>Hak akses saat ini</dt>
           <dd>
             <ul class="st-chips">
               <li v-for="perm in auth.account?.permissions ?? []" :key="perm" class="st-chip">
                 {{ permissionLabel(perm) }}
               </li>
             </ul>
-            <span v-if="!(auth.account?.permissions ?? []).length">-</span>
+            <span v-if="!(auth.account?.permissions ?? []).length"
+              >Belum ada hak akses yang ditampilkan.</span
+            >
           </dd>
         </div>
       </dl>
     </UiCard>
 
-    <UiCard v-if="isTeacher" title="Cara sesi saya dibuka" subtitle="Preferensi pembukaan sesi">
+    <UiCard
+      v-if="isTeacher"
+      title="Cara sesi saya dibuka"
+      subtitle="Berlaku untuk jadwal praktikum Anda sendiri."
+    >
       <form @submit.prevent="save">
-        <div class="st-radio-cards">
+        <div class="st-radio-cards" role="group" aria-label="Cara sesi dibuka">
           <label
             class="st-radio-card"
             :class="{ 'st-radio-card--active': openingMode === 'manual' }"
           >
-            <input v-model="openingMode" type="radio" value="manual" data-testid="opening-manual" />
+            <input
+              v-model="openingMode"
+              name="opening-mode"
+              :disabled="!prefReady || isSaving"
+              type="radio"
+              value="manual"
+              data-testid="opening-manual"
+            />
             Saya membuka sesi sendiri
           </label>
           <label
@@ -105,6 +128,8 @@ onMounted(() => void load())
           >
             <input
               v-model="openingMode"
+              name="opening-mode"
+              :disabled="!prefReady || isSaving"
               type="radio"
               value="automatic"
               data-testid="opening-automatic"
@@ -114,9 +139,15 @@ onMounted(() => void load())
         </div>
         <p v-if="prefMessage" class="st-alert st-alert--success" role="status">{{ prefMessage }}</p>
         <p v-if="prefError" class="st-alert st-alert--error" role="alert">{{ prefError }}</p>
-        <div style="margin-top: 12px">
-          <UiButton type="submit" variant="primary" data-testid="opening-save">
-            Simpan preferensi
+        <div class="profile-actions">
+          <UiButton
+            type="submit"
+            variant="primary"
+            :disabled="!prefReady || isSaving"
+            data-testid="opening-save"
+          >
+            <span class="st-material-icon" aria-hidden="true">save</span
+            >{{ isSaving ? 'Menyimpan…' : 'Simpan preferensi' }}
           </UiButton>
         </div>
       </form>
@@ -141,3 +172,12 @@ onMounted(() => void load())
     </UiCard>
   </div>
 </template>
+
+<style scoped>
+.profile-actions {
+  margin-top: var(--st-space-md);
+}
+.st-def dd {
+  overflow-wrap: anywhere;
+}
+</style>

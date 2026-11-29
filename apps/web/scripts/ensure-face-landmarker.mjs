@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -9,7 +9,6 @@ const expectedSize = 3_758_596
 const expectedSha256 = '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff'
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const targetPath = resolve(scriptDirectory, '../public/models/face_landmarker.task')
-const temporaryPath = targetPath + '.download'
 
 function isExpectedModel(bytes) {
   return (
@@ -40,6 +39,14 @@ if (!isExpectedModel(model)) {
 }
 
 await mkdir(dirname(targetPath), { recursive: true })
-await writeFile(temporaryPath, model)
-await rename(temporaryPath, targetPath)
+// npm dev/build can start together on a clean checkout. Use separate staging
+// paths and only publish the completed, checksum-verified asset.
+const temporaryDirectory = await mkdtemp(resolve(dirname(targetPath), '.face-model-'))
+try {
+  const temporaryPath = resolve(temporaryDirectory, 'face_landmarker.task')
+  await writeFile(temporaryPath, model)
+  await rename(temporaryPath, targetPath)
+} finally {
+  await rm(temporaryDirectory, { recursive: true, force: true })
+}
 console.log('Model Face Landmarker siap (' + model.byteLength.toLocaleString() + ' byte).')

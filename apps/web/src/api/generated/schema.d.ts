@@ -4118,6 +4118,11 @@ export interface components {
             /** Model Version */
             model_version: string;
         };
+        /** TemplateRevocationRequest */
+        TemplateRevocationRequest: {
+            /** Reason */
+            reason: string;
+        };
         /** TemplateRevocationResponse */
         TemplateRevocationResponse: {
             /**
@@ -14721,7 +14726,11 @@ export interface operations {
     };
     list_schedule_teachers_api_v1_schedules_teachers_get: {
         parameters: {
-            query?: never;
+            query?: {
+                class_id?: string | null;
+                laboratory_id?: string | null;
+                effective_on?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -19085,7 +19094,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TemplateRevocationRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

@@ -7,13 +7,11 @@ import { useAuthStore } from '../stores/auth'
 defineOptions({ name: 'AppTopbar' })
 
 defineProps<{
-  theme: 'light' | 'dark'
   sidebarExpanded: boolean
 }>()
 
 defineEmits<{
   toggleSidebar: []
-  toggleTheme: []
 }>()
 
 const auth = useAuthStore()
@@ -33,17 +31,19 @@ async function loadScope(): Promise<void> {
   scopeLabel.value = ''
   try {
     if (isAdmin.value) {
-      scopeLabel.value = 'Cakupan: Semua Laboratorium'
+      scopeLabel.value = 'Cakupan: Semua laboratorium'
     } else if (isTeacher.value) {
       const page = await listMyClasses({ limit: 5 })
       const names = (page.items ?? []).map((c) => c.name).filter(Boolean)
       scopeLabel.value = names.length
         ? `Penugasan: ${names.slice(0, 2).join(', ')}`
-        : 'Penugasan: -'
+        : 'Belum ada penugasan kelas'
     } else if (isLaborant.value && auth.account?.id) {
       const res = await listLaborantAssignments(auth.account.id)
       const labs = (res.items ?? []).map((a) => a.name ?? a.code ?? '').filter(Boolean)
-      scopeLabel.value = labs.length ? labs.slice(0, 2).join(', ') : 'Belum ada penugasan'
+      scopeLabel.value = labs.length
+        ? `Penugasan: ${labs.slice(0, 2).join(', ')}`
+        : 'Belum ada penugasan laboratorium'
     }
   } catch {
     scopeLabel.value = ''
@@ -74,6 +74,16 @@ const breadcrumbs = computed<string[]>(() => {
       return [isTeacher.value ? 'Profil & Preferensi' : 'Profil']
     case 'master-data':
       return ['Data Master']
+    case 'master-data-students':
+      return ['Data Master', 'Siswa']
+    case 'master-data-classes':
+      return ['Data Master', 'Kelas']
+    case 'master-data-class-detail':
+      return ['Data Master', 'Kelas', 'Detail Kelas']
+    case 'master-data-laboratories':
+      return ['Data Master', 'Laboratorium']
+    case 'master-data-laboratory-detail':
+      return ['Data Master', 'Laboratorium', 'Detail Laboratorium']
     case 'my-classes':
       return ['Kelas Saya']
     case 'my-class-detail':
@@ -131,7 +141,7 @@ async function logout(): Promise<void> {
       >
         <span class="st-material-icon" aria-hidden="true">menu</span>
       </button>
-      <nav class="app-topbar__breadcrumb" aria-label="Breadcrumb">
+      <nav class="app-topbar__breadcrumb" aria-label="Jejak halaman">
         <RouterLink to="/app/dashboard" class="app-topbar__breadcrumb-home" aria-label="Beranda">
           <span class="st-material-icon" aria-hidden="true">home</span>
         </RouterLink>
@@ -140,6 +150,8 @@ async function logout(): Promise<void> {
           <span
             class="app-topbar__breadcrumb-item"
             :class="{ 'app-topbar__breadcrumb-item--current': index === breadcrumbs.length - 1 }"
+            :aria-current="index === breadcrumbs.length - 1 ? 'page' : undefined"
+            :title="crumb"
             >{{ crumb }}</span
           >
         </template>
@@ -170,18 +182,6 @@ async function logout(): Promise<void> {
       >
         <span class="st-material-icon" aria-hidden="true">logout</span>
         <span class="app-topbar__logout-text">Keluar</span>
-      </button>
-      <button
-        class="app-topbar__theme-button"
-        type="button"
-        data-testid="theme-toggle"
-        :aria-label="theme === 'light' ? 'Aktifkan tema gelap' : 'Aktifkan tema terang'"
-        :title="theme === 'light' ? 'Aktifkan tema gelap' : 'Aktifkan tema terang'"
-        @click="$emit('toggleTheme')"
-      >
-        <span class="st-material-icon" aria-hidden="true">{{
-          theme === 'light' ? 'dark_mode' : 'light_mode'
-        }}</span>
       </button>
     </div>
   </header>

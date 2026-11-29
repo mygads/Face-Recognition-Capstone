@@ -57,6 +57,22 @@ describe('camera preview confidence companion', () => {
     mockRouteQuery.value = {}
   })
 
+  it('marks missing agent status as unknown, not as a confirmed disconnection', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: false, status: 503 })),
+    )
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    try {
+      await flushPromises()
+      const summary = wrapper.get('[aria-label="Status pengenalan siswa"]')
+      expect(summary.text()).toContain('Status belum tersedia')
+      expect(summary.text()).not.toContain('Tidak terhubung')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('does not expose identity candidates before a session and never creates attendance', async () => {
     const fetchCalls: string[] = []
     const nowSeconds = Date.now() / 1000
@@ -122,7 +138,7 @@ describe('camera preview confidence companion', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="preview-session-required"]').text()).toContain(
-      'Buka sesi untuk memeriksa nama',
+      'Buka sesi untuk memeriksa identitas',
     )
     expect(wrapper.text()).not.toContain('Siswa Sintetis')
     expect(wrapper.text()).not.toContain('0.870')
@@ -196,7 +212,7 @@ describe('camera preview confidence companion', () => {
         'Sesi belum dibuka',
       )
       expect(wrapper.get('[data-testid="preview-session-required"]').text()).toContain(
-        'Acuan wajah yang sudah terdaftar dipakai saat siswa ada di daftar sesi aktif',
+        'Pilih jadwal dan kelas yang benar.',
       )
       expect(wrapper.find('[data-testid="preview-unmatched-face"]').exists()).toBe(false)
     } finally {

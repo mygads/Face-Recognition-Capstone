@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
@@ -32,6 +33,11 @@ interface ClassAssignment {
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const canReadLabMappings = computed(
+  () =>
+    auth.account?.roles.includes('ADMIN') ||
+    (auth.account?.permissions ?? []).includes('manage_accounts'),
+)
 const classes = ref<SchoolClass[]>([])
 const counts = ref<Record<string, number | null>>({})
 const assignments = ref<Record<string, ClassAssignment>>({})
@@ -194,8 +200,14 @@ async function loadClasses(): Promise<void> {
     }
     try {
       const [pairs, labs, schedules] = await Promise.all([
-        listClassLaboratories().catch(() => ({ items: [] })),
-        listLaboratories({ limit: 50, offset: 0 }).catch(() => ({ items: [] })),
+        // Teachers get laboratory names from their scoped schedules. The
+        // class-to-lab mapping endpoint is restricted to account management.
+        canReadLabMappings.value
+          ? listClassLaboratories().catch(() => ({ items: [] }))
+          : { items: [] },
+        canReadLabMappings.value
+          ? listLaboratories({ limit: 50, offset: 0 }).catch(() => ({ items: [] }))
+          : { items: [] },
         listSchedules({ limit: 100, offset: 0, is_active: true }).catch(() => ({ items: [] })),
       ])
       const labNames = new Map((labs.items ?? []).map((lab) => [lab.id, lab.name]))
@@ -292,7 +304,7 @@ onMounted(() => void loadClasses())
     <section v-if="!activeClassId">
       <UiPageHeader
         title="Kelas Saya"
-        description="Daftar kelas penugasan mengajar praktikum yang menjadi tanggung jawab Anda."
+        description="Daftar kelas praktikum yang ditugaskan kepada Anda."
       >
         <template #actions>
           <div class="st-statline">
@@ -313,7 +325,7 @@ onMounted(() => void loadClasses())
       <UiEmptyState
         v-else-if="!classes.length && !error"
         title="Belum ada kelas yang ditugaskan"
-        description="Minta admin menetapkan penugasan kelas pada menu Akun staf."
+        description="Minta admin menambahkan penugasan kelas melalui menu Akun Staf."
       />
       <div v-else class="st-grid2">
         <UiCard v-for="cls in classes" :key="cls.id">
@@ -350,7 +362,7 @@ onMounted(() => void loadClasses())
               </text>
             </svg>
             <div>
-              <p class="st-classring__label">Rata-rata kehadiran nyata</p>
+              <p class="st-classring__label">Rata-rata kehadiran</p>
               <p class="st-table__muted">{{ attendanceDetail[cls.id] ?? 'Menghitung…' }}</p>
             </div>
           </div>
@@ -382,7 +394,7 @@ onMounted(() => void loadClasses())
             </div>
           </div>
           <p>
-            <UiButton variant="primary" @click="openRoster(cls.id)">Buka Roster Siswa →</UiButton>
+            <UiButton variant="primary" @click="openRoster(cls.id)">Buka Daftar Siswa →</UiButton>
           </p>
         </UiCard>
       </div>
@@ -392,16 +404,21 @@ onMounted(() => void loadClasses())
     <section v-else>
       <UiButton variant="text" size="sm" @click="backToList">← Kembali ke Kelas Saya</UiButton>
       <UiPageHeader
-        :title="`Roster Siswa · ${detail?.code ?? ''}`"
-        description="Daftar siswa terdaftar dalam penugasan (Mode Baca)."
+        :title="`Daftar Siswa · ${detail?.code ?? ''}`"
+        description="Daftar siswa yang terdaftar di kelas ini. Data hanya dapat dibaca."
       >
         <template #actions>
-          <RouterLink class="st-btnlink" to="/app/sessions">Lihat Sesi Terkait</RouterLink>
-          <RouterLink class="st-btnlink" to="/app/reports">Rekap Kehadiran Kelas</RouterLink>
+          <RouterLink class="st-btnlink" to="/app/sessions">Buka Sesi Presensi</RouterLink>
+          <RouterLink
+            class="st-btnlink"
+            :to="{ path: '/app/reports', query: { class_id: activeClassId } }"
+          >
+            Rekap Kehadiran Kelas
+          </RouterLink>
         </template>
       </UiPageHeader>
 
-      <p v-if="detailLoading" class="st-table__muted">Memuat roster…</p>
+      <p v-if="detailLoading" class="st-table__muted">Memuat daftar siswa…</p>
       <p v-if="detailError" class="st-alert st-alert--error" role="alert">{{ detailError }}</p>
 
       <div v-if="detail" class="st-grid3">
@@ -418,63 +435,67 @@ onMounted(() => void loadClasses())
             }}<small> / {{ detail.students.length }}</small>
           </p>
         </UiCard>
-        <UiCard title="Mode Akses" subtitle="Baca roster dan rekap kelas penugasan">
+        <UiCard title="Mode Akses" subtitle="Lihat daftar siswa dan rekap kehadiran kelas">
           <p><UiBadge tone="info">Mode Baca</UiBadge></p>
         </UiCard>
       </div>
 
       <div v-if="detail" class="st-card">
-        <form class="st-toolbar" @submit.prevent>
+        <form class="st-toolbar st-data-toolbar" role="search" @submit.prevent>
           <UiSearchInput
             v-model="searchText"
             placeholder="Cari nomor siswa atau nama siswa…"
             aria-label="Cari siswa"
           />
           <UiSelect v-model="statusFilter" aria-label="Filter status">
-            <option value="">Semua Anggota Aktif</option>
+            <option value="">Semua Status</option>
             <option value="active">Aktif</option>
             <option value="inactive">Nonaktif</option>
           </UiSelect>
         </form>
-        <div class="st-tablewrap">
-          <table class="st-table">
-            <thead>
-              <tr>
-                <th scope="col">No</th>
-                <th scope="col">Nomor Siswa</th>
-                <th scope="col">Nama Siswa</th>
-                <th scope="col">Kelas</th>
-                <th scope="col">Status Keanggotaan</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(s, idx) in filteredStudents" :key="s.id">
-                <td>{{ idx + 1 }}</td>
-                <td class="st-table__mono">{{ s.student_number }}</td>
-                <td>
-                  <span class="st-identity">
-                    <UiAvatar :name="s.full_name" />
-                    <span>{{ s.full_name }}</span>
-                  </span>
-                </td>
-                <td>{{ detail.code }}</td>
-                <td>
-                  <UiBadge :tone="s.is_active ? 'present' : 'neutral'">{{
-                    s.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
-                  }}</UiBadge>
-                </td>
-              </tr>
-              <tr v-if="!filteredStudents.length">
-                <td colspan="5">
-                  <UiEmptyState
-                    title="Tidak ada siswa cocok"
-                    description="Ubah kata kunci atau filter status."
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <UiDataTable caption="Daftar siswa di kelas">
+          <thead>
+            <tr>
+              <th scope="col" class="st-table__numeric">No.</th>
+              <th scope="col">Nomor Siswa</th>
+              <th scope="col">Nama Siswa</th>
+              <th scope="col">Kelas</th>
+              <th scope="col">Status Keanggotaan</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(s, idx) in filteredStudents" :key="s.id">
+              <td>{{ idx + 1 }}</td>
+              <td class="st-table__mono">{{ s.student_number }}</td>
+              <td>
+                <span class="st-identity">
+                  <UiAvatar :name="s.full_name" />
+                  <span>{{ s.full_name }}</span>
+                </span>
+              </td>
+              <td>{{ detail.code }}</td>
+              <td>
+                <UiBadge :tone="s.is_active ? 'present' : 'neutral'">{{
+                  s.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
+                }}</UiBadge>
+              </td>
+            </tr>
+            <tr v-if="!filteredStudents.length">
+              <td colspan="5" class="st-table__empty">
+                <UiEmptyState
+                  :title="
+                    detail.students.length
+                      ? 'Tidak ada siswa yang cocok'
+                      : 'Belum ada siswa terdaftar'
+                  "
+                  :description="
+                    detail.students.length ? 'Ubah kata kunci atau filter status.' : undefined
+                  "
+                />
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
       </div>
     </section>
   </div>

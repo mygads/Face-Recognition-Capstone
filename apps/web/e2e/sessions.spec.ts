@@ -53,6 +53,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
     updated_at: null,
   }
   let session: Record<string, unknown> | null = null
+  let submittedGrace: number | undefined
   // Fallback generik DULU agar tidak menutupi stub spesifik di bawah:
   // request yang belum di-stub tidak boleh jatuh ke API dev lokal (401 -> logout).
   await page.route('**/api/v1/**', (route) =>
@@ -87,6 +88,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
     }
     if (request.method() === 'POST' && url.pathname === '/api/v1/sessions') {
       const body = request.postDataJSON() as { grace_period_minutes: number }
+      submittedGrace = body.grace_period_minutes
       session = {
         id: 'session-1',
         practicum_schedule_id: 'schedule-1',
@@ -133,10 +135,17 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await loginAsTeacher(page)
   await page.getByTestId('sessions-link').click()
   await expect(page.getByRole('heading', { name: 'Sesi presensi' })).toBeVisible()
-  await page.getByTestId('open-session-schedule-1').click()
-  await expect(page.getByRole('dialog')).toContainText('grace 15 mnt')
+  await page.setViewportSize({ width: 320, height: 900 })
+  const openSession = page.getByTestId('open-session-schedule-1')
+  await expect(openSession).toBeInViewport({ ratio: 1 })
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+    .toBeLessThanOrEqual(320)
+  await openSession.click()
+  await expect(page.getByRole('dialog')).toContainText('toleransi 15 menit')
   await page.getByTestId('confirm-open-session').click()
-  await expect(page.locator('p.st-alert--success')).toContainText('2 siswa di roster')
+  await expect(page.locator('p.st-alert--success')).toContainText('2 siswa dalam daftar peserta')
+  expect(submittedGrace).toBe(15)
   // Sesi aktif tampil di kartu "Sedang Berlangsung", bukan di tabel riwayat.
   await expect(page.getByTestId('close-session-session-1')).toBeVisible()
 
@@ -145,8 +154,27 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await expect(page.locator('p.st-alert--success')).toContainText('telah ditutup')
   // Sesi yang ditutup pindah ke tabel "Riwayat Sesi Terakhir".
   await expect(page.getByRole('cell', { name: /Praktikum Biologi/ })).toBeVisible()
-  await expect(page.getByRole('cell', { name: /grace 15 mnt/ })).toBeVisible()
+  await expect(page.getByRole('cell', { name: /toleransi 15 menit/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: 'Ditutup' })).toBeVisible()
+
+  // The populated history table must scroll inside its own region rather than
+  // expanding the session grid beyond a tablet or a narrow handset.
+  const historyTable = page.getByRole('region', { name: 'Riwayat sesi presensi' })
+  for (const width of [768, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    const region = await historyTable.evaluate((element) => {
+      const rect = element.getBoundingClientRect()
+      const history = element.closest('section')!.getBoundingClientRect()
+      return {
+        right: rect.right,
+        sectionRight: history.right,
+        localOverflow: element.scrollWidth - element.clientWidth,
+      }
+    })
+    expect(region.right).toBeLessThanOrEqual(width)
+    expect(region.sectionRight).toBeLessThanOrEqual(width)
+    if (width === 390) expect(region.localOverflow).toBeGreaterThan(0)
+  }
 })
 
 test('admin can configure the automatic opening window', async ({ page }) => {
