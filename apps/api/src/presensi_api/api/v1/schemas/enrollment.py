@@ -49,6 +49,10 @@ class EnrollmentCaptureResultResponse(ApiSchema):
     confirmation_required: bool = True
 
 
+class TemplateRevocationRequest(ApiSchema):
+    reason: str = Field(min_length=10, max_length=120)
+
+
 class TemplateRevocationResponse(ApiSchema):
     student_id: UUID
     enrollment_batch_id: UUID

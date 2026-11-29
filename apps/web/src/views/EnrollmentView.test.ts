@@ -159,7 +159,7 @@ describe('enrollment revoke dialog', () => {
 
     await wrapper
       .find('[data-testid="revoke-reason-input"]')
-      .setValue('Kualitas tangkapan lama buruk dan sering galat')
+      .setValue('  Kualitas tangkapan lama buruk dan sering galat  ')
     expect(
       wrapper.find('[data-testid="confirm-revoke-template"]').attributes('disabled'),
     ).toBeUndefined()
@@ -173,7 +173,10 @@ describe('enrollment revoke dialog', () => {
     await flushPromises()
 
     expect(api.revokeFaceTemplate).toHaveBeenCalledTimes(1)
-    expect(api.revokeFaceTemplate).toHaveBeenCalledWith('template-1')
+    expect(api.revokeFaceTemplate).toHaveBeenCalledWith(
+      'template-1',
+      'Kualitas tangkapan lama buruk dan sering galat',
+    )
     expect(wrapper.find('[data-testid="revoke-identity"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('semua acuan wajah aktif sudah dicabut')
   })

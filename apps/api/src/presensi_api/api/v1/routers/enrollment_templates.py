@@ -21,6 +21,7 @@ from presensi_api.api.v1.schemas.enrollment import (
     EnrollmentStudentStatusResponse,
     FaceTemplateResponse,
     TemplateEnrollmentRequest,
+    TemplateRevocationRequest,
     TemplateRevocationResponse,
 )
 from presensi_api.biometric_crypto import (
@@ -333,6 +334,7 @@ def revoke_face_template_batch(
     template_id: UUID,
     principal: EnrollmentOperator,
     session: DbSession,
+    request: TemplateRevocationRequest | None = None,
 ) -> TemplateRevocationResponse:
     selected = session.get(FaceTemplate, template_id)
     if selected is None:
@@ -359,6 +361,9 @@ def revoke_face_template_batch(
         template.embedding_ciphertext = None
         template.encryption_key_id = None
         template.embedding_dimension = None
+    after_state = {"revoked_at": now.isoformat()}
+    if request is not None:
+        after_state["reason"] = request.reason
     session.add(
         AuditLog(
             actor_user_id=principal.id,
@@ -369,7 +374,7 @@ def revoke_face_template_batch(
                 "student_id": str(selected.student_id),
                 "template_count": len(batch_templates),
             },
-            after_state={"revoked_at": now.isoformat()},
+            after_state=after_state,
         )
     )
     session.commit()

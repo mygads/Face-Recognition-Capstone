@@ -737,7 +737,7 @@ async function loadActiveTemplates(studentId: string): Promise<void> {
   }
 }
 
-async function revokeSelectedTemplates(): Promise<void> {
+async function revokeSelectedTemplates(reason: string): Promise<void> {
   const templates = activeTemplates.value
   const student = selectedStudent.value
   if (templates.length === 0 || !student || isRevoking.value) return
@@ -753,7 +753,7 @@ async function revokeSelectedTemplates(): Promise<void> {
     }
     for (const template of templateByBatch.values()) {
       try {
-        await revokeFaceTemplate(template.id)
+        await revokeFaceTemplate(template.id, reason)
       } catch (error) {
         if (!(error instanceof ApiError) || error.code !== 'face_template_already_revoked') {
           throw error
@@ -802,7 +802,7 @@ function openRevokeConfirm(): void {
 
 async function confirmRevoke(): Promise<void> {
   if (!revokeReasonValid.value || isRevoking.value) return
-  await revokeSelectedTemplates()
+  await revokeSelectedTemplates(revokeReason.value.trim())
   if (!pageError.value) {
     showRevokeConfirm.value = false
     revokeReason.value = ''

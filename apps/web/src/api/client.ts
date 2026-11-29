@@ -1087,9 +1087,13 @@ export async function listFaceTemplates(studentId: string): Promise<FaceTemplate
   return unwrap(result).items
 }
 
-export async function revokeFaceTemplate(templateId: string): Promise<TemplateRevocation> {
+export async function revokeFaceTemplate(
+  templateId: string,
+  reason?: string,
+): Promise<TemplateRevocation> {
   const result = await apiClient.POST('/api/v1/face-templates/{template_id}/revoke', {
     params: { path: { template_id: templateId } },
+    ...(reason === undefined ? {} : { body: { reason } }),
   })
   return unwrap(result)
 }

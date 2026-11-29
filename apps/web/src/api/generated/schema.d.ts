@@ -4118,6 +4118,11 @@ export interface components {
             /** Model Version */
             model_version: string;
         };
+        /** TemplateRevocationRequest */
+        TemplateRevocationRequest: {
+            /** Reason */
+            reason: string;
+        };
         /** TemplateRevocationResponse */
         TemplateRevocationResponse: {
             /**
@@ -19089,7 +19094,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TemplateRevocationRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

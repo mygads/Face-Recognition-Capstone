@@ -150,13 +150,14 @@ def _request(
     path: str,
     *,
     data: dict[str, str] | None = None,
+    body: dict[str, str] | None = None,
     files: list[tuple[str, tuple[str, bytes, str]]] | None = None,
 ) -> httpx.Response:
     async def send() -> httpx.Response:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            return await client.request(method, path, data=data, files=files)
+            return await client.request(method, path, data=data, files=files, json=body)
 
     return asyncio.run(send())
 
@@ -473,3 +474,49 @@ def test_enrollment_quality_gates_honor_environment_overrides(
         "min_brightness": 30.0,
         "max_brightness": 220.0,
     }
+
+
+def test_revoke_reason_is_validated_and_saved_only_in_audit(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+) -> None:
+    factory, _processor = enrollment_runtime
+    batch = uuid4()
+    with factory.begin() as session:
+        for _ in range(2):
+            session.add(
+                FaceTemplate(
+                    student_id=TARGET_STUDENT_ID,
+                    enrollment_batch_id=batch,
+                    model_name="metadata-fixture-only",
+                    model_version="no-descriptor",
+                    embedding_ciphertext=b"\x00",
+                    encryption_key_id="inert-fixture",
+                    embedding_dimension=1,
+                )
+            )
+    list_path = f"/api/v1/face-templates?student_id={TARGET_STUDENT_ID}"
+    template_id = _request("GET", list_path).json()["items"][0]["id"]
+    revoke_path = f"/api/v1/face-templates/{template_id}/revoke"
+    for reason in ("    ", "123456789", "x" * 121):
+        assert _request("POST", revoke_path, body={"reason": reason}).status_code == 422
+    assert len(_request("GET", list_path).json()["items"]) == 2
+    with factory() as session:
+        assert (
+            session.scalar(
+                select(AuditLog).where(AuditLog.action == "face_template.revoked")
+            )
+            is None
+        )
+
+    reason = "Verifikasi audit dengan metadata sintetis"
+    revoked = _request("POST", revoke_path, body={"reason": f"  {reason}  "})
+    assert revoked.status_code == 200, revoked.text
+    assert revoked.json()["revoked_templates"] == 2
+    assert "reason" not in revoked.json()
+    assert reason not in _request("GET", list_path + "&include_revoked=true").text
+    with factory() as session:
+        audit = session.scalar(
+            select(AuditLog).where(AuditLog.action == "face_template.revoked")
+        )
+        assert audit is not None and audit.entity_id == batch
+        assert audit.after_state is not None and audit.after_state["reason"] == reason
