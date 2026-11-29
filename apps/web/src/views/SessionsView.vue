@@ -1761,6 +1761,27 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
 }
 
 @media (max-width: 640px) {
+  .sessions-view__openable-list .st-schedule {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sessions-view__openable-list .st-schedule__time {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: var(--st-space-sm);
+  }
+
+  .sessions-view__openable-list .st-schedule__main {
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .sessions-view__openable-list .st-schedule__main :deep(.st-btn) {
+    max-inline-size: 100%;
+    white-space: normal;
+  }
+
   .sessions-view .st-session-live__meta {
     grid-template-columns: minmax(0, 1fr);
   }
