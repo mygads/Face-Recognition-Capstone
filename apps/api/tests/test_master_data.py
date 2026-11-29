@@ -403,7 +403,7 @@ def test_device_health_filters_match_response_badges(
     monkeypatch.setenv("PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS", "60")
     monkeypatch.setenv("PRESENSI_DEVICE_QUEUE_WARNING_DEPTH", "7")
     now = datetime.now(UTC)
-    devices = {
+    devices: dict[str, tuple[dict[str, object], str]] = {
         "online": ({"pending_events": 6, "dead_letter_events": 0}, "online"),
         "online without queue telemetry": ({}, "online"),
         "paused": ({"camera_enabled": False}, "warning"),
