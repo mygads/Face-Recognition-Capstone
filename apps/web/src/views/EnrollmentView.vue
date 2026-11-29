@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ApiError,
+  confirmEnrollmentCaptures,
   listClasses,
   listClassEnrollmentStatus,
   listFaceTemplates,
+  reviewEnrollmentCaptures,
   revokeFaceTemplate,
-  submitEnrollmentCaptures,
   type EnrollmentCaptureResult,
+  type EnrollmentCaptureReview,
   type EnrollmentStudentStatus,
   type FaceTemplate,
   type SchoolClass,
@@ -33,7 +35,19 @@ import { associateFaceRoles } from '../utils/faceLandmarks'
 import { useAuthStore } from '../stores/auth'
 import { fetchWithPreviewTimeout } from '../utils/previewFetch'
 
-type CapturePhase = 'ready' | 'countdown' | 'capturing' | 'processing' | 'confirming' | 'complete'
+type CapturePhase =
+  | 'ready'
+  | 'countdown'
+  | 'capturing'
+  | 'checking'
+  | 'review'
+  | 'confirming'
+  | 'verify'
+  | 'saved'
+  | 'complete'
+class EnrollmentCaptureError extends Error {}
+type CapturedEnrollmentFrame = { image: Blob; agentSequence: number | null }
+const agentFrameSequenceHeader = 'X-Presensi-Frame-Sequence'
 type CameraFaceObservation = {
   x: number
   y: number
@@ -115,7 +129,25 @@ const capturePhase = ref<CapturePhase>('ready')
 const countdownValue = ref(3)
 const captureIndex = ref(0)
 const captureResult = ref<EnrollmentCaptureResult | null>(null)
-const duplicateWarnings = computed(() => captureResult.value?.duplicate_warnings ?? [])
+// Captured bytes and the review token stay in this component, never in
+// persistent browser storage, object URLs, analytics, or the shared store.
+let reviewedCaptures: readonly Blob[] | null = null
+let reviewAbort: AbortController | null = null
+let reviewIdleTimer: number | undefined
+let reviewRetentionElapsed = false
+const captureReview = ref<EnrollmentCaptureReview | null>(null)
+const confirmationUncertain = ref(false)
+const reviewPanel = ref<HTMLElement | null>(null)
+const identityCheckbox = ref<HTMLInputElement | null>(null)
+const duplicateWarnings = computed(
+  () => (captureReview.value ?? captureResult.value)?.duplicate_warnings ?? [],
+)
+const showCaptureCamera = computed(
+  () =>
+    capturePhase.value === 'ready' ||
+    capturePhase.value === 'countdown' ||
+    capturePhase.value === 'capturing',
+)
 const activeTemplates = ref<FaceTemplate[]>([])
 const isLoadingTemplates = ref(false)
 const isRevoking = ref(false)
@@ -126,10 +158,25 @@ const pageError = ref<string | null>(null)
 const pageMessage = ref<string | null>(null)
 const isLoading = ref(false)
 const isStarting = ref(false)
+const isSelectionLocked = computed(
+  () =>
+    isStarting.value ||
+    captureReview.value !== null ||
+    capturePhase.value === 'verify' ||
+    isRevoking.value,
+)
 const stream = ref<MediaStream | null>(null)
 const selectedStudent = computed(
   () => students.value.find((student) => student.id === selectedStudentId.value) ?? null,
 )
+const nextEnrollmentStudent = computed(() => {
+  const currentIndex = students.value.findIndex((student) => student.id === selectedStudentId.value)
+  return (
+    students.value
+      .slice(currentIndex + 1)
+      .find((student) => student.template_status !== 'enrolled') ?? null
+  )
+})
 const capturePoseStep = computed(() => capturePoseSteps[captureIndex.value - 1] ?? null)
 const deviceFaceMesh = useFaceLandmarks(
   videoElement,
@@ -246,12 +293,13 @@ const eligibleStudents = computed(() =>
 const progressPercent = computed<number | null>(() => {
   if (capturePhase.value === 'countdown') return 5
   if (capturePhase.value === 'capturing') return Math.round((captureIndex.value / 4) * 70) + 10
-  if (capturePhase.value === 'confirming') return 100
-  if (capturePhase.value === 'processing') return null
+  if (capturePhase.value === 'saved') return 100
+  if (capturePhase.value === 'checking' || capturePhase.value === 'confirming') return null
   return 0
 })
 
 function formatError(error: unknown): string {
+  if (error instanceof EnrollmentCaptureError) return error.message
   if (error instanceof ApiError) {
     const details = error.details?.map((item) => `${item.field}: ${item.message}`)
     return details?.length ? details.join(' · ') : error.message
@@ -281,7 +329,14 @@ function handleLabStreamLoad(): void {
 }
 
 async function startDevicePreview(): Promise<void> {
-  if (cameraSource.value !== 'device' || !selectedStudent.value || stream.value) return
+  if (
+    cameraSource.value !== 'device' ||
+    !selectedStudent.value ||
+    !showCaptureCamera.value ||
+    !videoElement.value ||
+    stream.value
+  )
+    return
   if (!window.isSecureContext) {
     devicePreviewError.value = 'Kamera browser hanya tersedia lewat localhost atau HTTPS.'
     return
@@ -378,6 +433,11 @@ function stopLocalPreview(): void {
   if (token) void closeLocalPreviewSession(token)
 }
 
+function resumeCameraPreview(): void {
+  if (cameraSource.value === 'device') void nextTick().then(startDevicePreview)
+  else void startLocalPreview()
+}
+
 async function fetchLocalPreview(path: '/v1/status' | '/v1/frame.jpg'): Promise<Response> {
   if (!previewBaseUrl || !localPreviewToken.value) {
     throw new Error('Sesi preview AI_EDGE belum aktif.')
@@ -445,6 +505,7 @@ async function startLocalPreview(): Promise<void> {
   if (
     cameraSource.value !== 'lab' ||
     !selectedStudent.value ||
+    !showCaptureCamera.value ||
     localPreviewToken.value ||
     isOpeningLocalPreview.value
   ) {
@@ -536,6 +597,7 @@ function handleLabStreamError(): void {
 }
 
 async function loadClasses(): Promise<void> {
+  if (isSelectionLocked.value) return
   isLoading.value = true
   pageError.value = null
   try {
@@ -549,8 +611,13 @@ async function loadClasses(): Promise<void> {
   }
 }
 
+let rosterLoadGeneration = 0
 async function loadRoster(classId: string): Promise<void> {
+  const generation = ++rosterLoadGeneration
+  const isCurrentRoster = () =>
+    generation === rosterLoadGeneration && selectedClassId.value === classId
   flowVersion += 1
+  clearReview()
   stopCamera()
   stopLocalPreview()
   isStarting.value = false
@@ -566,18 +633,22 @@ async function loadRoster(classId: string): Promise<void> {
 
   isLoading.value = true
   try {
-    students.value = await listClassEnrollmentStatus(classId)
+    const roster = await listClassEnrollmentStatus(classId)
+    if (!isCurrentRoster()) return
+    students.value = roster
     selectedStudentId.value = eligibleStudents.value[0]?.id ?? ''
   } catch (error) {
-    pageError.value = formatError(error)
+    if (isCurrentRoster()) pageError.value = formatError(error)
   } finally {
-    isLoading.value = false
+    if (isCurrentRoster()) isLoading.value = false
   }
-  if (cameraSource.value === 'device') void startDevicePreview()
-  else if (selectedStudent.value) void startLocalPreview()
+  if (!isCurrentRoster()) return
+  resumeCameraPreview()
 }
 
 onMounted(() => {
+  window.addEventListener('pagehide', handlePageHide)
+  window.addEventListener('pageshow', handlePageShow)
   void loadClasses()
 })
 
@@ -588,10 +659,8 @@ watch(cameraSource, (source) => {
   labStreamFailed.value = false
   if (source === 'device') {
     stopLocalPreview()
-    void startDevicePreview()
-  } else {
-    void startLocalPreview()
   }
+  resumeCameraPreview()
 })
 
 watch(selectedClassId, (classId, previousClassId) => {
@@ -599,16 +668,52 @@ watch(selectedClassId, (classId, previousClassId) => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', handlePageHide)
+  window.removeEventListener('pageshow', handlePageShow)
+  rosterLoadGeneration += 1
   flowVersion += 1
+  clearReview()
   stopCamera()
   stopLocalPreview()
 })
 
-async function captureVideoFrame(): Promise<Blob> {
+function handlePageHide(event: PageTransitionEvent): void {
+  // A document restored from the back/forward cache must not restore a
+  // biometric draft. Ordinary navigation releases the document itself.
+  if (!event.persisted) return
+  const submitted = capturePhase.value === 'confirming' || confirmationUncertain.value
+  const wasDraft = isStarting.value || captureReview.value !== null
+  flowVersion += 1
+  clearReview()
+  stopCamera()
+  stopLocalPreview()
+  if (submitted || wasDraft) {
+    capturePhase.value = submitted ? 'verify' : 'ready'
+    isStarting.value = false
+    identityConfirmed.value = false
+    captureIndex.value = 0
+    pageError.value = null
+    pageMessage.value = null
+  }
+}
+
+function handlePageShow(event: PageTransitionEvent): void {
+  if (!event.persisted || !showCaptureCamera.value) return
+  resumeCameraPreview()
+}
+
+async function captureVideoFrame(): Promise<CapturedEnrollmentFrame> {
   if (cameraSource.value === 'lab') {
     const response = await fetchLocalPreview('/v1/frame.jpg')
     if (!response.ok) throw new Error('Frame kamera AI_EDGE belum siap.')
-    return response.blob()
+    const header = response.headers.get(agentFrameSequenceHeader)
+    const sequence = Number(header)
+    if (!header || !/^[1-9]\d*$/.test(header) || !Number.isSafeInteger(sequence)) {
+      throw new EnrollmentCaptureError(
+        'Urutan gambar dari kamera AI_EDGE tidak dapat diperiksa. Perbarui agent dan coba lagi, atau pilih Kamera perangkat ini.',
+      )
+    }
+    return { image: await response.blob(), agentSequence: sequence }
   }
 
   const canvas = document.createElement('canvas')
@@ -621,23 +726,34 @@ async function captureVideoFrame(): Promise<Blob> {
   const context = canvas.getContext('2d')
   if (!context) throw new Error('Kamera belum siap.')
   context.drawImage(video, 0, 0, canvas.width, canvas.height)
-  return new Promise((resolve, reject) => {
+  const image = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob(
       (image) => (image ? resolve(image) : reject(new Error('Capture kamera gagal.'))),
       'image/jpeg',
       0.88,
     )
   })
+  return { image, agentSequence: null }
 }
 
 async function startEnrollment(): Promise<void> {
-  if (!selectedStudent.value || isStarting.value || !identityConfirmed.value) return
+  const student = selectedStudent.value
+  if (
+    !student ||
+    student.template_status === 'enrolled' ||
+    isLoading.value ||
+    isSelectionLocked.value ||
+    capturePhase.value !== 'ready' ||
+    !identityConfirmed.value
+  )
+    return
   pageError.value = null
   pageMessage.value = null
   captureResult.value = null
   captureIndex.value = 0
   isStarting.value = true
   const currentFlow = ++flowVersion
+  const capturePreviewToken = cameraSource.value === 'lab' ? localPreviewToken.value : null
 
   try {
     if (cameraSource.value === 'lab') {
@@ -653,12 +769,10 @@ async function startEnrollment(): Promise<void> {
             'Tunggu sampai deteksi AI_EDGE menemukan satu wajah siap.',
         )
       }
-    } else {
-      if (!stream.value) await startDevicePreview()
-      if (currentFlow !== flowVersion) return
-      if (!stream.value || !videoElement.value) {
-        throw new Error(devicePreviewError.value ?? 'Preview kamera belum siap. Tunggu sebentar.')
-      }
+    } else if (!stream.value || !videoElement.value) {
+      throw new EnrollmentCaptureError(
+        devicePreviewError.value ?? 'Preview kamera belum siap. Tunggu sebentar.',
+      )
     }
     capturePhase.value = 'countdown'
     for (let remaining = 3; remaining > 0; remaining -= 1) {
@@ -669,60 +783,184 @@ async function startEnrollment(): Promise<void> {
 
     capturePhase.value = 'capturing'
     const captures: Blob[] = []
+    let lastAgentSequence: number | null = null
     for (let index = 0; index < 4; index += 1) {
       captureIndex.value = index + 1
       // Show each prompt before its frame is captured so the student can
       // follow the small pose change without guessing when the shutter fires.
       await delay(index === 0 ? 600 : 1000)
       if (currentFlow !== flowVersion) return
-      captures.push(await captureVideoFrame())
+      const frame = await captureVideoFrame()
       if (currentFlow !== flowVersion) return
+      if (frame.agentSequence !== null) {
+        if (
+          localPreviewToken.value !== capturePreviewToken ||
+          (lastAgentSequence !== null && frame.agentSequence <= lastAgentSequence)
+        ) {
+          throw new EnrollmentCaptureError(
+            'Kamera AI_EDGE mengirim gambar berulang atau sesi kameranya berubah. Ulangi pengambilan sebelum mengirim.',
+          )
+        }
+        lastAgentSequence = frame.agentSequence
+      }
+      captures.push(frame.image)
     }
 
-    capturePhase.value = 'processing'
-    // Frames are secured as Blobs: release the camera while the operator
-    // reviews the result, instead of streaming through the confirm step.
+    capturePhase.value = 'checking'
     stopCamera()
-    const submittedStudentId = selectedStudent.value.id
-    captureResult.value = await submitEnrollmentCaptures(submittedStudentId, captures)
+    stopLocalPreview()
+    const abort = new AbortController()
+    reviewAbort = abort
+    const review = await reviewEnrollmentCaptures(student.id, captures, abort.signal)
     if (currentFlow !== flowVersion) return
-    if (captureResult.value.student_id !== submittedStudentId) {
-      throw new Error('Hasil pendaftaran tidak sesuai dengan siswa yang dipilih.')
+    if (
+      review.student_id !== student.id ||
+      typeof review.review_token !== 'string' ||
+      !review.review_token ||
+      !Number.isFinite(Date.parse(review.expires_at))
+    ) {
+      throw new EnrollmentCaptureError('Hasil pemeriksaan tidak valid untuk siswa yang dipilih.')
     }
-    capturePhase.value = 'confirming'
+    reviewAbort = null
+    reviewedCaptures = captures
+    captureReview.value = review
+    capturePhase.value = 'review'
+    // Bound retention for unattended reviews without relying on the PC clock.
+    // A submitted batch is held for explicit recovery until its outcome is
+    // known, its token expires, or the operator leaves this view.
+    reviewIdleTimer = window.setTimeout(() => {
+      reviewRetentionElapsed = true
+      if (capturePhase.value !== 'review') return
+      if (confirmationUncertain.value) {
+        showVerifyStatus('Waktu untuk mengirim ulang konfirmasi sudah habis.')
+      } else {
+        resetCapture('Pemeriksaan sudah terlalu lama terbuka. Ambil dan periksa gambar kembali.')
+      }
+    }, 10 * 60_000)
+    await focusReview()
   } catch (error) {
-    if (currentFlow === flowVersion) {
-      pageError.value = formatError(error)
-      capturePhase.value = 'ready'
-      identityConfirmed.value = false
-      stopCamera()
-    }
+    if (currentFlow === flowVersion) resetCapture(formatError(error))
   } finally {
     if (currentFlow === flowVersion) isStarting.value = false
   }
 }
 
-function cancelCapture(): void {
+function clearReview(): void {
+  reviewAbort?.abort()
+  reviewAbort = null
+  if (reviewIdleTimer !== undefined) window.clearTimeout(reviewIdleTimer)
+  reviewIdleTimer = undefined
+  reviewRetentionElapsed = false
+  reviewedCaptures = null
+  captureReview.value = null
+  confirmationUncertain.value = false
+}
+
+async function focusReview(): Promise<void> {
+  await nextTick()
+  reviewPanel.value?.focus()
+}
+
+function resetCapture(error: string | null = null, message: string | null = null): void {
   flowVersion += 1
+  clearReview()
   isStarting.value = false
   capturePhase.value = 'ready'
   captureResult.value = null
   identityConfirmed.value = false
   captureIndex.value = 0
+  pageError.value = error
+  pageMessage.value = message
   stopCamera()
-  if (cameraSource.value === 'device') void startDevicePreview()
-  else void startLocalPreview()
+  stopLocalPreview()
+  resumeCameraPreview()
+}
+
+function cancelCapture(): void {
+  if (capturePhase.value === 'confirming' || confirmationUncertain.value) return
+  const message =
+    capturePhase.value === 'checking' || capturePhase.value === 'review'
+      ? 'Pemeriksaan dibatalkan. Acuan wajah tidak disimpan.'
+      : null
+  resetCapture(null, message)
+  void nextTick().then(() => identityCheckbox.value?.focus())
+}
+
+function reloadEnrollmentStatus(): void {
+  window.location.reload()
+}
+
+function showVerifyStatus(message: string): void {
+  clearReview()
+  pageError.value = message
+  capturePhase.value = 'verify'
+  void focusReview()
+}
+
+async function confirmReviewedEnrollment(): Promise<void> {
+  const review = captureReview.value
+  const captures = reviewedCaptures
+  if (
+    capturePhase.value !== 'review' ||
+    !review ||
+    !captures ||
+    selectedStudentId.value !== review.student_id
+  )
+    return
+  capturePhase.value = 'confirming'
+  pageError.value = null
+  const currentFlow = ++flowVersion
+  const previousOutcomeUnknown = confirmationUncertain.value
+  try {
+    const result = await confirmEnrollmentCaptures(review.student_id, captures, review.review_token)
+    if (currentFlow !== flowVersion) return
+    if (
+      result.student_id !== review.student_id ||
+      result.template_status !== 'enrolled' ||
+      result.confirmation_required !== false ||
+      !result.enrollment_batch_id
+    ) {
+      throw new EnrollmentCaptureError('Hasil simpan tidak cocok dengan hasil pemeriksaan.')
+    }
+    clearReview()
+    captureResult.value = result
+    students.value = students.value.map((item) =>
+      item.id === review.student_id ? { ...item, template_status: result.template_status } : item,
+    )
+    capturePhase.value = 'saved'
+    void loadActiveTemplates(review.student_id)
+    await focusReview()
+  } catch (error) {
+    if (currentFlow !== flowVersion) return
+    const transportUnknown =
+      !(error instanceof ApiError) ||
+      error.status === 0 ||
+      error.status === 408 ||
+      error.status >= 500 ||
+      error.code === 'empty_response'
+    if (transportUnknown && !reviewRetentionElapsed) {
+      pageError.value =
+        formatError(error) +
+        ' Status simpan belum terkonfirmasi. Coba kirim ulang konfirmasi yang sama, atau buka kembali halaman untuk memeriksa status siswa.'
+      confirmationUncertain.value = true
+      capturePhase.value = 'review'
+      await focusReview()
+      return
+    }
+    if (previousOutcomeUnknown || transportUnknown) {
+      showVerifyStatus(formatError(error))
+      return
+    }
+    resetCapture(formatError(error))
+  }
 }
 
 function selectStudent(student: EnrollmentStudentStatus): void {
-  cancelCapture()
-  pageMessage.value = null
-  pageError.value = null
+  if (isSelectionLocked.value) return
   selectedStudentId.value = student.id
   activeTemplates.value = []
+  resetCapture()
   if (student.template_status === 'enrolled') void loadActiveTemplates(student.id)
-  if (cameraSource.value === 'device') void startDevicePreview()
-  else void startLocalPreview()
 }
 
 async function loadActiveTemplates(studentId: string): Promise<void> {
@@ -731,9 +969,9 @@ async function loadActiveTemplates(studentId: string): Promise<void> {
     const templates = await listFaceTemplates(studentId)
     if (selectedStudentId.value === studentId) activeTemplates.value = templates
   } catch (error) {
-    pageError.value = formatError(error)
+    if (selectedStudentId.value === studentId) pageError.value = formatError(error)
   } finally {
-    isLoadingTemplates.value = false
+    if (selectedStudentId.value === studentId) isLoadingTemplates.value = false
   }
 }
 
@@ -771,6 +1009,11 @@ async function revokeSelectedTemplates(reason: string): Promise<void> {
     selectedStudentId.value = updatedStudent?.id ?? ''
     activeTemplates.value = refreshedTemplates
     if (refreshedTemplates.length === 0) {
+      if (capturePhase.value === 'saved') {
+        captureResult.value = null
+        capturePhase.value = 'ready'
+        identityConfirmed.value = false
+      }
       pageMessage.value =
         alreadyRevokedBatches === templateByBatch.size
           ? `${student.full_name}: acuan wajah sudah dicabut sebelumnya. Status diperbarui.`
@@ -810,36 +1053,29 @@ async function confirmRevoke(): Promise<void> {
 }
 
 function completeEnrollmentAndContinue(): void {
-  if (!captureResult.value || !selectedStudent.value) return
-  const currentIndex = students.value.findIndex((student) => student.id === selectedStudentId.value)
-  students.value = students.value.map((student) =>
-    student.id === selectedStudentId.value
-      ? {
-          ...student,
-          template_status: captureResult.value?.template_status ?? student.template_status,
-        }
-      : student,
-  )
+  if (!captureResult.value || !selectedStudent.value || isRevoking.value) return
+  const nextStudent = nextEnrollmentStudent.value
   capturePhase.value = 'ready'
   captureResult.value = null
   identityConfirmed.value = false
   stopCamera()
 
-  const nextStudent =
-    students.value
-      .slice(currentIndex + 1)
-      .find((student) => student.template_status !== 'enrolled') ?? null
   if (nextStudent) {
     selectedStudentId.value = nextStudent.id
-    if (cameraSource.value === 'device') void startDevicePreview()
+    activeTemplates.value = []
+    resumeCameraPreview()
     pageMessage.value = `${nextStudent.full_name} dipilih. Pastikan siswa yang benar sebelum memulai.`
     return
   }
   selectedStudentId.value = ''
   stopLocalPreview()
   stopCamera()
-  capturePhase.value = 'complete'
-  pageMessage.value = 'Semua siswa yang dipilih untuk kelas ini sudah diproses.'
+  if (eligibleStudents.value.length) {
+    pageMessage.value = 'Hasil ditutup. Masih ada siswa yang perlu didaftarkan di kelas ini.'
+  } else {
+    capturePhase.value = 'complete'
+    pageMessage.value = 'Semua siswa yang dipilih untuk kelas ini sudah diproses.'
+  }
 }
 
 function statusLabel(status: EnrollmentStudentStatus['template_status']): string {
@@ -857,7 +1093,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
       description="Manajemen acuan biometrik siswa yang bersumber dari Data Master. Daftarkan siswa satu per satu; pastikan nama di layar sesuai dengan siswa di depan kamera."
     >
       <template #actions>
-        <UiButton variant="secondary" type="button" @click="loadClasses">Sinkron Master</UiButton>
+        <UiButton
+          variant="secondary"
+          type="button"
+          :disabled="isLoading || isSelectionLocked"
+          @click="loadClasses"
+          >Sinkron Master</UiButton
+        >
       </template>
     </UiPageHeader>
     <p v-if="pageError" class="st-alert st-alert--error" role="alert">{{ pageError }}</p>
@@ -885,7 +1127,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
       <template #header>
         <label class="st-field" style="min-width: 240px"
           ><span>Kelas</span>
-          <UiSelect v-model="selectedClassId" aria-label="Pilih kelas" :disabled="isLoading">
+          <UiSelect
+            v-model="selectedClassId"
+            aria-label="Pilih kelas"
+            :disabled="isLoading || isSelectionLocked"
+          >
             <option value="" disabled>Pilih kelas aktif</option>
             <option v-for="schoolClass in classes" :key="schoolClass.id" :value="schoolClass.id">
               {{ schoolClass.name }} · {{ schoolClass.academic_year }}
@@ -957,7 +1203,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             </td>
             <td class="st-table__actions">
               <UiRowAction
-                :disabled="isStarting"
+                :disabled="isSelectionLocked"
                 :data-testid="`enrollment-select-${student.id}`"
                 title="Pilih siswa untuk pendaftaran wajah"
                 icon="camera"
@@ -988,15 +1234,25 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
     >
       <template #header>
         <UiButton
-          v-if="capturePhase === 'countdown' || capturePhase === 'capturing'"
+          v-if="
+            capturePhase === 'countdown' ||
+            capturePhase === 'capturing' ||
+            capturePhase === 'checking'
+          "
           variant="secondary"
           type="button"
+          data-testid="cancel-enrollment-capture"
           @click="cancelCapture"
           >Batalkan</UiButton
         >
       </template>
       <div v-if="selectedStudent" class="enrollment-view__capture-layout">
-        <div class="enrollment-view__source-toggle" role="radiogroup" aria-label="Sumber kamera">
+        <div
+          v-if="showCaptureCamera"
+          class="enrollment-view__source-toggle"
+          role="radiogroup"
+          aria-label="Sumber kamera"
+        >
           <label>
             <input
               v-model="cameraSource"
@@ -1004,6 +1260,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               value="device"
               name="camera-source"
               data-testid="enrollment-source-device"
+              :disabled="isSelectionLocked"
             />
             Kamera perangkat ini
           </label>
@@ -1013,13 +1270,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               type="radio"
               value="lab"
               name="camera-source"
-              :disabled="!previewBaseUrl"
+              :disabled="!previewBaseUrl || isSelectionLocked"
               data-testid="enrollment-source-lab"
             />
             Kamera lab via AI_EDGE · deteksi aktif
           </label>
         </div>
-        <div class="enrollment-view__camera-frame">
+        <div v-if="showCaptureCamera" class="enrollment-view__camera-frame">
           <video
             v-if="cameraSource === 'device'"
             ref="videoElement"
@@ -1144,10 +1401,23 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           >
         </div>
 
-        <div class="enrollment-view__capture-info">
+        <div
+          class="enrollment-view__capture-info"
+          :class="{ 'enrollment-view__capture-info--wide': !showCaptureCamera }"
+        >
           <p v-if="capturePhase === 'ready'" class="enrollment-view__instruction">
             Pastikan wajah dan nama siswa sesuai, terlihat jelas, dan cukup terang sebelum
             melanjutkan.
+          </p>
+          <p
+            v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
+            id="enrollment-save-notice"
+            class="st-alert"
+            data-testid="enrollment-save-notice"
+          >
+            Empat gambar akan dikirim ke server untuk diperiksa. Pemeriksaan tidak menyimpan acuan
+            wajah. Acuan baru aktif jika Anda memilih “Simpan dan aktifkan acuan”. Lanjutkan hanya
+            jika sekolah sudah mengizinkan pendaftaran siswa ini.
           </p>
           <label
             v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
@@ -1155,15 +1425,17 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             data-testid="enrollment-identity-check"
           >
             <input
+              ref="identityCheckbox"
               v-model="identityConfirmed"
               type="checkbox"
               data-testid="enrollment-identity-confirmation"
+              aria-describedby="enrollment-save-notice"
             />
             <span>
               Saya memastikan wajah di kamera adalah
               <strong>{{ selectedStudent.full_name }}</strong>
-              (NIS {{ selectedStudent.student_number }}). Acuan hanya dikirim setelah saya
-              mengonfirmasi.
+              (NIS {{ selectedStudent.student_number }}) dan mengizinkan pengambilan serta
+              pengiriman gambar untuk pemeriksaan awal.
             </span>
           </label>
           <p
@@ -1190,7 +1462,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             <span>{{ capturePoseStep.guidance }}</span>
           </p>
           <div
-            v-else-if="capturePhase === 'processing'"
+            v-else-if="capturePhase === 'checking' || capturePhase === 'confirming'"
             class="enrollment-view__processing"
             role="status"
             aria-live="polite"
@@ -1199,32 +1471,111 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           >
             <span class="enrollment-view__processing-spinner" aria-hidden="true" />
             <div>
-              <strong>Mengirim dan memeriksa 4 gambar</strong>
-              <p>
-                Sistem memeriksa wajah dan kualitas gambar sebelum menyimpan acuan wajah. Hasilnya
-                akan tampil di sini.
-              </p>
+              <strong>
+                {{
+                  capturePhase === 'checking'
+                    ? 'Mengirim dan memeriksa 4 gambar'
+                    : 'Menyimpan dan mengaktifkan acuan wajah'
+                }}
+              </strong>
+              <p v-if="capturePhase === 'checking'">Pemeriksaan ini tidak menyimpan acuan wajah.</p>
+              <p v-else>Tunggu hasil sebelum melanjutkan ke siswa berikutnya.</p>
             </div>
           </div>
-          <template v-else-if="capturePhase === 'confirming' && captureResult">
+          <section
+            v-else-if="capturePhase === 'review' && captureReview"
+            ref="reviewPanel"
+            tabindex="-1"
+            aria-labelledby="enrollment-review-title"
+            data-testid="enrollment-review"
+          >
+            <h3 id="enrollment-review-title">
+              Periksa hasil untuk {{ selectedStudent.full_name }}
+            </h3>
+            <p class="enrollment-view__instruction">
+              NIS {{ selectedStudent.student_number }}. {{ captureReview.accepted_frames }} dari 4
+              gambar diterima, {{ captureReview.rejected_frames }} tidak digunakan.
+            </p>
+            <p v-if="!confirmationUncertain">
+              Pemeriksaan ini belum menyimpan acuan. Simpan untuk mengaktifkan
+              {{ captureReview.template_count }} acuan wajah untuk presensi.
+            </p>
+            <p
+              v-if="duplicateWarnings.length"
+              class="st-alert st-alert--error"
+              role="alert"
+              data-testid="enrollment-lookalike-warning"
+            >
+              Sistem menemukan kemungkinan kemiripan dengan acuan siswa lain. Ini bukan kepastian
+              identitas. Pastikan identitas siswa benar sebelum menyimpan.
+            </p>
+            <div class="enrollment-view__review-actions">
+              <UiButton
+                v-if="!confirmationUncertain"
+                variant="secondary"
+                type="button"
+                data-testid="cancel-enrollment-review"
+                @click="cancelCapture"
+                >Batalkan pemeriksaan</UiButton
+              >
+              <UiButton
+                variant="primary"
+                type="button"
+                data-testid="confirm-enrollment-captures"
+                @click="confirmReviewedEnrollment"
+                >{{
+                  confirmationUncertain
+                    ? 'Coba lagi konfirmasi yang sama'
+                    : 'Simpan dan aktifkan acuan'
+                }}</UiButton
+              >
+            </div>
+          </section>
+          <section
+            v-else-if="capturePhase === 'verify'"
+            ref="reviewPanel"
+            tabindex="-1"
+            aria-labelledby="enrollment-verify-title"
+          >
+            <h3 id="enrollment-verify-title">Status simpan belum terkonfirmasi</h3>
+            <p>
+              Muat ulang untuk memeriksa status {{ selectedStudent.full_name }} sebelum mencoba
+              pendaftaran baru.
+            </p>
+            <UiButton
+              variant="secondary"
+              type="button"
+              data-testid="verify-enrollment-status"
+              @click="reloadEnrollmentStatus"
+              >Muat ulang status siswa</UiButton
+            >
+          </section>
+          <template v-else-if="capturePhase === 'saved' && captureResult">
+            <h3 ref="reviewPanel" tabindex="-1">Acuan wajah disimpan</h3>
             <p class="enrollment-view__instruction" role="status">
               {{ captureResult.accepted_frames }} dari 4 gambar diterima,
               {{ captureResult.rejected_frames }} tidak digunakan.
               {{ captureResult.template_count }} acuan wajah berhasil disimpan untuk siswa ini.
+              Tombol di bawah hanya menutup hasil atau memilih siswa berikutnya.
             </p>
-            <p v-if="duplicateWarnings.length" class="st-alert st-alert--error" role="status">
-              Ada kemungkinan wajah mirip dengan
-              {{ duplicateWarnings.map((w) => `${w.full_name} (${w.student_number})`).join(', ') }}.
-              Periksa kembali identitas dan lanjutkan hanya setelah operator memastikan siswa yang
-              benar.
+            <p
+              v-if="duplicateWarnings.length"
+              class="st-alert st-alert--error"
+              role="alert"
+              data-testid="enrollment-lookalike-warning"
+            >
+              Sistem menemukan kemungkinan kemiripan dengan acuan wajah siswa lain. Ini bukan
+              kepastian identitas. Acuan siswa ini sudah aktif. Periksa kembali identitas; jika
+              keliru, gunakan “Cabut acuan wajah untuk daftar ulang” di bawah.
             </p>
             <UiButton
               variant="primary"
               type="button"
               data-testid="continue-enrollment"
+              :disabled="isRevoking"
               @click="completeEnrollmentAndContinue"
             >
-              Selesai & lanjut
+              {{ nextEnrollmentStudent ? 'Ke siswa berikutnya' : 'Tutup hasil' }}
             </UiButton>
           </template>
           <div v-else-if="capturePhase === 'complete'" class="enrollment-view__instruction">
@@ -1234,7 +1585,8 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             v-if="
               capturePhase === 'countdown' ||
               capturePhase === 'capturing' ||
-              capturePhase === 'processing'
+              capturePhase === 'checking' ||
+              capturePhase === 'confirming'
             "
             class="enrollment-view__progress"
             role="progressbar"
@@ -1242,10 +1594,12 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             :aria-valuenow="progressPercent ?? undefined"
             :aria-valuetext="
               progressPercent === null
-                ? 'Mengirim dan memeriksa empat frame di Core API'
+                ? capturePhase === 'checking'
+                  ? 'Mengirim dan memeriksa empat gambar'
+                  : 'Menyimpan acuan wajah'
                 : `${progressPercent}%`
             "
-            :aria-busy="capturePhase === 'processing'"
+            :aria-busy="capturePhase === 'checking' || capturePhase === 'confirming'"
             aria-valuemin="0"
             aria-valuemax="100"
           >
@@ -1258,14 +1612,17 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             {{ captureIndex }} dari 4 gambar
           </p>
           <p
-            v-if="capturePhase === 'confirming' && captureResult"
+            v-if="capturePhase === 'saved' && captureResult"
             class="enrollment-view__result-status"
             role="status"
           >
             Status: {{ statusLabel(captureResult.template_status) }}
           </p>
           <div
-            v-if="selectedStudent.template_status === 'enrolled' && capturePhase === 'ready'"
+            v-if="
+              selectedStudent.template_status === 'enrolled' &&
+              (capturePhase === 'ready' || capturePhase === 'saved')
+            "
             class="enrollment-view__revoke"
           >
             <p class="st-table__muted">
@@ -1280,6 +1637,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             >
               {{ isRevoking ? 'Mencabut…' : 'Cabut acuan wajah untuk daftar ulang' }}
             </UiButton>
+            <p
+              v-if="capturePhase === 'saved' && !isLoadingTemplates && !activeTemplates.length"
+              class="st-table__muted"
+            >
+              Jika daftar acuan belum tersedia, muat ulang halaman dan pilih siswa ini kembali untuk
+              mencabutnya.
+            </p>
             <UiModal
               v-if="showRevokeConfirm"
               title="Cabut Acuan Wajah Siswa?"
@@ -1344,7 +1708,9 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             variant="primary"
             type="button"
             data-testid="start-enrollment-capture"
-            :disabled="isStarting || !canStartAgentCapture || !identityConfirmed"
+            :disabled="
+              isLoading || isSelectionLocked || !canStartAgentCapture || !identityConfirmed
+            "
             :title="
               cameraSource === 'lab' && !canStartAgentCapture ? cameraObservationMessage : undefined
             "
@@ -1352,8 +1718,8 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           >
             {{
               selectedStudent.template_status === 'needs_reenrollment'
-                ? 'Daftar ulang siswa'
-                : 'Mulai pendaftaran'
+                ? 'Ambil & periksa gambar baru'
+                : 'Ambil & periksa gambar'
             }}
           </UiButton>
         </div>
@@ -1363,6 +1729,17 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
 </template>
 
 <style scoped>
+.enrollment-view__capture-info--wide {
+  grid-column: 1 / -1;
+}
+
+.enrollment-view__review-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
 .enrollment-view__camera {
   transform: none;
 }

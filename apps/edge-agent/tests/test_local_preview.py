@@ -375,6 +375,133 @@ def _open_stream(
     return sock
 
 
+def test_jpeg_rejects_stale_cache_and_exposes_stable_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    frame = SimpleNamespace(shape=(240, 320, 3))
+    encoded = SimpleNamespace(tobytes=lambda: b"\xff\xd8synthetic-jpeg\xff\xd9")
+    fake_cv2 = SimpleNamespace(
+        IMWRITE_JPEG_QUALITY=2,
+        imencode=lambda *_args, **_kwargs: (True, encoded),
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    preview, port, token = _start_preview(monkeypatch, ["LABORANT"])
+    sequence_header = "X-Presensi-Frame-Sequence"
+    try:
+        with _request(port, "/v1/status", token=token) as response:
+            status = json.loads(response.read())
+            assert status["frame_fresh"] is False
+            assert status["frame_age_ms"] is None
+        with _request(port, "/v1/kiosk-hint") as response:
+            assert json.loads(response.read())["frame_fresh"] is False
+
+        assert preview.update_frame(frame)
+        with _request(port, "/v1/status", token=token) as response:
+            status = json.loads(response.read())
+            assert status["frame_fresh"] is True
+            assert 0 <= status["frame_age_ms"] < 3000
+        with _request(port, "/v1/kiosk-hint") as response:
+            assert json.loads(response.read())["frame_fresh"] is True
+        sequences = []
+        for _ in range(2):
+            with _request(port, "/v1/frame.jpg", token=token) as response:
+                assert response.read() == encoded.tobytes()
+                assert response.headers["Cache-Control"] == "no-store, max-age=0"
+                assert (
+                    response.headers["Access-Control-Expose-Headers"] == sequence_header
+                )
+                sequences.append(response.headers[sequence_header])
+        assert sequences == ["1", "1"]
+
+        with preview._lock:
+            preview._last_frame_at = time.monotonic() - 10
+        fake_cv2.imencode = lambda *_args, **_kwargs: (False, None)
+        assert not preview.update_frame(frame)
+        with _request(port, "/v1/status", token=token) as response:
+            status = json.loads(response.read())
+            assert status["frame_fresh"] is False
+            assert status["frame_age_ms"] >= 10000
+        with _request(port, "/v1/kiosk-hint") as response:
+            assert json.loads(response.read())["frame_fresh"] is False
+        with pytest.raises(urllib.error.HTTPError) as stale:
+            _request(port, "/v1/frame.jpg", token=token)
+        assert stale.value.code == 503
+        assert stale.value.headers[sequence_header] is None
+        assert json.loads(stale.value.read()) == {"error": "camera_frame_unavailable"}
+
+        fake_cv2.imencode = lambda *_args, **_kwargs: (True, encoded)
+        assert not preview.update_frame(frame, captured_at=time.monotonic() - 10)
+        assert preview.update_frame(frame)
+        with _request(port, "/v1/frame.jpg", token=token) as response:
+            assert response.headers[sequence_header] == "2"
+    finally:
+        preview.stop()
+
+
+def test_camera_clear_cannot_be_undone_by_in_flight_encode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = SimpleNamespace(shape=(240, 320, 3))
+    encoded = SimpleNamespace(tobytes=lambda: b"\xff\xd8synthetic-jpeg\xff\xd9")
+    preview = LocalCameraPreview(load_config(EXAMPLE_CONFIG))
+
+    def encode_and_clear(*_args: object, **_kwargs: object) -> tuple[bool, object]:
+        preview.clear_frame()
+        return True, encoded
+
+    fake_cv2 = SimpleNamespace(IMWRITE_JPEG_QUALITY=2, imencode=encode_and_clear)
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    assert not preview.update_frame(frame)
+    assert preview._jpeg_frame is None
+    assert preview._jpeg_sequence == 0
+
+
+@pytest.mark.parametrize("stream_path", ["/v1/stream", "/v1/kiosk-stream"])
+def test_mjpeg_waits_for_new_frame_instead_of_sending_stale_cache(
+    monkeypatch: pytest.MonkeyPatch, stream_path: str
+) -> None:
+    import time
+
+    frame = SimpleNamespace(shape=(240, 320, 3))
+    content = b"\xff\xd8synthetic-jpeg\xff\xd9"
+    fake_cv2 = SimpleNamespace(
+        IMWRITE_JPEG_QUALITY=2,
+        imencode=lambda *_args, **_kwargs: (
+            True,
+            SimpleNamespace(tobytes=lambda: content),
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "cv2", fake_cv2)
+    preview, port, token = _start_preview(monkeypatch, ["LABORANT"])
+    try:
+        assert preview.update_frame(frame)
+        with preview._lock:
+            preview._last_frame_at = time.monotonic() - 10
+        path = (
+            f"{stream_path}?token={token}"
+            if stream_path == "/v1/stream"
+            else stream_path
+        )
+        with _open_stream(port, path, headers={"Origin": ORIGIN}) as sock:
+            buf = bytearray()
+            head = _read_stream_until(sock, b"\r\n\r\n", 1, buf)
+            assert b"200 OK" in head
+            assert not _read_stream_until(
+                sock, b"--presensi-frame", 1, buf, deadline_s=0.1
+            )
+            assert preview.update_frame(frame)
+            first_part = _read_stream_until(sock, content, 1, buf, deadline_s=2)
+            assert first_part.startswith(b"--presensi-frame\r\n")
+            assert first_part.endswith(content)
+            if stream_path == "/v1/stream":
+                with _request(port, "/v1/session", method="DELETE", token=token):
+                    pass
+    finally:
+        preview.stop()
+
+
 def test_preview_stream_waits_for_first_frame_and_allows_web_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

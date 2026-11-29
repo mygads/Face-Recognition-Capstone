@@ -199,16 +199,17 @@ dan pencahayaan; minimal 3 dari 4 frame harus lolos. Operator mengonfirmasi
 identitas sebelum lanjut ke siswa berikut. Stream berhenti saat ganti/tinggalkan
 kelas, batal, atau konfirmasi identitas.
 
-`POST /api/v1/enrollments/captures` menerima 3–10 image bounded; menolak format
-tak didukung, decode gagal, nol/multi-wajah, kualitas buruk; menyimpan 3–5
-embedding normalisasi terbaik untuk model YuNet/SFace terkonfigurasi,
-terenkripsi AES-256-GCM (raw frame dibuang; jangan reuse template antar versi
-model). Perbandingan dengan vector aktif siswa lain model/version sama:
-similarity di atas warning threshold → peringatan duplicate-lookalike (tidak
-merge, operator verifikasi identitas). Re-enroll: revoke menghapus SEMUA
-template aktif siswa dalam satu aksi (loop batch; partial tidak mungkin),
-lalu capture set baru. Revokasi diaudit. Key ring wajib tersedia sebelum
-enrollment (missing/mismatch → fail-closed).
+`POST /api/v1/enrollments/captures/review` menerima 3–10 gambar dalam batas
+ukuran. Review menerapkan pemeriksaan format, satu wajah dan kualitas; ia
+tidak membuat template atau mengubah galeri. Peringatan kemiripan tidak
+mengungkap identitas kandidat. Operator mengonfirmasi melalui
+`POST /api/v1/enrollments/captures/confirm` dengan bukti review dan tangkapan
+yang sama. API memeriksa ulang izin, kesesuaian tangkapan, dan keadaan model;
+hanya confirm yang dapat menyimpan 3–5 embedding terbaik yang terenkripsi
+AES-256-GCM. Raw frame dibuang. Klien lama di `/enrollments/captures` harus
+memenuhi kontrak konfirmasi; unggahan sekali tidak mengaktifkan template.
+Re-enroll: cabut semua template aktif sebelum set baru. Pencabutan diaudit.
+Keyring wajib tersedia dan kegagalan enkripsi/dekripsi menghentikan proses.
 
 E2E memakai stream canvas sintetis + mock API (status/countdown/konfirmasi/
 revoke/next-eligible) tanpa imagery siswa; tidak memvalidasi akurasi

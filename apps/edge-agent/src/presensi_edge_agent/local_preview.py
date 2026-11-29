@@ -65,6 +65,8 @@ class _CalibrationAggregate:
 
 
 _PREVIEW_SESSION_TTL_SECONDS = 300.0
+_PREVIEW_FRAME_MAX_AGE_SECONDS = 3.0
+_PREVIEW_FRAME_SEQUENCE_HEADER = "X-Presensi-Frame-Sequence"
 
 
 class LocalCameraPreview:
@@ -79,6 +81,8 @@ class LocalCameraPreview:
         self._frame_condition = threading.Condition(self._lock)
         self._jpeg_frame: bytes | None = None
         self._last_frame_at = 0.0
+        self._jpeg_sequence = 0
+        self._frames_invalid_before = 0.0
         self._status: dict[str, object] = {
             "camera_open": False,
             "session_active": False,
@@ -125,6 +129,15 @@ class LocalCameraPreview:
     def status(self) -> dict[str, object]:
         with self._lock:
             payload = dict(self._status)
+            # Expose duration only, never the agent's clock or a frame identifier.
+            # A loaded MJPEG element can display its last frame during a stall.
+            frame_age = self._jpeg_age_locked()
+            payload["frame_age_ms"] = (
+                int(frame_age * 1000) if frame_age is not None else None
+            )
+            payload["frame_fresh"] = (
+                frame_age is not None and frame_age < _PREVIEW_FRAME_MAX_AGE_SECONDS
+            )
             candidate = payload.get("diagnostic_candidate")
             candidate_updated_at = (
                 candidate.get("updated_at") if isinstance(candidate, dict) else None
@@ -209,6 +222,7 @@ class LocalCameraPreview:
             status = dict(self._status)
             observation = status.get("camera_observation")
             fresh = self._observation_fresh_locked()
+            frame_fresh = self._fresh_jpeg_locked() is not None
         face_count = (
             observation.get("face_count") if isinstance(observation, dict) else 0
         )
@@ -251,6 +265,7 @@ class LocalCameraPreview:
             "device_id": str(local_device_id) if local_device_id is not None else None,
             "session_active": status.get("session_active") is True,
             "camera_open": status.get("camera_open") is True,
+            "frame_fresh": frame_fresh,
             "recognition_state": state if isinstance(state, str) else None,
             "recognition_reason_code": (
                 status.get("recognition_reason_code")
@@ -576,10 +591,23 @@ class LocalCameraPreview:
                 self.send_header("X-Content-Type-Options", "nosniff")
 
             def _send(
-                self, status: int, body: bytes, content_type: str, origin: str
+                self,
+                status: int,
+                body: bytes,
+                content_type: str,
+                origin: str,
+                *,
+                frame_sequence: int | None = None,
             ) -> None:
                 self.send_response(status)
                 self._cors(origin)
+                if frame_sequence is not None:
+                    self.send_header(
+                        "Access-Control-Expose-Headers", _PREVIEW_FRAME_SEQUENCE_HEADER
+                    )
+                    self.send_header(
+                        _PREVIEW_FRAME_SEQUENCE_HEADER, str(frame_sequence)
+                    )
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -723,14 +751,14 @@ class LocalCameraPreview:
                 self.end_headers()
                 boundary = b"--presensi-frame\r\n"
                 min_interval = 1.0 / max(1, min(30, preview.config.camera.fps))
-                last_sent_at = 0.0
+                last_sent_sequence = 0
                 last_consumer_note_at = time.monotonic()
                 try:
                     while True:
                         with preview._frame_condition:
-                            jpeg = preview._jpeg_frame
-                            frame_at = preview._last_frame_at
-                            if jpeg is None or frame_at <= last_sent_at:
+                            jpeg = preview._fresh_jpeg_locked()
+                            sequence = preview._jpeg_sequence
+                            if jpeg is None or sequence <= last_sent_sequence:
                                 preview._frame_condition.wait(timeout=min_interval)
                                 jpeg = None
                         if jpeg is None:
@@ -750,7 +778,7 @@ class LocalCameraPreview:
                         )
                         self.wfile.write(part)
                         self.wfile.flush()
-                        last_sent_at = frame_at
+                        last_sent_sequence = sequence
                         preview.note_kiosk_stream_hit()
                         preview.note_kiosk_hint_hit()
                 except (BrokenPipeError, ConnectionResetError):
@@ -785,14 +813,14 @@ class LocalCameraPreview:
                 self.end_headers()
                 boundary = b"--presensi-frame\r\n"
                 min_interval = 1.0 / max(1, min(30, preview.config.camera.fps))
-                last_sent_at = 0.0
+                last_sent_sequence = 0
                 try:
                     while True:
                         with preview._frame_condition:
-                            jpeg = preview._jpeg_frame
-                            frame_at = preview._last_frame_at
+                            jpeg = preview._fresh_jpeg_locked()
+                            sequence = preview._jpeg_sequence
                             expiry = preview._sessions.get(supplied)
-                            if jpeg is None or frame_at <= last_sent_at:
+                            if jpeg is None or sequence <= last_sent_sequence:
                                 preview._frame_condition.wait(timeout=min_interval)
                                 jpeg = None
                         if expiry is None or expiry <= time.monotonic():
@@ -809,7 +837,7 @@ class LocalCameraPreview:
                         )
                         self.wfile.write(part)
                         self.wfile.flush()
-                        last_sent_at = frame_at
+                        last_sent_sequence = sequence
                         with preview._lock:
                             preview._sessions[supplied] = (
                                 time.monotonic() + _PREVIEW_SESSION_TTL_SECONDS
@@ -968,13 +996,14 @@ class LocalCameraPreview:
                     return
                 if self.path == "/v1/frame.jpg":
                     with preview._lock:
-                        jpeg = preview._jpeg_frame
+                        jpeg = preview._fresh_jpeg_locked()
+                        sequence = preview._jpeg_sequence
                     if jpeg is None:
                         self._send_json(
                             503, {"error": "camera_frame_unavailable"}, origin
                         )
                         return
-                    self._send(200, jpeg, "image/jpeg", origin)
+                    self._send(200, jpeg, "image/jpeg", origin, frame_sequence=sequence)
                     return
                 self._send_json(404, {"error": "not_found"}, origin)
 
@@ -993,8 +1022,20 @@ class LocalCameraPreview:
         )
         self._thread.start()
 
-    def update_frame(self, frame: object) -> bool:
-        updated_at = time.monotonic()
+    def _jpeg_age_locked(self) -> float | None:
+        if self._jpeg_frame is None:
+            return None
+        return max(0.0, time.monotonic() - self._last_frame_at)
+
+    def _fresh_jpeg_locked(self) -> bytes | None:
+        """Read the cache while holding its lock; HTTP success means a fresh frame."""
+        age = self._jpeg_age_locked()
+        if age is None or age >= _PREVIEW_FRAME_MAX_AGE_SECONDS:
+            return None
+        return self._jpeg_frame
+
+    def update_frame(self, frame: object, *, captured_at: float | None = None) -> bool:
+        frame_at = time.monotonic() if captured_at is None else captured_at
         try:
             import cv2
 
@@ -1019,8 +1060,16 @@ class LocalCameraPreview:
             # A failed preview encode must not interrupt camera capture or inference.
             return False
         with self._frame_condition:
+            # A slow encoder or a concurrent camera pause/disconnect must not
+            # republish an old frame as the first image of a new camera cycle.
+            if (
+                frame_at <= self._frames_invalid_before
+                or time.monotonic() - frame_at >= _PREVIEW_FRAME_MAX_AGE_SECONDS
+            ):
+                return False
             self._jpeg_frame = jpeg
-            self._last_frame_at = updated_at
+            self._last_frame_at = frame_at
+            self._jpeg_sequence += 1
             self._frame_condition.notify_all()
         return True
 
@@ -1028,6 +1077,7 @@ class LocalCameraPreview:
         with self._frame_condition:
             self._jpeg_frame = None
             self._last_frame_at = 0.0
+            self._frames_invalid_before = time.monotonic()
             self._status["camera_observation"] = {
                 "state": "unavailable",
                 "message": "Frame kamera terputus.",
@@ -1276,6 +1326,7 @@ class LocalCameraPreview:
             self._sessions.clear()
             self._jpeg_frame = None
             self._last_frame_at = 0.0
+            self._frames_invalid_before = time.monotonic()
 
 
 __all__ = ["LocalCameraPreview"]

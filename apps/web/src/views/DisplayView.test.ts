@@ -387,6 +387,27 @@ describe('DisplayView fullscreen', () => {
   })
 })
 
+type DisplayStreamHandler = Parameters<typeof api.streamDisplayUpdates>[3]
+
+function pushTestSnapshot(handler: DisplayStreamHandler, subject: string): void {
+  handler(
+    'snapshot',
+    JSON.stringify({
+      laboratory_id: 'lab-1',
+      laboratory_name: 'Lab Kimia 1',
+      session_id: 'session-1',
+      subject,
+      status: 'active',
+      total_roster: 3,
+      present_count: 1,
+      late_count: 1,
+      waiting_count: 1,
+      spotlight: null,
+    }),
+    () => undefined,
+  )
+}
+
 describe('DisplayView realtime (SSE + video lokal)', () => {
   class FakeEventSource {
     static instances: FakeEventSource[] = []
@@ -412,6 +433,126 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
       this.closed = true
     }
   }
+
+  it('refreshes the kiosk by polling after the primary SSE stream closes cleanly', async () => {
+    api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-eof', snapshot })
+    api.streamDisplayUpdates.mockImplementationOnce(async (_path, _token, _signal, onEvent) => {
+      onEvent(
+        'snapshot',
+        JSON.stringify({
+          laboratory_id: 'lab-1',
+          laboratory_name: 'Lab Kimia 1',
+          session_id: 'session-1',
+          subject: 'Snapshot sebelum EOF',
+          status: 'active',
+          total_roster: 3,
+          present_count: 1,
+          late_count: 1,
+          waiting_count: 1,
+          spotlight: null,
+        }),
+        () => undefined,
+      )
+      // A reverse proxy can close a valid SSE body without rejecting fetch.
+    })
+    api.getPublicDisplay.mockResolvedValueOnce({ ...snapshot, subject: 'Snapshot polling baru' })
+    vi.useFakeTimers()
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(5000)
+      await flushPromises()
+      expect(api.getPublicDisplay).toHaveBeenCalledWith('tok-eof')
+      expect(w.get('[data-testid="display-board"]').text()).toContain('Snapshot polling baru')
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('reconnects authenticated SSE after clean EOF and ignores a late polling response', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    FakeEventSource.instances = []
+    api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-recovery', snapshot })
+    api.streamDisplayUpdates
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise(() => undefined))
+    let finishPoll!: (result: typeof snapshot) => void
+    api.getPublicDisplay.mockImplementationOnce(
+      () => new Promise<typeof snapshot>((resolve) => (finishPoll = resolve)),
+    )
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      expect(w.text()).toContain('Pembaruan langsung terputus')
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(api.getPublicDisplay).toHaveBeenCalledTimes(1)
+      expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(2)
+      const [path, token, , onEvent] = api.streamDisplayUpdates.mock.calls[1]
+      expect(path).toBe('/api/v1/public/display/stream')
+      expect(token).toBe('tok-recovery')
+      expect(FakeEventSource.instances).toHaveLength(0)
+      onEvent('snapshot', '{}', () => undefined)
+      await flushPromises()
+      expect(w.text()).toContain('Pembaruan langsung terputus')
+
+      pushTestSnapshot(onEvent, 'Snapshot SSE kembali')
+      await flushPromises()
+      expect(w.text()).not.toContain('Pembaruan langsung terputus')
+      finishPoll({ ...snapshot, subject: 'Polling yang sudah basi' })
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(api.getPublicDisplay).toHaveBeenCalledTimes(1)
+      expect(w.get('[data-testid="display-board"]').text()).toContain('Snapshot SSE kembali')
+      expect(w.text()).not.toContain('Polling yang sudah basi')
+    } finally {
+      w.unmount()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  it('times out a hanging SSE retry and does not accept its callbacks or overlap polls', async () => {
+    vi.useFakeTimers()
+    api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-timeout', snapshot })
+    api.streamDisplayUpdates
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockImplementationOnce(() => new Promise(() => undefined))
+    api.getPublicDisplay.mockImplementationOnce(() => new Promise(() => undefined))
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(5000)
+      const [, , firstRetrySignal, abandonedHandler] = api.streamDisplayUpdates.mock.calls[1]
+      expect(firstRetrySignal.aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(firstRetrySignal.aborted).toBe(true)
+      pushTestSnapshot(abandonedHandler, 'Snapshot koneksi yang ditinggalkan')
+      await vi.advanceTimersByTimeAsync(9999)
+      expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(2)
+      expect(api.getPublicDisplay).toHaveBeenCalledTimes(1)
+      expect(w.text()).not.toContain('Snapshot koneksi yang ditinggalkan')
+      await vi.advanceTimersByTimeAsync(1)
+      expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(3)
+      expect(api.streamDisplayUpdates.mock.calls[2][2].aborted).toBe(false)
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+    expect(api.streamDisplayUpdates.mock.calls[2][2].aborted).toBe(true)
+  })
 
   it('memakai stream SSE tanpa daftar roster dan menampilkan hasil push', async () => {
     const g = globalThis as unknown as Record<string, unknown>
@@ -523,6 +664,77 @@ describe('DisplayView rotasi token', () => {
     }
     close(): void {}
   }
+
+  it('retries a transient token rotation failure without resetting the active kiosk', async () => {
+    vi.useFakeTimers()
+    api.openPublicDisplaySession.mockResolvedValueOnce({
+      display_token: 'tok-before-retry',
+      expires_in_seconds: 40,
+      snapshot,
+    })
+    api.rotatePublicDisplaySession
+      .mockRejectedValueOnce(new Error('offline temporarily'))
+      .mockResolvedValueOnce({
+        display_token: 'tok-after-retry',
+        expires_in_seconds: 40,
+        snapshot: { ...snapshot, subject: 'Sesi setelah rotasi' },
+      })
+    api.streamDisplayUpdates
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockImplementationOnce(() => new Promise(() => undefined))
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(20000)
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledExactlyOnceWith('tok-before-retry')
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+      expect(api.streamDisplayUpdates.mock.calls[0][2].aborted).toBe(false)
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledTimes(2)
+      expect(api.streamDisplayUpdates.mock.calls[0][2].aborted).toBe(true)
+      expect(api.streamDisplayUpdates.mock.calls[1][1]).toBe('tok-after-retry')
+      pushTestSnapshot(api.streamDisplayUpdates.mock.calls[0][3], 'Snapshot token lama')
+      await flushPromises()
+      expect(w.get('[data-testid="display-board"]').text()).toContain('Sesi setelah rotasi')
+      expect(w.text()).not.toContain('Snapshot token lama')
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops transient token rotation retries at expiration and asks for a new PIN', async () => {
+    vi.useFakeTimers()
+    api.openPublicDisplaySession.mockResolvedValueOnce({
+      display_token: 'tok-expiring',
+      expires_in_seconds: 12,
+      snapshot,
+    })
+    api.rotatePublicDisplaySession
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockRejectedValueOnce(new Error('still offline'))
+    api.streamDisplayUpdates.mockImplementationOnce(() => new Promise(() => undefined))
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(12000)
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledTimes(2)
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(false)
+      expect(w.text()).toContain('Minta petugas memasukkan PIN')
+      await vi.advanceTimersByTimeAsync(60000)
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledTimes(2)
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
 
   it('memutar token sebelum kedaluwarsa dan menyambung ulang stream', async () => {
     const g = globalThis as unknown as Record<string, unknown>
@@ -768,12 +980,55 @@ describe('DisplayView sinyal agent lokal', () => {
       // gambar beku disembunyikan, bukan disajikan sebagai live.
       await w.find('[data-testid="display-agent-video"]').trigger('load')
       await flushPromises()
-      expect(w.find('[data-testid="display-agent-video"]').exists()).toBe(false)
+      expect(w.get('[data-testid="display-agent-video"]').isVisible()).toBe(false)
       expect(w.text()).toContain('Menghubungkan ulang')
       expect(w.find('[data-testid="face-overlay"]').exists()).toBe(false)
     } finally {
       g['EventSource'] = realES
       w.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('hides stale kiosk frames and lost hint status without disconnecting MJPEG', async () => {
+    vi.useFakeTimers()
+    const hint = {
+      session_active: true,
+      camera_open: true,
+      frame_fresh: true,
+      recognition_state: 'checking',
+      face_present: true,
+      face_count: 1,
+      attendance_result: null,
+    }
+    const w = await mountLiveBoard(hint)
+    const video = '[data-testid="display-agent-video"]'
+    try {
+      const initial = w.get(video).element
+      await w.get(video).trigger('load')
+      expect((w.get(video).element as HTMLImageElement).style.display).not.toBe('none')
+
+      hint.frame_fresh = false
+      await vi.advanceTimersByTimeAsync(1000)
+      expect((w.get(video).element as HTMLImageElement).style.display).toBe('none')
+      expect(w.find('[data-testid="display-verifying"]').exists()).toBe(false)
+
+      hint.frame_fresh = true
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(w.get(video).element).toBe(initial)
+      expect((w.get(video).element as HTMLImageElement).style.display).not.toBe('none')
+
+      vi.mocked(fetch).mockImplementation(() => new Promise<Response>(() => undefined))
+      await vi.advanceTimersByTimeAsync(3001)
+      expect((w.get(video).element as HTMLImageElement).style.display).toBe('none')
+
+      vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify(hint)))
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(w.get(video).element).toBe(initial)
+      expect((w.get(video).element as HTMLImageElement).style.display).not.toBe('none')
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
       vi.unstubAllGlobals()
     }
   })

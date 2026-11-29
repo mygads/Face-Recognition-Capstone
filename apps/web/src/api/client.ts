@@ -72,6 +72,7 @@ export type SessionDashboardDevice = components['schemas']['SessionDashboardDevi
 export type OpenableSchedule = components['schemas']['OpenableScheduleResponse']
 export type EnrollmentStudentStatus = components['schemas']['EnrollmentStudentStatusResponse']
 export type EnrollmentCaptureResult = components['schemas']['EnrollmentCaptureResultResponse']
+export type EnrollmentCaptureReview = components['schemas']['EnrollmentCaptureReviewResponse']
 export type FaceTemplate = components['schemas']['FaceTemplateResponse']
 export type TemplateRevocation = components['schemas']['TemplateRevocationResponse']
 export type ErrorDetail = components['schemas']['ErrorDetail']
@@ -1065,17 +1066,42 @@ export async function listClassEnrollmentStatus(
   return unwrap(result)
 }
 
-export async function submitEnrollmentCaptures(
-  studentId: string,
-  captures: Blob[],
-): Promise<EnrollmentCaptureResult> {
+function enrollmentCaptureForm(studentId: string, captures: readonly Blob[]): FormData {
   const body = new FormData()
   body.append('student_id', studentId)
   captures.forEach((capture, index) => {
     body.append('captures', capture, `capture-${index + 1}.jpg`)
   })
-  const result = await apiClient.POST('/api/v1/enrollments/captures', {
-    body: body as unknown as components['schemas']['Body_submit_enrollment_captures_api_v1_enrollments_captures_post'],
+  return body
+}
+
+export async function reviewEnrollmentCaptures(
+  studentId: string,
+  captures: readonly Blob[],
+  signal: AbortSignal,
+): Promise<EnrollmentCaptureReview> {
+  const result = await apiClient.POST('/api/v1/enrollments/captures/review', {
+    body: enrollmentCaptureForm(
+      studentId,
+      captures,
+    ) as unknown as components['schemas']['Body_review_enrollment_captures_api_v1_enrollments_captures_review_post'],
+    signal,
+    cache: 'no-store',
+  })
+  return unwrap(result)
+}
+
+export async function confirmEnrollmentCaptures(
+  studentId: string,
+  captures: readonly Blob[],
+  reviewToken: string,
+): Promise<EnrollmentCaptureResult> {
+  const body = enrollmentCaptureForm(studentId, captures)
+  body.append('review_token', reviewToken)
+  body.append('confirmed', 'true')
+  const result = await apiClient.POST('/api/v1/enrollments/captures/confirm', {
+    body: body as unknown as components['schemas']['Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post'],
+    cache: 'no-store',
   })
   return unwrap(result)
 }

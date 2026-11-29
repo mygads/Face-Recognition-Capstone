@@ -32,21 +32,31 @@ class EnrollmentStudentStatusResponse(ApiSchema):
 
 
 class EnrollmentDuplicateWarning(ApiSchema):
-    student_id: UUID
-    student_number: str
-    full_name: str
-    similarity: float = Field(ge=-1, le=1)
+    code: Literal["potential_duplicate"]
 
 
-class EnrollmentCaptureResultResponse(ApiSchema):
-    student_id: UUID
-    enrollment_batch_id: UUID
-    template_status: Literal["enrolled", "needs_reenrollment"]
+class EnrollmentCaptureSummary(ApiSchema):
     accepted_frames: int = Field(ge=0)
     rejected_frames: int = Field(ge=0)
     template_count: int = Field(ge=0, le=5)
-    duplicate_warnings: list[EnrollmentDuplicateWarning] = Field(default_factory=list)
-    confirmation_required: bool = True
+    duplicate_warnings: list[EnrollmentDuplicateWarning] = Field(
+        default_factory=list,
+        max_length=1,
+        description="A generic review notice without candidate identities or scores.",
+    )
+
+
+class EnrollmentCaptureReviewResponse(EnrollmentCaptureSummary):
+    student_id: UUID
+    review_token: str
+    expires_at: AwareDatetime
+
+
+class EnrollmentCaptureResultResponse(EnrollmentCaptureSummary):
+    student_id: UUID
+    enrollment_batch_id: UUID
+    template_status: Literal["enrolled", "needs_reenrollment"]
+    confirmation_required: bool = False
 
 
 class TemplateRevocationRequest(ApiSchema):

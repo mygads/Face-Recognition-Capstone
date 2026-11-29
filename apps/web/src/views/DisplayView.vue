@@ -132,12 +132,17 @@ const agentImage = ref<HTMLImageElement | null>(null)
 const agentHint = ref<AgentHint | null>(null)
 // Kesegaran hint: poll gagal >3 dtk berarti agent tak menjawab (frame <img>
 // bisa beku menampilkan gambar lama) -> tandai stale, jangan percaya gambar.
-const hintFresh = ref(true)
-let lastHintOkAt = 0
+const hintFresh = ref(false)
+let hintFreshWatchdog: ReturnType<typeof setTimeout> | undefined
+const HINT_FRESH_WINDOW_MS = 3000
 const agentCameraDown = computed(
   () => agentHint.value !== null && agentHint.value.camera_open === false,
 )
-const agentVideoStale = computed(() => agentStreamState.value === 'live' && !hintFresh.value)
+const agentVideoStale = computed(
+  () =>
+    agentHint.value?.frame_fresh === false ||
+    (agentStreamState.value === 'live' && !hintFresh.value),
+)
 const agentVideoVisible = computed(
   () =>
     agentStreamState.value !== 'failed' &&
@@ -157,14 +162,28 @@ function onAgentStreamLoad(): void {
   }
 }
 const agentFaces = computed(() => {
-  if (!hintFresh.value) return []
+  if (!hintFresh.value || agentVideoStale.value) return []
   return agentHint.value?.faces ?? []
 })
 const localVideo = ref<HTMLVideoElement | null>(null)
 let pollTimer: ReturnType<typeof setInterval> | undefined
+let activePoll: symbol | null = null
+let transportGeneration = 0
+let streamReconnectTimer: ReturnType<typeof setTimeout> | undefined
+let streamHandshakeTimer: ReturnType<typeof setTimeout> | undefined
+let streamReconnectAttempts = 0
 let rotationTimer: ReturnType<typeof setTimeout> | undefined
+let rotationRequest: symbol | null = null
+let rotationExpiresAt = 0
+let rotationRetryAttempts = 0
 let eventSource: EventSource | null = null
 let fetchAbort: AbortController | null = null
+const SNAPSHOT_POLL_MS = 5000
+const SSE_RECONNECT_BASE_MS = 5000
+const SSE_RECONNECT_MAX_MS = 60_000
+const SSE_HANDSHAKE_TIMEOUT_MS = 8000
+const ROTATION_RETRY_BASE_MS = 5000
+const ROTATION_RETRY_MAX_MS = 60_000
 let localStream: MediaStream | null = null
 const ROTATE_AHEAD_SECONDS = 1800
 const schoolLogoUrl = '/logo-sekolah.png'
@@ -221,6 +240,7 @@ interface AgentHint {
   device_id: string | null
   session_active: boolean
   camera_open: boolean
+  frame_fresh?: boolean
   recognition_state: string | null
   recognition_reason_code: string | null
   face_present: boolean
@@ -266,7 +286,9 @@ const kioskFrameSize = computed(() =>
       ? kioskMeshSize.value
       : agentFrameSize.value,
 )
-const agentFaceCount = computed(() => (hintFresh.value ? agentHint.value?.face_count : 0) ?? 0)
+const agentFaceCount = computed(
+  () => (hintFresh.value && !agentVideoStale.value ? agentHint.value?.face_count : 0) ?? 0,
+)
 // The agent only publishes face counts while a session is active. Keep the
 // kiosk's visible face indicator useful before that by using the same local
 // dense mesh that draws the overlay. A detected face is not an identity match.
@@ -289,22 +311,28 @@ async function pollAgentHint(): Promise<void> {
     return
   }
   hintAbort?.abort()
-  hintAbort = new AbortController()
-  const timer = setTimeout(() => hintAbort?.abort(), 900)
+  const controller = new AbortController()
+  hintAbort = controller
+  const timer = setTimeout(() => controller.abort(), 900)
   try {
     const response = await fetch(agentHintUrl.value, {
       cache: 'no-store',
-      signal: hintAbort.signal,
+      signal: controller.signal,
     })
     if (!response.ok) throw new Error('hint tidak tersedia')
-    lastHintOkAt = Date.now()
-    hintFresh.value = true
     const data = (await response.json()) as Partial<AgentHint>
+    if (hintAbort !== controller || controller.signal.aborted) return
+    hintFresh.value = true
+    clearHintFreshWatchdog()
+    hintFreshWatchdog = setTimeout(() => {
+      hintFresh.value = false
+    }, HINT_FRESH_WINDOW_MS)
     const rawFaces = Array.isArray(data.faces) ? data.faces.slice(0, 5) : []
     agentHint.value = {
       device_id: typeof data.device_id === 'string' ? data.device_id : null,
       session_active: data.session_active === true,
       camera_open: data.camera_open === true,
+      frame_fresh: typeof data.frame_fresh === 'boolean' ? data.frame_fresh : undefined,
       recognition_state: typeof data.recognition_state === 'string' ? data.recognition_state : null,
       recognition_reason_code:
         typeof data.recognition_reason_code === 'string' ? data.recognition_reason_code : null,
@@ -319,13 +347,16 @@ async function pollAgentHint(): Promise<void> {
       attendance_result: typeof data.attendance_result === 'string' ? data.attendance_result : null,
     }
   } catch {
-    // Gagal poll sesaat: PERTAHANKAN hint terakhir agar status mismatch tidak
-    // hilang (fail-open) saat jaringan loopback tersendat; hanya tandai stale
-    // bila jeda >3 dtk. Hint hanya dikosongkan saat tidak ada sesi aktif.
-    if (Date.now() - lastHintOkAt > 3000) hintFresh.value = false
+    // Pertahankan pasangan perangkat terakhir; watchdog menandai status basi
+    // meski permintaan berikutnya macet dan tidak pernah masuk blok ini.
   } finally {
     clearTimeout(timer)
   }
+}
+
+function clearHintFreshWatchdog(): void {
+  if (hintFreshWatchdog !== undefined) clearTimeout(hintFreshWatchdog)
+  hintFreshWatchdog = undefined
 }
 
 function startHintPolling(): void {
@@ -339,6 +370,8 @@ function stopHintPolling(): void {
   hintTimer = undefined
   hintAbort?.abort()
   hintAbort = null
+  clearHintFreshWatchdog()
+  hintFresh.value = false
   agentHint.value = null
 }
 
@@ -461,47 +494,119 @@ function applyPollSnapshot(snapshot: PublicDisplay): void {
 }
 
 async function loadDisplay(silent = false): Promise<void> {
-  if (!displayToken.value) return
+  const token = displayToken.value
+  const device = deviceId.value
+  const lab = labId.value
+  const generation = transportGeneration
+  if (!token || (silent && activePoll !== null)) return
+  const poll = silent ? Symbol() : null
+  if (poll !== null) activePoll = poll
+  const isCurrent = () =>
+    generation === transportGeneration &&
+    token === displayToken.value &&
+    device === deviceId.value &&
+    lab === labId.value &&
+    (!silent || (streamState.value === 'polling' && activePoll === poll))
   if (!silent) isLoadingDisplay.value = true
   try {
-    const snapshot = deviceId.value
-      ? await getKioskDisplay(displayToken.value)
-      : await getPublicDisplay(displayToken.value)
+    const snapshot = device ? await getKioskDisplay(token) : await getPublicDisplay(token)
+    if (!isCurrent()) return
     applyPollSnapshot(snapshot)
     error.value = null
   } catch (err) {
+    if (!isCurrent()) return
     if (!silent) error.value = formatError(err)
-    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
-      expireDisplaySession()
-    }
+    if (isDisplayAuthError(err)) expireDisplaySession()
   } finally {
+    if (poll !== null && activePoll === poll) activePoll = null
     if (!silent) isLoadingDisplay.value = false
   }
 }
 
+function isDisplayAuthError(error: unknown): boolean {
+  return error instanceof ApiError && [401, 403, 404].includes(error.status)
+}
+
+function clearSseHandshake(): void {
+  if (streamHandshakeTimer !== undefined) clearTimeout(streamHandshakeTimer)
+  streamHandshakeTimer = undefined
+}
+
+function clearSseReconnect(): void {
+  if (streamReconnectTimer !== undefined) clearTimeout(streamReconnectTimer)
+  streamReconnectTimer = undefined
+}
+
+function stopPolling(): void {
+  if (pollTimer !== undefined) clearInterval(pollTimer)
+  pollTimer = undefined
+  activePoll = null
+}
+
 function disconnectStream(): void {
+  transportGeneration += 1
+  clearSseReconnect()
+  clearSseHandshake()
   if (eventSource) {
-    eventSource.close()
+    const source = eventSource
     eventSource = null
+    source.close()
   }
   if (fetchAbort) {
-    fetchAbort.abort()
+    const controller = fetchAbort
     fetchAbort = null
+    controller.abort()
   }
-  if (pollTimer) clearInterval(pollTimer)
-  pollTimer = undefined
+  stopPolling()
+}
+
+function supportsAuthenticatedStream(): boolean {
+  return typeof ReadableStream !== 'undefined' && typeof fetch !== 'undefined'
+}
+
+function boundedDelay(baseMs: number, ceilingMs: number, attempts: number): number {
+  return Math.min(baseMs * 2 ** Math.min(attempts, 8), ceilingMs)
+}
+
+function scheduleSseReconnect(): void {
+  if (
+    !supportsAuthenticatedStream() ||
+    !displayToken.value ||
+    fetchAbort ||
+    streamReconnectTimer !== undefined
+  ) {
+    return
+  }
+  const generation = transportGeneration
+  const delay = boundedDelay(SSE_RECONNECT_BASE_MS, SSE_RECONNECT_MAX_MS, streamReconnectAttempts++)
+  streamReconnectTimer = setTimeout(() => {
+    streamReconnectTimer = undefined
+    if (generation !== transportGeneration || streamState.value !== 'polling') return
+    connectAuthenticatedStream(true)
+  }, delay)
 }
 
 function startPolling(): void {
-  disconnectStream()
-  streamState.value = 'polling'
-  pollTimer = setInterval(() => void loadDisplay(true), 5000)
-  startHintPolling()
+  if (streamState.value !== 'polling' || pollTimer === undefined) {
+    disconnectStream()
+    streamState.value = 'polling'
+    pollTimer = setInterval(() => void loadDisplay(true), SNAPSHOT_POLL_MS)
+    startHintPolling()
+  }
+  scheduleSseReconnect()
 }
 
-function applySnapshotEvent(raw: string): void {
+function applySnapshotEvent(raw: string): boolean {
   try {
     const update = JSON.parse(raw) as KioskLiveUpdate
+    if (
+      !update ||
+      typeof update !== 'object' ||
+      typeof update.laboratory_id !== 'string' ||
+      (update.session_id !== null && typeof update.session_id !== 'string')
+    ) {
+      return false
+    }
     const prevSession = live.value?.session_id ?? null
     const prevEvent = live.value?.spotlight?.recognition_event_id ?? null
     if (prevSession !== null && update.session_id !== null && update.session_id !== prevSession) {
@@ -533,8 +638,9 @@ function applySnapshotEvent(raw: string): void {
       }
     }
     error.value = null
+    return true
   } catch {
-    /* abaikan frame rusak */
+    return false
   }
 }
 
@@ -549,7 +655,7 @@ function connectEventSourceFallback(): void {
     eventSource = src
     streamState.value = 'sse'
     src.addEventListener('snapshot', (ev) => {
-      applySnapshotEvent((ev as MessageEvent).data)
+      if (eventSource === src) applySnapshotEvent((ev as MessageEvent).data)
     })
     src.onerror = () => {
       if (eventSource === src) startPolling()
@@ -560,79 +666,163 @@ function connectEventSourceFallback(): void {
   }
 }
 
-function connectStream(): void {
-  disconnectStream()
-  if (!displayToken.value) return
-  if (typeof EventSource === 'undefined' && typeof ReadableStream === 'undefined') {
-    startPolling()
-    return
-  }
-  // Utama: fetch + ReadableStream agar token lewat header Authorization,
-  // bukan query URL. EventSource (query token) hanya fallback.
+function connectAuthenticatedStream(reconnecting: boolean): void {
+  if (fetchAbort || !displayToken.value) return
   const path = deviceId.value ? kioskDisplayStreamPath() : publicDisplayStreamPath()
   const token = displayToken.value
-  if (typeof ReadableStream !== 'undefined' && typeof fetch !== 'undefined') {
-    const controller = new AbortController()
-    fetchAbort = controller
+  const device = deviceId.value
+  const lab = labId.value
+  const generation = transportGeneration
+  const controller = new AbortController()
+  fetchAbort = controller
+  const isCurrent = () =>
+    fetchAbort === controller &&
+    !controller.signal.aborted &&
+    generation === transportGeneration &&
+    token === displayToken.value &&
+    device === deviceId.value &&
+    lab === labId.value
+  if (!reconnecting) {
     streamState.value = 'sse'
     startHintPolling()
-    void streamDisplayUpdates(path, token, controller.signal, (event, data, done) => {
-      if (event === 'error') {
-        if (data.includes('display_token_invalid')) {
-          done()
-          expireDisplaySession()
-          return
-        }
-        return
-      }
-      if (event === 'snapshot') applySnapshotEvent(data)
-    }).catch((error: unknown) => {
-      if (fetchAbort !== controller) return
+  } else {
+    // Keep authenticated polling until the first valid SSE snapshot, and
+    // abandon a hanging retry without spawning a second active stream.
+    streamHandshakeTimer = setTimeout(() => {
+      if (!isCurrent()) return
       fetchAbort = null
-      if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-        expireDisplaySession()
-        return
-      }
-      connectEventSourceFallback()
-    })
-    return
+      streamHandshakeTimer = undefined
+      controller.abort()
+      scheduleSseReconnect()
+    }, SSE_HANDSHAKE_TIMEOUT_MS)
   }
-  connectEventSourceFallback()
+  void streamDisplayUpdates(path, token, controller.signal, (event, data, done) => {
+    if (!isCurrent()) return
+    if (event === 'error' && data.includes('display_token_invalid')) {
+      done()
+      expireDisplaySession()
+      return
+    }
+    if (event !== 'snapshot' || !applySnapshotEvent(data)) return
+    clearSseHandshake()
+    clearSseReconnect()
+    if (streamState.value === 'polling') {
+      stopPolling()
+      streamState.value = 'sse'
+    }
+    streamReconnectAttempts = 0
+  }).then(
+    () => {
+      // A clean EOF still means that push updates stopped.
+      if (!isCurrent()) return
+      fetchAbort = null
+      clearSseHandshake()
+      startPolling()
+    },
+    (error: unknown) => {
+      if (!isCurrent()) return
+      fetchAbort = null
+      clearSseHandshake()
+      if (isDisplayAuthError(error)) {
+        expireDisplaySession()
+      } else if (reconnecting) {
+        startPolling()
+      } else {
+        connectEventSourceFallback()
+      }
+    },
+  )
 }
+
+function connectStream(): void {
+  disconnectStream()
+  streamReconnectAttempts = 0
+  if (!displayToken.value) return
+  // Older browsers can still use EventSource. After fallback polling starts,
+  // reconnect only with Authorization, never with a token in a query string.
+  if (supportsAuthenticatedStream()) connectAuthenticatedStream(false)
+  else if (typeof EventSource !== 'undefined') connectEventSourceFallback()
+  else startPolling()
+}
+
 function clearRotation(): void {
-  if (rotationTimer) clearTimeout(rotationTimer)
+  if (rotationTimer !== undefined) clearTimeout(rotationTimer)
   rotationTimer = undefined
 }
 
+function scheduleRotationAttempt(token: string, delayMs: number): void {
+  clearRotation()
+  rotationTimer = setTimeout(() => {
+    rotationTimer = undefined
+    if (token !== displayToken.value) return
+    if (Date.now() >= rotationExpiresAt) {
+      expireDisplaySession()
+      return
+    }
+    void rotateToken()
+  }, delayMs)
+}
+
 async function rotateToken(): Promise<void> {
-  if (!displayToken.value) return
+  const token = displayToken.value
+  const device = deviceId.value
+  const lab = labId.value
+  if (!token || rotationRequest !== null) return
+  const request = Symbol()
+  rotationRequest = request
+  const isCurrent = () =>
+    rotationRequest === request &&
+    token === displayToken.value &&
+    device === deviceId.value &&
+    lab === labId.value
   try {
-    const rotated = deviceId.value
-      ? await rotateKioskDisplaySession(displayToken.value)
-      : await rotatePublicDisplaySession(displayToken.value)
+    const rotated = device
+      ? await rotateKioskDisplaySession(token)
+      : await rotatePublicDisplaySession(token)
+    if (!isCurrent()) return
     displayToken.value = rotated.display_token
     persistDisplaySession(rotated.display_token, rotated.expires_in_seconds)
     applyPollSnapshot(rotated.snapshot)
     connectStream()
     scheduleRotation(rotated.expires_in_seconds)
   } catch (err) {
-    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+    if (!isCurrent()) return
+    const remaining = rotationExpiresAt - Date.now()
+    if (isDisplayAuthError(err) || remaining <= 0) {
       expireDisplaySession()
+    } else {
+      const delay = boundedDelay(
+        ROTATION_RETRY_BASE_MS,
+        ROTATION_RETRY_MAX_MS,
+        rotationRetryAttempts++,
+      )
+      scheduleRotationAttempt(token, Math.min(delay, remaining))
     }
+  } finally {
+    if (rotationRequest === request) rotationRequest = null
   }
 }
 
 function scheduleRotation(expiresInSeconds: number | undefined): void {
   clearRotation()
+  rotationRetryAttempts = 0
   if (!expiresInSeconds || expiresInSeconds <= 0) return
-  const ahead = expiresInSeconds > ROTATE_AHEAD_SECONDS ? ROTATE_AHEAD_SECONDS : 0
-  const delayMs = Math.max((expiresInSeconds - ahead) * 1000, 30_000)
-  rotationTimer = setTimeout(() => void rotateToken(), delayMs)
+  const lifetimeMs = expiresInSeconds * 1000
+  rotationExpiresAt = Date.now() + lifetimeMs
+  const delayMs =
+    expiresInSeconds > ROTATE_AHEAD_SECONDS
+      ? Math.max((expiresInSeconds - ROTATE_AHEAD_SECONDS) * 1000, 1000)
+      : lifetimeMs / 2
+  scheduleRotationAttempt(displayToken.value, delayMs)
 }
 
 function stopLive(): void {
   disconnectStream()
   clearRotation()
+  rotationRequest = null
+  rotationExpiresAt = 0
+  rotationRetryAttempts = 0
+  streamReconnectAttempts = 0
   stopHintPolling()
   stopLocalCamera()
   clearAgentStreamRetry()
@@ -872,6 +1062,7 @@ const kioskResultTitle = computed(() => {
   if (!live.value?.session_id) {
     return kioskFaceCount.value > 0 ? 'Wajah terdeteksi' : 'Kamera siap menunggu sesi'
   }
+  if (agentVideoStale.value) return 'Menunggu frame kamera'
   if (agentHint.value?.recognition_state === 'waiting_for_calibration') {
     return 'Pengenalan belum siap'
   }
@@ -913,6 +1104,9 @@ const kioskRecognitionMessage = computed(() => {
   }
   if (agentCameraDown.value) {
     return 'Kamera lab sedang dijeda atau tidak tersedia. Hubungi petugas laboratorium.'
+  }
+  if (agentVideoStale.value) {
+    return 'Menunggu frame kamera baru. Hubungi petugas jika gambar tidak kembali.'
   }
   if (agentHint.value?.recognition_state === 'waiting_for_calibration') {
     return 'Pengenalan wajah belum siap. Hubungi petugas untuk menyelesaikan kalibrasi.'
@@ -965,7 +1159,7 @@ const spotlightFresh = computed(() => {
 const showVerifying = computed(() => {
   if (!live.value?.session_id || streamState.value === 'off') return false
   if (spotlightFresh.value) return false
-  if (!hintFresh.value) return false
+  if (!hintFresh.value || agentVideoStale.value) return false
   const hint = agentHint.value
   if (!hint || !hint.session_active) return false
   if (hint.recognition_state === 'waiting_for_calibration') return false
@@ -1207,7 +1401,8 @@ onBeforeUnmount(() => {
             label="Wajah yang dipindai"
           >
             <img
-              v-if="agentVideoVisible && !agentVideoStale"
+              v-if="agentVideoVisible"
+              v-show="!agentVideoStale"
               ref="agentImage"
               :src="agentStreamSrc"
               crossorigin="anonymous"
@@ -1218,13 +1413,13 @@ onBeforeUnmount(() => {
               @error="onAgentStreamError"
             />
             <span
-              v-else-if="agentCameraDown || agentVideoStale"
+              v-if="agentCameraDown || (agentVideoVisible && agentVideoStale)"
               class="camera-frame__placeholder"
               aria-hidden="true"
               >{{ agentCameraDown ? 'Kamera tidak tersedia' : 'Menghubungkan ulang…' }}</span
             >
             <video
-              v-else-if="showBrowserCamera && cameraState === 'active'"
+              v-else-if="!agentVideoVisible && showBrowserCamera && cameraState === 'active'"
               ref="localVideo"
               class="camera-frame__media"
               playsinline
@@ -1233,7 +1428,10 @@ onBeforeUnmount(() => {
               aria-label="Preview kamera perangkat (diagnostik)"
               data-testid="display-local-video"
             />
-            <span v-else class="camera-frame__placeholder" aria-hidden="true"
+            <span
+              v-else-if="!agentVideoVisible"
+              class="camera-frame__placeholder"
+              aria-hidden="true"
               >Berdiri di dalam bingkai</span
             >
           </CameraFrame>

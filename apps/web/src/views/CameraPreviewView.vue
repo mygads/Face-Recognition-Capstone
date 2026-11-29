@@ -13,6 +13,8 @@ import { associateFaceRoles } from '../utils/faceLandmarks'
 type PreviewStatus = {
   device_id?: string | null
   camera_open: boolean
+  frame_fresh?: boolean
+  frame_age_ms?: number | null
   session_active: boolean
   recognition_state: string
   recognition_reason_code?: string | null
@@ -189,7 +191,7 @@ const diagnosticCandidate = computed(() => {
 })
 const unmatchedObservedFace = computed(
   () =>
-    cameraRunning.value &&
+    cameraFeedLive.value &&
     previewStatus.value?.session_active === true &&
     ((cameraObservation.value?.face_count ?? 0) > 0 || faceMesh.faces.value.length > 0) &&
     !diagnosticCandidate.value,
@@ -210,6 +212,11 @@ const transport = ref<'stream' | 'poll'>(routeTransport === 'poll' ? 'poll' : 's
 const streamAlive = ref(false)
 const streamRetry = ref(0)
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+let initialRetryTimer: ReturnType<typeof setTimeout> | undefined
+let initialRetryAttempts = 0
+let openingInitialPreview = false
+const INITIAL_PREVIEW_RETRY_DELAY_MS = 3000
+const MAX_INITIAL_PREVIEW_RETRIES = 3
 let feedGeneration = 0
 const streamUrl = computed(() => {
   if (!previewBaseUrl.value || !previewToken.value) return null
@@ -222,8 +229,34 @@ const hasFeed = computed(
       (transport.value === 'stream' && streamUrl.value !== null)),
 )
 const cameraRunning = computed(() => hasFeed.value && previewStatus.value?.camera_open === true)
+const lastFrameAt = ref<number | null>(null)
+const FRAME_STALE_AFTER_MS = 3000
+const statusSignalLost = ref(false)
+let statusWatchdog: ReturnType<typeof setTimeout> | undefined
+const frameAgeMs = computed(() => {
+  const status = previewStatus.value
+  if (typeof status?.frame_fresh === 'boolean') {
+    const age = status.frame_age_ms
+    return typeof age === 'number' && Number.isFinite(age) && age >= 0 ? age : null
+  }
+  // Agent lama: gunakan waktu terima JPEG saja, dievaluasi ulang oleh status poll.
+  if (!frameUrl.value || lastFrameAt.value === null) return null
+  return Date.now() - lastFrameAt.value
+})
+const frameStale = computed(() => {
+  if (!selectedDeviceMatchesAgent.value || previewStatus.value?.camera_open !== true) return false
+  if (statusSignalLost.value) return true
+  const fresh = previewStatus.value.frame_fresh
+  if (typeof fresh === 'boolean') return !fresh
+  return transport.value === 'poll' && (frameAgeMs.value ?? 0) > FRAME_STALE_AFTER_MS
+})
+const frameAgeLabel = computed(() => {
+  if (frameAgeMs.value === null) return ''
+  return `${Math.max(0, Math.round(frameAgeMs.value / 1000))} dtk`
+})
+const cameraFeedLive = computed(() => cameraRunning.value && !frameStale.value)
 const previewImage = ref<HTMLImageElement | null>(null)
-const faceMesh = useFaceLandmarks(previewImage, cameraRunning)
+const faceMesh = useFaceLandmarks(previewImage, cameraFeedLive)
 // The agent's sparse recognition landmarks are not a visual face mesh.
 // Draw only dense local FaceLandmarker results, as on the kiosk.
 const activeCameraFaces = computed(() =>
@@ -244,8 +277,6 @@ const placeholderTitle = computed(() => {
   if (transport.value === 'stream' && !streamAlive.value) return 'Menyambungkan video kamera…'
   return isStarting.value ? 'Menghubungkan ke agent…' : 'Preview belum tersedia'
 })
-const lastFrameAt = ref<number | null>(null)
-const FRAME_STALE_AFTER_MS = 3000
 // Gangguan sesaat (satu-dua 503) tidak langsung menghapus frame bagus terakhir;
 // frame baru dibuang setelah 3 respons tak-tersedia beruntun (~200 ms).
 const CONSECUTIVE_UNAVAILABLE_BEFORE_CLEAR = 3
@@ -255,6 +286,8 @@ function resetPreviewFeed(): void {
   // Ganti sumber harus membuang gambar + status lama agar tidak disalahartikan
   // sebagai feed kamera yang baru; stream/polling yang berjalan mengisi ulang.
   feedGeneration += 1
+  clearStatusWatchdog()
+  statusSignalLost.value = false
   if (reconnectTimer) clearTimeout(reconnectTimer)
   if (frameUrl.value) {
     URL.revokeObjectURL(frameUrl.value)
@@ -321,17 +354,6 @@ async function reconnectStream(): Promise<void> {
   }
 }
 
-const frameAgeMs = computed(() => {
-  // Bergantung pada previewStatus agar dievaluasi ulang tiap status poll 500 ms.
-  void previewStatus.value
-  if (!frameUrl.value || lastFrameAt.value === null) return null
-  return Date.now() - lastFrameAt.value
-})
-const frameStale = computed(() => (frameAgeMs.value ?? 0) > FRAME_STALE_AFTER_MS)
-const frameAgeLabel = computed(() => {
-  if (frameAgeMs.value === null) return ''
-  return `${Math.max(0, Math.round(frameAgeMs.value / 1000))} dtk`
-})
 let frameTimer: ReturnType<typeof setTimeout> | undefined
 let statusTimer: ReturnType<typeof setTimeout> | undefined
 let stopped = false
@@ -513,6 +535,8 @@ const recognitionMessage = computed(() => {
   }
 })
 
+class PreviewAccessDeniedError extends Error {}
+
 async function openPreviewSession(): Promise<string> {
   if (!previewBaseUrl.value) {
     throw new Error('Buka dashboard dari browser pada komputer AI_EDGE yang menjalankan kamera.')
@@ -528,7 +552,7 @@ async function openPreviewSession(): Promise<string> {
   })
   if (!response.ok) {
     if (response.status === 403)
-      throw new Error('Preview hanya tersedia untuk ADMIN atau LABORANT.')
+      throw new PreviewAccessDeniedError('Preview hanya tersedia untuk ADMIN atau LABORANT.')
     throw new Error('Agent preview tidak merespons. Pastikan AI_EDGE aktif di komputer ini.')
   }
   const result = (await response.json()) as { preview_token?: unknown }
@@ -563,10 +587,23 @@ async function authorizedFetch(
 }
 
 async function refreshStatus(): Promise<void> {
+  const generation = feedGeneration
   const response = await authorizedFetch('/v1/status')
   if (!response.ok) throw new Error('Status kamera belum tersedia.')
-  previewStatus.value = (await response.json()) as PreviewStatus
+  const status = (await response.json()) as PreviewStatus
+  if (stopped || generation !== feedGeneration) return
+  previewStatus.value = status
+  statusSignalLost.value = false
+  clearStatusWatchdog()
+  statusWatchdog = setTimeout(() => {
+    statusSignalLost.value = true
+  }, FRAME_STALE_AFTER_MS)
   if (previewStatus.value.camera_open) errorMessage.value = null
+}
+
+function clearStatusWatchdog(): void {
+  if (statusWatchdog !== undefined) clearTimeout(statusWatchdog)
+  statusWatchdog = undefined
 }
 
 async function toggleFullscreen(): Promise<void> {
@@ -643,36 +680,77 @@ async function pollStatus(): Promise<void> {
   }
 }
 
-onMounted(async () => {
-  document.addEventListener('fullscreenchange', syncFullscreenState)
-  void loadDevices()
+function clearInitialPreviewRetry(): void {
+  if (initialRetryTimer) clearTimeout(initialRetryTimer)
+  initialRetryTimer = undefined
+}
+
+function closePreviewSession(token: string): void {
+  if (!previewBaseUrl.value) return
+  void fetch(`${previewBaseUrl.value}/v1/session`, {
+    method: 'DELETE',
+    headers: { 'X-Presensi-Preview-Token': token },
+    keepalive: true,
+  }).catch(() => undefined)
+}
+
+async function startInitialPreview(): Promise<void> {
+  if (stopped || previewToken.value || openingInitialPreview) return
+  clearInitialPreviewRetry()
+  openingInitialPreview = true
+  isStarting.value = true
   try {
-    previewToken.value = await openPreviewSession()
-    if (stopped) return
+    const token = await openPreviewSession()
+    if (stopped) {
+      closePreviewSession(token)
+      return
+    }
+    previewToken.value = token
+    errorMessage.value = null
     if (transport.value === 'poll') void pollFrame()
     void pollStatus()
   } catch (error) {
+    if (stopped) return
     errorMessage.value = error instanceof Error ? error.message : 'Tidak dapat membuka preview.'
+    if (
+      !(error instanceof PreviewAccessDeniedError) &&
+      previewBaseUrl.value &&
+      auth.getValidAccessToken() &&
+      initialRetryAttempts < MAX_INITIAL_PREVIEW_RETRIES
+    ) {
+      initialRetryAttempts += 1
+      initialRetryTimer = setTimeout(
+        () => void startInitialPreview(),
+        INITIAL_PREVIEW_RETRY_DELAY_MS,
+      )
+    }
   } finally {
+    openingInitialPreview = false
     isStarting.value = false
   }
+}
+
+function retryInitialPreview(): void {
+  initialRetryAttempts = 0
+  void startInitialPreview()
+}
+
+onMounted(() => {
+  document.addEventListener('fullscreenchange', syncFullscreenState)
+  void loadDevices()
+  void startInitialPreview()
 })
 
 onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', syncFullscreenState)
   stopped = true
+  clearInitialPreviewRetry()
   if (frameTimer) clearTimeout(frameTimer)
   if (statusTimer) clearTimeout(statusTimer)
+  clearStatusWatchdog()
   if (reconnectTimer) clearTimeout(reconnectTimer)
   if (frameUrl.value) URL.revokeObjectURL(frameUrl.value)
-  const token = previewToken.value
-  if (previewBaseUrl.value && token) {
-    void fetch(`${previewBaseUrl.value}/v1/session`, {
-      method: 'DELETE',
-      headers: { 'X-Presensi-Preview-Token': token },
-      keepalive: true,
-    }).catch(() => undefined)
-  }
+  if (previewToken.value) closePreviewSession(previewToken.value)
   previewToken.value = null
 })
 </script>
@@ -757,11 +835,20 @@ onBeforeUnmount(() => {
       </p>
     </UiCard>
     <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>
+    <UiButton
+      v-if="errorMessage && !previewToken && previewBaseUrl && !isStarting"
+      variant="secondary"
+      type="button"
+      data-testid="preview-initial-retry"
+      @click="retryInitialPreview"
+    >
+      Coba sambungkan lagi
+    </UiButton>
 
     <div class="camera-preview-view__layout">
       <figure class="camera-preview-view__frame">
         <CameraFrame
-          :faces="cameraRunning ? activeCameraFaces : []"
+          :faces="cameraFeedLive ? activeCameraFaces : []"
           :image-width="previewFrameWidth"
           :image-height="previewFrameHeight"
           :label="identityMatched ? 'Cocok galeri' : faceOverlayLabel"
@@ -773,7 +860,12 @@ onBeforeUnmount(() => {
             :src="streamUrl"
             crossorigin="anonymous"
             class="camera-frame__media"
-            alt="Preview langsung kamera presensi"
+            :class="{ 'camera-preview-view__stale-frame': frameStale }"
+            :alt="
+              frameStale
+                ? 'Frame terakhir, bukan video langsung'
+                : 'Preview langsung kamera presensi'
+            "
             data-testid="preview-stream-img"
             @load="onStreamLoad"
             @error="onStreamError"
@@ -783,10 +875,15 @@ onBeforeUnmount(() => {
             ref="previewImage"
             :src="frameUrl"
             class="camera-frame__media"
-            alt="Preview langsung kamera presensi"
+            :class="{ 'camera-preview-view__stale-frame': frameStale }"
+            :alt="
+              frameStale
+                ? 'Frame terakhir, bukan video langsung'
+                : 'Preview langsung kamera presensi'
+            "
           />
           <div
-            v-if="cameraRunning"
+            v-if="cameraFeedLive"
             class="camera-preview-view__guidance"
             :class="`is-${cameraObservation?.state ?? 'pending'}`"
             role="status"
@@ -795,7 +892,7 @@ onBeforeUnmount(() => {
             <span>{{ cameraFrameMessage }}</span>
           </div>
           <div
-            v-else
+            v-else-if="!cameraRunning"
             class="camera-frame__placeholder camera-preview-view__placeholder"
             role="status"
             data-testid="preview-camera-placeholder"
@@ -805,13 +902,23 @@ onBeforeUnmount(() => {
           </div>
         </CameraFrame>
         <p
-          v-if="transport === 'poll' && frameStale"
+          v-if="frameStale"
           class="st-table__muted"
           role="status"
           data-testid="preview-stale-warning"
         >
-          <UiBadge tone="late">Frame beku</UiBadge>
-          <span>Frame terakhir {{ frameAgeLabel }} lalu - koneksi mungkin beku.</span>
+          <UiBadge tone="late">{{
+            statusSignalLost
+              ? 'Status kamera terputus'
+              : frameAgeLabel
+                ? 'Frame beku'
+                : 'Belum ada frame baru'
+          }}</UiBadge>
+          <span v-if="statusSignalLost">Tampilan ini belum terverifikasi langsung.</span>
+          <span v-else-if="frameAgeLabel"
+            >Frame terakhir {{ frameAgeLabel }} lalu. Menunggu video.</span
+          >
+          <span v-else>Menunggu frame kamera. Tampilan ini belum langsung.</span>
         </p>
         <figcaption>Halaman pratinjau ini tidak menyimpan video.</figcaption>
       </figure>
@@ -938,3 +1045,9 @@ onBeforeUnmount(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.camera-preview-view__stale-frame {
+  opacity: 0.4;
+}
+</style>

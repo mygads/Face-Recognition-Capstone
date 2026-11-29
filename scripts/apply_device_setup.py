@@ -4,8 +4,11 @@ import argparse
 import ipaddress
 import json
 import os
+import stat
 import sys
+import tempfile
 import uuid
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -80,32 +83,195 @@ def _read_bundle(path: Path) -> dict[str, Any]:
     return value
 
 
-def _write_token(path: Path, token: str, *, replace: bool) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        current = path.read_text(encoding="ascii").strip()
-        if current == token:
-            return
+def _read_if_present(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _token_update(path: Path, token: str, *, replace: bool) -> bytes | None:
+    current = _read_if_present(path)
+    if current is not None:
+        if current.decode("ascii").strip() == token:
+            return None
         if not replace:
             raise FileExistsError(
                 "A different token file already exists. Confirm replacement "
                 "before retrying."
             )
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    descriptor = os.open(path, flags, 0o600)
-    with os.fdopen(descriptor, "w", encoding="ascii", newline="\n") as token_file:
-        token_file.write(token + "\n")
-    if os.name != "nt":
-        path.chmod(0o600)
+    return (token + "\n").encode("ascii")
 
 
-def _configure(
-    bundle: dict[str, Any], config_path: Path, token_path: Path, state_dir: Path
+def _stage_file(path: Path, data: bytes, *, mode: int | None = None) -> Path:
+    """Write a complete copy on the same volume as its target."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    staged = Path(name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            if mode is not None:
+                os.chmod(staged, mode)
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        with suppress(OSError):
+            staged.unlink()
+        raise
+    return staged
+
+
+def _apply_files(
+    config_path: Path,
+    config_bytes: bytes,
+    previous_config: bytes | None,
+    token_path: Path,
+    token_bytes: bytes | None,
 ) -> None:
+    """Stage all writes before changing live files; promote the token last."""
+    staged: list[Path] = []
+
+    def stage(path: Path, data: bytes, *, mode: int | None = None) -> Path:
+        file = _stage_file(path, data, mode=mode)
+        staged.append(file)
+        return file
+
+    try:
+        config_mode = (
+            stat.S_IMODE(config_path.stat().st_mode)
+            if previous_config is not None and os.name != "nt"
+            else None
+        )
+        new_config = (
+            stage(config_path, config_bytes, mode=config_mode)
+            if config_bytes != previous_config
+            else None
+        )
+        new_token = stage(token_path, token_bytes) if token_bytes is not None else None
+        backup = (
+            stage(config_path, previous_config, mode=config_mode)
+            if new_config is not None
+            and new_token is not None
+            and previous_config is not None
+            else None
+        )
+        if new_config is not None:
+            os.replace(new_config, config_path)
+        if new_token is not None:
+            try:
+                os.replace(new_token, token_path)
+            except OSError:
+                try:
+                    if backup is not None:
+                        os.replace(backup, config_path)
+                    elif new_config is not None:
+                        config_path.unlink()
+                except OSError as rollback_error:
+                    if backup is not None:
+                        staged.remove(backup)
+                        recovery = f" Previous config retained at {backup}."
+                    else:
+                        recovery = " Remove the new config before retrying."
+                    raise OSError(
+                        f"Could not restore config after token update failed.{recovery}"
+                    ) from rollback_error
+                raise
+    finally:
+        for file in staged:
+            with suppress(OSError):
+                file.unlink()
+
+
+def _existing_config(data: bytes | None) -> dict[str, Any]:
+    if data is None:
+        return {}
+    try:
+        parsed = yaml.safe_load(data)
+    except yaml.YAMLError as exc:
+        raise ValueError("The existing edge-agent config could not be read.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("The existing edge-agent config is invalid.")
+    return parsed
+
+
+def _bound_device(config: dict[str, Any]) -> str | None:
+    configured = config.get("device_id")
+    if configured in (None, ""):
+        return None
+    try:
+        return str(uuid.UUID(str(configured)))
+    except ValueError as exc:
+        raise ValueError("The existing device UUID is invalid.") from exc
+
+
+def _configured_outbox(config: dict[str, Any], config_path: Path) -> Path:
+    runtime = config.get("runtime", {})
+    if runtime is None:
+        runtime = {}
+    if not isinstance(runtime, dict):
+        raise ValueError("The existing runtime config is invalid.")
+    path = runtime.get("outbox_path")
+    if path in (None, ""):
+        path = "data/camera-queue/edge-events.sqlite3"
+    if not isinstance(path, str):
+        raise ValueError("The existing runtime.outbox_path is invalid.")
+    return config_path.parent / Path(path).expanduser()
+
+
+def _outbox_exists(path: Path) -> bool:
+    """Check without reading, opening, or mutating an old database."""
+    try:
+        candidates = {path, path.resolve()}
+    except RuntimeError as exc:
+        raise ValueError("The existing outbox path cannot be resolved.") from exc
+    for candidate in candidates:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                Path(f"{candidate}{suffix}").lstat()
+            except FileNotFoundError:
+                continue
+            return True
+    return False
+
+
+def _setup_outbox(
+    bundle: dict[str, Any],
+    current: dict[str, Any],
+    config_path: Path,
+    state_dir: Path,
+) -> tuple[Path, bool]:
+    expected = state_dir / "edge-events.sqlite3"
+    previous = _configured_outbox(current, config_path)
+    same_binding = (
+        _bound_device(current) == bundle["device_id"]
+        and current.get("mode", "AI_EDGE") == bundle["deployment_profile"]
+    )
+    if same_binding:
+        # A same-device setup/rotation must not orphan a configured custom queue.
+        try:
+            return previous.resolve(), True
+        except RuntimeError as exc:
+            raise ValueError("The existing outbox path cannot be resolved.") from exc
+    if _outbox_exists(previous) or _outbox_exists(expected):
+        raise ValueError(
+            "Cannot bind this device while an existing event outbox or SQLite sidecar "
+            "is present. Stop the old agent, reconcile unsent events with its old "
+            "credentials, then archive the old state or use a separate installation. "
+            "Do not delete or copy the old outbox into the new device state."
+        )
+    return expected.resolve(), False
+
+
+def _build_config(
+    bundle: dict[str, Any],
+    current: dict[str, Any],
+    same_binding: bool,
+    token_path: Path,
+    outbox_path: Path,
+) -> bytes:
     profile = bundle["deployment_profile"]
     template_path = CONFIG_TEMPLATES[profile]
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    state_dir.mkdir(parents=True, exist_ok=True)
     try:
         config = yaml.safe_load(template_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -121,10 +287,15 @@ def _configure(
     api["base_url"] = bundle["core_api_url"]
     api["token_file"] = str(token_path.resolve())
     runtime = config.setdefault("runtime", {})
-    runtime["outbox_path"] = str((state_dir / "edge-events.sqlite3").resolve())
+    runtime["outbox_path"] = str(outbox_path)
 
     camera = config.setdefault("camera", {})
     camera["backend"] = "auto" if os.name == "nt" else "v4l2"
+    if same_binding:
+        current_camera = current.get("camera", {})
+        if not isinstance(current_camera, dict):
+            raise ValueError("The existing camera config is invalid.")
+        camera.update(current_camera)
 
     if profile == "AI_EDGE":
         models = config.setdefault("models", {})
@@ -150,11 +321,8 @@ def _configure(
         central_ai = config.setdefault("central_ai", {})
         central_ai["base_url"] = bundle["central_ai_url"]
         central_ai["token_file"] = str(token_path.resolve())
-        runtime["outbox_path"] = str((state_dir / "edge-events.sqlite3").resolve())
 
-    config_path.write_text(
-        yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8"
-    )
+    return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
 def main() -> int:
@@ -178,16 +346,25 @@ def main() -> int:
             raise ValueError(
                 f"{profile} setup expects config file {expected_config_name}."
             )
-        _write_token(
-            args.token_file.expanduser().resolve(),
-            bundle["token"],
-            replace=args.replace_token,
+        config_path = args.config.expanduser().resolve()
+        token_path = args.token_file.expanduser().resolve()
+        state_dir = args.state_dir.expanduser().resolve()
+        if config_path == token_path:
+            raise ValueError("Config and token must use different files.")
+        previous_config = _read_if_present(config_path)
+        current = _existing_config(previous_config)
+        outbox_path, same_binding = _setup_outbox(
+            bundle, current, config_path, state_dir
         )
-        _configure(
-            bundle,
-            args.config.expanduser().resolve(),
-            args.token_file.expanduser().resolve(),
-            args.state_dir.expanduser().resolve(),
+        config_bytes = _build_config(
+            bundle, current, same_binding, token_path, outbox_path
+        )
+        token_bytes = _token_update(
+            token_path, bundle["token"], replace=args.replace_token
+        )
+        state_dir.mkdir(parents=True, exist_ok=True)
+        _apply_files(
+            config_path, config_bytes, previous_config, token_path, token_bytes
         )
     except (FileExistsError, OSError, ValueError) as exc:
         print(f"Device setup failed: {exc}", file=sys.stderr)

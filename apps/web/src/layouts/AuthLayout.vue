@@ -1,8 +1,12 @@
+<script setup lang="ts">
+const schoolLogoUrl = '/logo-sekolah.png'
+</script>
+
 <template>
   <main class="auth-layout" data-testid="auth-layout">
     <div class="auth-panel">
       <header class="auth-brand">
-        <img src="/logo-sekolah.png" alt="" width="60" height="60" />
+        <img :src="schoolLogoUrl" alt="" width="60" height="60" />
         <div>
           <p class="auth-brand__name">Presensi Praktikum</p>
           <p class="auth-brand__school">SMA Taruna Nusantara Kampus Cimahi</p>

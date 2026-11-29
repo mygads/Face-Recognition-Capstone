@@ -103,10 +103,12 @@ sequenceDiagram
   participant API as Core API
   participant DB as PostgreSQL
   Op->>Web: Pilih siswa + capture 3-10 frame
-  Web->>API: POST /enrollments/captures (bytes di memori)
-  API->>API: YuNet detect lokal + SFace embed lokal + quality gate + anti multi-wajah
-  API->>API: Cek mirip siswa lain (warning 0,85)
-  API->>DB: Simpan max 5 template terenkripsi + model name-version
+  Web->>API: POST /enrollments/captures/review (tanpa simpan)
+  API->>API: Validasi kualitas dan periksa kemiripan
+  API-->>Web: Bukti review + peringatan umum
+  Op->>Web: Konfirmasi simpan secara eksplisit
+  Web->>API: POST /enrollments/captures/confirm (bukti dan frame sama)
+  API->>DB: Validasi ulang; simpan maks 5 template terenkripsi + versi model
   Note over API: Bytes gambar dibuang setelah request; tanpa kolom image di DB
   API-->>Web: Status enrolled + audit
 ```
