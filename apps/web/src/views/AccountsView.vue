@@ -65,6 +65,9 @@ const grants = ref<{
   grantable: [],
 })
 const permissionGrantsLoadFailed = ref(false)
+const isUpdatingGrants = ref(false)
+const isSavingAccount = ref(false)
+const isLoadingAccountAccess = ref(false)
 const activeAdditionalPermissions = computed(() =>
   grants.value.extra_permissions.filter(
     (permission) => !grants.value.base_permissions.includes(permission),
@@ -130,20 +133,58 @@ function permissionDependencyOrder(permissions: string[]): string[] {
   return ordered
 }
 
-async function toggleAllOperational(permList: string[], enabled: boolean): Promise<void> {
-  const ordered = permissionDependencyOrder(permList)
-  const changes = enabled ? ordered : [...ordered].reverse()
-  for (const perm of changes) {
-    const active = grants.value.extra_permissions.includes(perm)
-    if (enabled && !active) await toggleGrant(perm, true)
-    else if (!enabled && active) await toggleGrant(perm, false)
+async function updateGrants(permissions: string[], enabled: boolean): Promise<void> {
+  const accountId = selectedDetail.value?.id
+  if (!accountId || isUpdatingGrants.value || isSavingAccount.value) return
+  isUpdatingGrants.value = true
+  detailError.value = null
+  manageMessage.value = null
+  try {
+    const ordered = permissionDependencyOrder(permissions)
+    const changes = enabled ? ordered : [...ordered].reverse()
+    for (const permission of changes) {
+      if (selectedDetail.value?.id !== accountId) return
+      const active = grants.value.extra_permissions.includes(permission)
+      if (active === enabled) continue
+      if (enabled) await grantOptionalPermission(accountId, permission)
+      else await revokeOptionalPermission(accountId, permission)
+      if (!(await refreshPermissionGrants(accountId))) return
+    }
+    if (selectedDetail.value?.id === accountId) {
+      manageMessage.value = 'Hak akses opsional diperbarui.'
+    }
+  } catch (error) {
+    if (selectedDetail.value?.id === accountId) {
+      const errorMessage = formatError(error)
+      await refreshPermissionGrants(accountId)
+      if (selectedDetail.value?.id === accountId) detailError.value = errorMessage
+    }
+  } finally {
+    isUpdatingGrants.value = false
   }
+}
+
+async function onGrantChange(event: Event, permission: string): Promise<void> {
+  const input = event.currentTarget as HTMLInputElement
+  await updateGrants([permission], input.checked)
+  // :checked does not reset a browser-edited input if the reactive value
+  // remains unchanged after a rejected request.
+  input.checked = grants.value.extra_permissions.includes(permission)
+}
+
+async function onGroupGrantChange(event: Event, permissions: string[]): Promise<void> {
+  const input = event.currentTarget as HTMLInputElement
+  await updateGrants(permissions, input.checked)
+  input.checked = allOperationalSelected(permissions)
 }
 const editName = ref('')
 const editActive = ref(true)
 const editOpeningMode = ref<'manual' | 'automatic'>('manual')
 const editRole = ref<'TEACHER' | 'LABORANT'>('TEACHER')
 const editDeactivationReason = ref('')
+const requiresDeactivationReason = computed(
+  () => !!selectedDetail.value?.is_active && !editActive.value,
+)
 const schoolClasses = ref<SchoolClass[]>([])
 const teacherAssignments = ref<
   {
@@ -195,6 +236,44 @@ async function loadLabs(): Promise<void> {
   }
 }
 
+async function refreshPermissionGrants(accountId: string): Promise<boolean> {
+  try {
+    const result = await listPermissionGrants(accountId)
+    if (selectedDetail.value?.id !== accountId) return false
+    grants.value = result
+    permissionGrantsLoadFailed.value = false
+    return true
+  } catch (error) {
+    if (selectedDetail.value?.id === accountId) {
+      permissionGrantsLoadFailed.value = true
+      detailError.value = formatError(error)
+    }
+    return false
+  }
+}
+
+async function loadAccountAccess(accountId: string, role: ManagedRole): Promise<void> {
+  assignments.value = []
+  teacherAssignments.value = []
+  grants.value = { base_permissions: [], extra_permissions: [], grantable: [] }
+  permissionGrantsLoadFailed.value = false
+  isLoadingAccountAccess.value = role !== 'ADMIN'
+  if (role === 'ADMIN') return
+  const loadAssignments =
+    role === 'LABORANT'
+      ? listLaborantAssignments(accountId).then(({ items }) => {
+          if (selectedDetail.value?.id === accountId) assignments.value = items
+        })
+      : listTeacherAssignments(accountId).then(({ items }) => {
+          if (selectedDetail.value?.id === accountId) teacherAssignments.value = items
+        })
+  try {
+    await Promise.all([loadAssignments.catch(() => undefined), refreshPermissionGrants(accountId)])
+  } finally {
+    if (selectedDetail.value?.id === accountId) isLoadingAccountAccess.value = false
+  }
+}
+
 async function selectAccount(account: Account): Promise<void> {
   if (managingId.value) return
   managingId.value = account.id
@@ -212,31 +291,7 @@ async function selectAccount(account: Account): Promise<void> {
     editOpeningMode.value =
       selectedDetail.value.opening_mode === 'automatic' ? 'automatic' : 'manual'
     editRole.value = selectedDetail.value.roles.includes('TEACHER') ? 'TEACHER' : 'LABORANT'
-    const role = managedRole(selectedDetail.value)
-    assignments.value = []
-    grants.value = { base_permissions: [], extra_permissions: [], grantable: [] }
-    teacherAssignments.value = []
-    if (role === 'LABORANT') {
-      const [assignRes, grantRes] = await Promise.all([
-        listLaborantAssignments(account.id).catch(() => ({ items: [] })),
-        listPermissionGrants(account.id).catch((error: unknown) => {
-          permissionGrantsLoadFailed.value = true
-          throw error
-        }),
-      ])
-      assignments.value = (assignRes as { items: typeof assignments.value }).items
-      grants.value = grantRes as typeof grants.value
-    } else if (role === 'TEACHER') {
-      const [teacherRes, grantRes] = await Promise.all([
-        listTeacherAssignments(account.id).catch(() => ({ items: [] })),
-        listPermissionGrants(account.id).catch((error: unknown) => {
-          permissionGrantsLoadFailed.value = true
-          throw error
-        }),
-      ])
-      teacherAssignments.value = (teacherRes as { items: typeof teacherAssignments.value }).items
-      grants.value = grantRes as typeof grants.value
-    }
+    await loadAccountAccess(account.id, managedRole(selectedDetail.value))
     editDeactivationReason.value = ''
   } catch (error) {
     detailError.value = formatError(error)
@@ -268,29 +323,45 @@ function closePasswordForm(): void {
 }
 
 async function saveAccount(): Promise<void> {
-  if (!selectedDetail.value) return
+  if (!selectedDetail.value || isSavingAccount.value || isUpdatingGrants.value) return
+  detailError.value = null
+  manageMessage.value = null
+  if (requiresDeactivationReason.value && !editDeactivationReason.value.trim()) {
+    detailError.value = 'Masukkan alasan penonaktifan sebelum menyimpan.'
+    return
+  }
+  const accountId = selectedDetail.value.id
+  isSavingAccount.value = true
   try {
     const roleForSave = managedRole(selectedDetail.value)
-    const currentRole = roleForSave === 'ADMIN' ? 'ADMIN' : roleForSave
-    selectedDetail.value = await updateStaffAccount(selectedDetail.value.id, {
+    const updated = await updateStaffAccount(accountId, {
       full_name: editName.value.trim() || undefined,
       is_active: editActive.value,
       opening_mode: roleForSave === 'TEACHER' ? editOpeningMode.value : undefined,
-      role: roleForSave === 'ADMIN' || editRole.value === currentRole ? undefined : editRole.value,
-      deactivation_reason:
-        editActive.value || !editDeactivationReason.value.trim()
-          ? undefined
-          : editDeactivationReason.value.trim(),
+      role: roleForSave === 'ADMIN' || editRole.value === roleForSave ? undefined : editRole.value,
+      deactivation_reason: requiresDeactivationReason.value
+        ? editDeactivationReason.value.trim()
+        : undefined,
     })
+    if (selectedDetail.value?.id !== accountId) return
+    selectedDetail.value = updated
+    const role = managedRole(updated)
+    if (role !== roleForSave) {
+      editOpeningMode.value = updated.opening_mode === 'automatic' ? 'automatic' : 'manual'
+      await loadAccountAccess(updated.id, role)
+    }
+    if (selectedDetail.value?.id !== accountId) return
     manageMessage.value =
-      roleForSave === 'TEACHER'
+      role === 'TEACHER'
         ? 'Akun guru diperbarui: aktif/nonaktif, nama, penugasan kelas, dan mode pembukaan sesi.'
-        : roleForSave === 'LABORANT'
+        : role === 'LABORANT'
           ? 'Akun laboran diperbarui: aktif/nonaktif, nama, penugasan lab, dan izin tambahan.'
           : 'Akun admin diperbarui: aktif/nonaktif dan nama.'
     void loadAccounts()
   } catch (error) {
-    detailError.value = formatError(error)
+    if (selectedDetail.value?.id === accountId) detailError.value = formatError(error)
+  } finally {
+    isSavingAccount.value = false
   }
 }
 
@@ -318,26 +389,6 @@ async function doSetPassword(): Promise<void> {
     setPasswordError.value = formatError(error)
   } finally {
     isSettingPassword.value = false
-  }
-}
-
-async function toggleGrant(permission: string, enabled: boolean): Promise<void> {
-  if (!selectedDetail.value) return
-  detailError.value = null
-  try {
-    if (enabled) await grantOptionalPermission(selectedDetail.value.id, permission)
-    else await revokeOptionalPermission(selectedDetail.value.id, permission)
-    try {
-      const g = await listPermissionGrants(selectedDetail.value.id)
-      grants.value = g
-      permissionGrantsLoadFailed.value = false
-      manageMessage.value = 'Hak akses opsional diperbarui.'
-    } catch (error) {
-      permissionGrantsLoadFailed.value = true
-      throw error
-    }
-  } catch (error) {
-    detailError.value = formatError(error)
   }
 }
 
@@ -638,6 +689,9 @@ function closeCreate(): void {
           Hak akses belum berhasil dimuat. Bagian izin disembunyikan agar akses bawaan tidak
           ditampilkan secara keliru.
         </p>
+        <p v-if="isLoadingAccountAccess" class="accounts-view__hint" role="status">
+          Memuat hak akses dan penugasan…
+        </p>
         <p v-if="manageMessage" class="master-data__success" role="status">{{ manageMessage }}</p>
         <section class="accounts-view__section" aria-labelledby="account-settings-heading">
           <div class="accounts-view__summary" aria-label="Status akun">
@@ -664,10 +718,11 @@ function closeCreate(): void {
                 <option :value="false">Nonaktif</option>
               </select>
             </label>
-            <label v-if="!editActive">
+            <label v-if="requiresDeactivationReason">
               Alasan penonaktifan (wajib dicatat audit)
               <UiInput
                 v-model="editDeactivationReason"
+                required
                 maxlength="500"
                 placeholder="mis. mutasi / masa tugas selesai"
               />
@@ -694,7 +749,13 @@ function closeCreate(): void {
               Mode otomatis hanya berlaku untuk jadwal milik guru ini.
             </p>
             <div class="master-data__form-actions">
-              <UiButton variant="primary" type="submit">Simpan perubahan</UiButton>
+              <UiButton
+                variant="primary"
+                type="submit"
+                :disabled="isSavingAccount || isUpdatingGrants"
+              >
+                {{ isSavingAccount ? 'Menyimpan…' : 'Simpan perubahan' }}
+              </UiButton>
             </div>
           </form>
         </section>
@@ -830,7 +891,8 @@ function closeCreate(): void {
         <template
           v-if="
             (isLaborantAccount(selectedDetail) || isTeacherAccount(selectedDetail)) &&
-            !permissionGrantsLoadFailed
+            !permissionGrantsLoadFailed &&
+            !isLoadingAccountAccess
           "
         >
           <section class="accounts-view__section" aria-labelledby="account-permissions-heading">
@@ -869,10 +931,8 @@ function closeCreate(): void {
                     <input
                       type="checkbox"
                       :checked="allOperationalSelected(group.perms)"
-                      @change="
-                        (e) =>
-                          toggleAllOperational(group.perms, (e.target as HTMLInputElement).checked)
-                      "
+                      :disabled="isUpdatingGrants || isSavingAccount"
+                      @change="onGroupGrantChange($event, group.perms)"
                     />
                     Pilih semua
                   </label>
@@ -887,7 +947,8 @@ function closeCreate(): void {
                       <input
                         type="checkbox"
                         :checked="grants.extra_permissions.includes(perm)"
-                        @change="(e) => toggleGrant(perm, (e.target as HTMLInputElement).checked)"
+                        :disabled="isUpdatingGrants || isSavingAccount"
+                        @change="onGrantChange($event, perm)"
                       />
                       <span>{{ PERMISSION_META[perm]?.label ?? perm }}</span>
                     </label>

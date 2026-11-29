@@ -46,11 +46,15 @@ const note = (id: string, text: string) => ({
   created_at: '2026-11-01T12:45:00Z',
 })
 
-const trigger = (subject: string) => ({
-  status: 'late',
+const trigger = (
+  subject: string,
+  status: 'late' | 'absent' = 'late',
+  openedAt = '2026-11-01T12:45:00Z',
+) => ({
+  status,
   session_id: subject,
   subject,
-  session_opened_at: '2026-11-01T12:45:00Z',
+  session_opened_at: openedAt,
   laboratory_name: 'Lab Uji',
   source: 'manual',
 })
@@ -105,11 +109,13 @@ describe('EWS detail isolation', () => {
 
   it('clears old notes immediately and distinguishes failure from an empty result', async () => {
     api.listEwsFollowUps.mockResolvedValueOnce([note('a1', 'Catatan Alfa')])
-    api.listAttendanceReportRows.mockResolvedValueOnce({ items: [trigger('Sesi Alfa')] })
     const betaNotes = deferred<unknown>()
     const betaSessions = deferred<unknown>()
     api.listEwsFollowUps.mockReturnValueOnce(betaNotes.promise)
-    api.listAttendanceReportRows.mockReturnValueOnce(betaSessions.promise)
+    api.listAttendanceReportRows.mockImplementation(({ student_id, status }) => {
+      if (student_id === 'b') return betaSessions.promise
+      return Promise.resolve({ items: status === 'late' ? [trigger('Sesi Alfa')] : [] })
+    })
     const wrapper = mountFor(['ews_read', 'reports_read'])
     await flushPromises()
     await openRow(wrapper, 0)
@@ -138,9 +144,9 @@ describe('EWS detail isolation', () => {
     api.listEwsFollowUps
       .mockReturnValueOnce(alphaNotes.promise)
       .mockResolvedValueOnce([note('b1', 'Catatan Beta')])
-    api.listAttendanceReportRows
-      .mockReturnValueOnce(alphaSessions.promise)
-      .mockRejectedValueOnce(new Error('Rincian Beta gagal'))
+    api.listAttendanceReportRows.mockImplementation(({ student_id }) =>
+      student_id === 'a' ? alphaSessions.promise : Promise.reject(new Error('Rincian Beta gagal')),
+    )
     const wrapper = mountFor(['ews_read', 'reports_read'])
     await flushPromises()
     await openRow(wrapper, 0)
@@ -179,5 +185,41 @@ describe('EWS detail isolation', () => {
     expect(api.listEwsFollowUps.mock.calls.map(([id]) => id)).toEqual(['a', 'b'])
     expect(wrapper.get('[data-testid="ews-detail"]').text()).not.toContain('tersimpan')
     wrapper.unmount()
+  })
+
+  it('filters before pagination, merges the five newest triggers, and uses Jakarta dates', async () => {
+    vi.setSystemTime(new Date('2026-11-15T18:00:00Z'))
+    try {
+      api.listAttendanceReportRows.mockImplementation(({ status }) =>
+        Promise.resolve({
+          items: (status === 'absent' ? [12, 10, 8, 6, 4] : [13, 11, 9, 7, 5]).map((day) =>
+            trigger(`Sesi ${day}`, status, `2026-11-${String(day).padStart(2, '0')}T00:00:00Z`),
+          ),
+        }),
+      )
+      const wrapper = mountFor(['ews_read', 'reports_read'])
+      await flushPromises()
+      await openRow(wrapper, 0)
+      await flushPromises()
+      const query = {
+        student_id: 'a',
+        starts_on: '2026-10-17',
+        ends_on: '2026-11-16',
+        timezone_name: 'Asia/Jakarta',
+        limit: 5,
+      }
+      expect(api.listAttendanceReportRows.mock.calls).toEqual([
+        [{ ...query, status: 'absent' }],
+        [{ ...query, status: 'late' }],
+      ])
+      expect(
+        wrapper.findAll('.st-ewslist__item .st-listrow__title').map((row) => row.text()),
+      ).toEqual(['Sesi 13', 'Sesi 12', 'Sesi 11', 'Sesi 10', 'Sesi 9'])
+      expect(wrapper.text()).toContain('≥ 3 sesi')
+      expect(wrapper.text()).toContain('≥ 20%')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

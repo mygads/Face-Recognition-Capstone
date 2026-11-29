@@ -150,6 +150,27 @@ describe('sessions view', () => {
     expect(api.openAttendanceSession).toHaveBeenCalledWith('schedule-1', 20)
   })
 
+  it('memuat toleransi terbaru saat membuka dialog, tanpa memakai fallback lama jika gagal', async () => {
+    const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+    await flushPromises()
+    api.getSessionOpeningPolicy.mockRejectedValueOnce(new Error('Network'))
+    await wrapper.get('[data-testid="open-session-schedule-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Kebijakan Presensi belum dapat dimuat')
+    expect(wrapper.find('[data-testid="confirm-open-session"]').exists()).toBe(false)
+    expect(api.openAttendanceSession).not.toHaveBeenCalled()
+
+    api.getSessionOpeningPolicy.mockResolvedValueOnce({ default_grace_period_minutes: 7 })
+    api.openAttendanceSession.mockResolvedValueOnce({ ...overrideSession, status: 'active' })
+    await wrapper.get('[data-testid="open-session-schedule-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('toleransi 7 menit')
+    await wrapper.get('[data-testid="confirm-open-session"]').trigger('click')
+    await flushPromises()
+    expect(api.openAttendanceSession).toHaveBeenCalledWith('schedule-1', 7)
+    wrapper.unmount()
+  })
+
   it('keeps manual open visible and marks override sessions with a badge', async () => {
     const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
     await flushPromises()
@@ -619,6 +640,11 @@ describe('session close confirmation', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('belum tercatat akan menjadi absen')
     expect(wrapper.text()).toContain('Terdapat 1 siswa belum tercatat')
+    const closeDialog = wrapper.get('[role="dialog"]').text().replace(/\s+/g, ' ')
+    expect(closeDialog).toContain('Koreksi Sesi Tertutup')
+    expect(closeDialog).toContain('Alasan wajib diisi')
+    expect(closeDialog).toContain('tidak diperlukan persetujuan admin')
+    expect(closeDialog).not.toContain('Pengajuan Koreksi Kehadiran')
     const projection = wrapper
       .get('[role="dialog"]')
       .findAll('.st-kpi')

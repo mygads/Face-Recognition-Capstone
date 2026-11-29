@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuthStore } from '../stores/auth'
@@ -119,6 +119,24 @@ describe('report filter permissions', () => {
     expect(wrapper.get('table').text()).toContain('Siswa Satu')
     expect(wrapper.get('[aria-label="Filter laporan"]').text()).not.toContain('Sesi Praktikum')
     expect(wrapper.text()).toContain('Pilihan filter mengikuti izin jadwal dan sesi')
+    expect(wrapper.find('[data-testid="ews-panel"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { roles: ['ADMIN'], permissions: [] },
+    { roles: ['LABORANT'], permissions: ['reports_read', 'ews_read'] },
+  ])('shows the EWS link when permitted: $roles', async ({ roles, permissions }) => {
+    const wrapper = mount(ReportsView, {
+      global: {
+        plugins: [staffPinia(roles, permissions)],
+        stubs: { RouterLink: RouterLinkStub },
+      },
+    })
+    await flushPromises()
+    const panel = wrapper.get('[data-testid="ews-panel"]')
+    expect(panel.getComponent(RouterLinkStub).props('to')).toBe('/app/ews')
+    expect(panel.text()).toContain('Buka Peringatan Dini')
     wrapper.unmount()
   })
 

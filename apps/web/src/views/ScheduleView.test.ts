@@ -228,8 +228,9 @@ describe('schedule view (Stitch B02-09/10)', () => {
       .find((b) => b.text() === 'Simpan jadwal')!
       .trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('Konflik Jadwal Laboratorium Terdeteksi')
-    const alt = wrapper.findAll('button').find((b) => b.text().includes('Pindah ke Lab Fisika'))
+    expect(wrapper.text()).toContain('Jadwal bertabrakan')
+    expect(wrapper.text()).toContain('Jika hanya laboratorium yang bentrok')
+    const alt = wrapper.findAll('button').find((b) => b.text().includes('Pilih Lab Fisika'))
     expect(alt?.text()).toContain('Lab Fisika')
     await alt!.trigger('click')
     expect((wrapper.vm as unknown as { form: { laboratory_id: string } }).form.laboratory_id).toBe(

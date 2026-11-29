@@ -723,7 +723,13 @@ onMounted(load)
 .dashboard__date-filter .st-input {
   width: 100%;
   min-width: 0;
-  padding-right: 44px;
+  min-height: 44px;
+  padding: 0 44px 0 14px;
+  border: 1px solid var(--st-outline-variant);
+  border-radius: var(--st-radius-sm);
+  background-color: var(--st-surface);
+  color: var(--st-text-main);
+  font: 400 var(--st-font-body) / var(--st-leading-body) var(--st-font);
 }
 .dashboard__date-filter .st-input::-webkit-calendar-picker-indicator {
   display: none;

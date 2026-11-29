@@ -53,6 +53,7 @@ function hasPermission(permission: string): boolean {
   )
 }
 const canExport = computed(() => hasPermission('reports_export'))
+const canViewEws = computed(() => hasPermission('ews_read'))
 const canLoadScheduleOptions = computed(() => hasPermission('schedule_read'))
 const canLoadSessionOptions = computed(() => hasPermission('session_view'))
 const scheduleOptionsError = ref(false)
@@ -577,6 +578,7 @@ onMounted(async () => {
     </UiCard>
 
     <UiCard
+      v-if="canViewEws"
       title="Siswa perlu perhatian"
       subtitle="Watchlist dan catatan tindak lanjut dikelola di halaman Peringatan Dini."
       data-testid="ews-panel"

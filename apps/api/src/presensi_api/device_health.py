@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 from datetime import UTC, datetime, timedelta
+from typing import Literal
+
+from sqlalchemy import ColumnElement, and_, func, not_
 
 from presensi_api.db.models import Device
 
@@ -52,3 +55,26 @@ def device_health_status(device: Device, *, now: datetime | None = None) -> str:
     if isinstance(pending, int) and pending >= queue_warning_depth():
         return "warning"
     return "online" if device.camera_status == "online" else "warning"
+
+
+def device_health_filter(
+    status: Literal["online", "offline", "warning"], *, now: datetime
+) -> ColumnElement[bool]:
+    """SQL counterpart of device_health_status, for filtered pages and counts."""
+    recent = and_(
+        Device.is_active.is_(True),
+        Device.last_seen_at.is_not(None),
+        Device.last_seen_at >= now - timedelta(seconds=heartbeat_timeout_seconds()),
+    )
+    if status == "offline":
+        return not_(recent)
+
+    camera_and_queue_ok = and_(
+        Device.camera_enabled.is_(True),
+        Device.camera_status == "online",
+        func.coalesce(Device.dead_letter_events, 0) <= 0,
+        func.coalesce(Device.pending_events, 0) < queue_warning_depth(),
+    )
+    return and_(
+        recent, camera_and_queue_ok if status == "online" else not_(camera_and_queue_ok)
+    )

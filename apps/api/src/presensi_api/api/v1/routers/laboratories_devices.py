@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
@@ -38,7 +38,11 @@ from presensi_api.db.models import (
 )
 from presensi_api.db.search import like_contains
 from presensi_api.db.session import get_db_session
-from presensi_api.device_health import device_health_status, heartbeat_timeout_seconds
+from presensi_api.device_health import (
+    device_health_filter,
+    device_health_status,
+    heartbeat_timeout_seconds,
+)
 
 router = APIRouter(tags=["laboratories", "devices"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -287,7 +291,6 @@ def list_devices(
         else:
             filters.append(Device.laboratory_id.is_(None))
     now = datetime.now(UTC)
-    cutoff = now - timedelta(seconds=heartbeat_timeout_seconds())
     if search and search.strip():
         pattern = like_contains(search)
         filters.append(
@@ -304,30 +307,8 @@ def list_devices(
         filters.append(Device.deployment_profile == deployment_profile)
     if is_active is not None:
         filters.append(Device.is_active.is_(is_active))
-    if health_status == "online":
-        filters.extend(
-            [
-                Device.is_active.is_(True),
-                Device.last_seen_at >= cutoff,
-                Device.camera_status == "online",
-            ]
-        )
-    elif health_status == "warning":
-        filters.extend(
-            [
-                Device.is_active.is_(True),
-                Device.last_seen_at >= cutoff,
-                Device.camera_status != "online",
-            ]
-        )
-    elif health_status == "offline":
-        filters.append(
-            or_(
-                Device.is_active.is_(False),
-                Device.last_seen_at.is_(None),
-                Device.last_seen_at < cutoff,
-            )
-        )
+    if health_status is not None:
+        filters.append(device_health_filter(health_status, now=now))
     if filters:
         query = query.where(*filters)
         count_query = count_query.where(*filters)

@@ -860,10 +860,11 @@ function goToPage(nextPage: number): void {
         {{ formError }}
       </p>
       <div v-if="isConflictError" class="st-alert st-alert--error" role="alert">
-        <strong>Konflik Jadwal Laboratorium Terdeteksi</strong><br />
+        <strong>Jadwal bertabrakan</strong><br />
         {{ formError }}<br />
+        Pilih waktu lain jika kelas atau guru sudah memiliki jadwal.
         <span v-if="conflictAlternatives.length">
-          Silakan pilih waktu lain atau
+          Jika hanya laboratorium yang bentrok, coba pilih lab lain:
           <button
             v-for="alt in conflictAlternatives"
             :key="alt.id"
@@ -871,7 +872,7 @@ function goToPage(nextPage: number): void {
             class="st-link"
             @click="applyAltLab(alt.id)"
           >
-            Pindah ke {{ alt.name }}
+            Pilih {{ alt.name }}
           </button>
         </span>
       </div>

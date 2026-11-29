@@ -171,18 +171,12 @@ test('login failure shows a safe message and stays on the login page', async ({ 
   expect(sensitiveValueWasLogged).toBe(false)
 })
 
-test('authenticated shell responds to theme and mobile navigation controls', async ({ page }) => {
+test('authenticated shell responds to mobile navigation controls', async ({ page }) => {
   await stubSuccessfulLogin(page)
   await submitTestLogin(page)
 
   await expect(page.getByRole('navigation', { name: 'Navigasi utama' })).toBeVisible()
-  const themeToggle = page.getByTestId('theme-toggle')
-  const currentTheme = await page.locator('html').getAttribute('data-theme')
-  await themeToggle.click()
-  await expect(page.locator('html')).toHaveAttribute(
-    'data-theme',
-    currentTheme === 'dark' ? 'light' : 'dark',
-  )
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
 
   await page.setViewportSize({ width: 768, height: 900 })
   await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
@@ -192,6 +186,35 @@ test('authenticated shell responds to theme and mobile navigation controls', asy
     'aria-expanded',
     'false',
   )
+})
+
+test('app stays light with dark system and saved preferences, without a heading toggle', async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await page.addInitScript(() => localStorage.setItem('presensi.theme', 'dark'))
+  await stubSuccessfulLogin(page, 'ADMIN')
+  await submitTestLogin(page)
+
+  const header = page.locator('.app-topbar')
+  const card = page.getByTestId('dashboard-attendance-summary')
+  const date = page.getByLabel('Filter tanggal')
+  const select = page.getByLabel('Filter laboratorium')
+  await expect(header).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(card).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(date).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(date).toHaveCSS('height', '44px')
+  await expect(select).toHaveCSS('height', '44px')
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
+  await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark')
+  expect(await page.locator('html').evaluate((html) => getComputedStyle(html).colorScheme)).toMatch(
+    /light/,
+  )
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.reload()
+  await expect(header).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await expect(page.getByTestId('theme-toggle')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Keluar dari aplikasi' })).toBeVisible()
 })
 
 test('local icon font and keyboard navigation work on a narrow screen without a CDN', async ({
@@ -244,9 +267,30 @@ test('local icon font and keyboard navigation work on a narrow screen without a 
   await toggle.press('Enter')
   await expect(page.locator('#app-sidebar')).toHaveJSProperty('inert', false)
   await expect(page.locator('.app-sidebar__brand')).toBeFocused()
+  await expect(page.getByRole('dialog', { name: 'Menu navigasi' })).toBeVisible()
+  await expect(page.locator('.app-shell__workspace')).toHaveJSProperty('inert', true)
+  // Reverse from the first link to the last; then forward should wrap again.
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByRole('link', { name: 'Peringatan Dini' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(page.locator('.app-sidebar__brand')).toBeFocused()
+  for (let index = 0; index < 12; index += 1) {
+    await page.keyboard.press('Tab')
+    expect(
+      await page
+        .locator('#app-sidebar')
+        .evaluate((drawer) => drawer.contains(document.activeElement)),
+    ).toBe(true)
+  }
   await page.keyboard.press('Escape')
   await expect(page.locator('#app-sidebar')).toHaveJSProperty('inert', true)
+  await expect(page.locator('.app-shell__workspace')).toHaveJSProperty('inert', false)
   await expect(toggle).toBeFocused()
+
+  await toggle.press('Enter')
+  await page.getByTestId('reports-link').press('Enter')
+  await expect(page).toHaveURL(/\/app\/reports$/)
+  await expect(page.locator('#main-content')).toBeFocused()
 })
 
 test('collapsed admin navigation can expand and retains meaningful breadcrumbs', async ({

@@ -11,9 +11,9 @@ body {
 
 /* Sidebar — navy gelap + aksen emas mengikuti header Figma UI CAPSTONE. */
 .app-sidebar {
-  background: var(--st-primary-container);
+  background: var(--st-sidebar-surface);
   color: #e2e8f0;
-  border-right: 1px solid var(--st-primary);
+  border-right: 1px solid var(--st-sidebar-divider);
 }
 .app-sidebar__brand {
   border-bottom: 1px solid var(--st-border);
@@ -79,7 +79,7 @@ body {
   color: #ffffff;
 }
 .app-sidebar__link--active {
-  background: var(--st-secondary);
+  background: var(--st-sidebar-active);
   color: #ffffff;
   font-weight: 700;
   box-shadow: inset 3px 0 0 var(--st-gold);
@@ -122,8 +122,7 @@ body {
   font-weight: 700;
   text-decoration: none;
 }
-.app-topbar__icon-button,
-.app-topbar__theme-button {
+.app-topbar__icon-button {
   border: 1px solid var(--st-outline-variant);
   border-radius: var(--st-radius-sm);
   background: var(--st-surface);
@@ -241,8 +240,7 @@ textarea:focus {
   font: inherit;
 }
 
-/* Remap variabel Gentelella -> Stitch (mode terang). Shell dimuat sesudah
-   style.scss sehingga blok :root ini menang. Mode gelap tidak diubah. */
+/* Remap variabel Gentelella -> Stitch. Shell dimuat sesudah style.scss. */
 :root {
   --sidebar-bg: #102a43;
   --sidebar-hover: #1b4965;
@@ -285,7 +283,7 @@ textarea:focus {
 .button--primary {
   background: var(--st-primary-container);
   border-color: var(--st-gold);
-  color: #fff;
+  color: var(--st-on-primary);
 }
 .button--primary:hover {
   background: var(--st-primary);
@@ -303,7 +301,7 @@ textarea:focus {
 .button--danger {
   background: var(--st-danger);
   border-color: var(--st-danger);
-  color: #fff;
+  color: var(--st-on-danger);
 }
 .button--text {
   color: var(--st-primary-container);
@@ -484,7 +482,7 @@ textarea:focus {
   outline-offset: -2px;
 }
 .app-sidebar__link--active {
-  background: var(--st-secondary);
+  background: var(--st-sidebar-active);
   color: #ffffff;
   box-shadow: inset 3px 0 0 var(--st-gold);
 }
@@ -1112,7 +1110,7 @@ button.st-btn,
   font: inherit;
   font-size: 0.82rem;
   font-weight: 600;
-  color: var(--st-text-muted);
+  color: var(--st-on-surface-variant);
   cursor: pointer;
   min-height: 36px;
 }
@@ -1738,19 +1736,6 @@ form.accounts-view__pin-form {
   display: inline-flex;
   text-decoration: none;
   flex: 0 0 auto;
-}
-.app-topbar__theme-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  min-height: 40px;
-  padding: 0;
-  flex: 0 0 auto;
-}
-.app-topbar__theme-button .st-material-icon {
-  font-size: 20px;
 }
 .app-topbar__logout {
   display: inline-flex;

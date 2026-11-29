@@ -501,6 +501,138 @@ describe('master data view (Stitch B02)', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['/app/master-data/students', /Tambah Siswa/],
+    ['/app/master-data/classes', /Tambah Kelas/],
+    ['/app/master-data/laboratories', /Tambah Laboratorium/],
+  ])('menjelaskan status aktif pada formulir buat data baru di %s', async (path, name) => {
+    const { wrapper } = await mountAt(path)
+    await wrapper
+      .findAll('button')
+      .find((button) => name.test(button.text()))!
+      .trigger('click')
+    const form = wrapper.get('[role="dialog"]')
+    expect(form.find('input[name="is_active"]').exists()).toBe(false)
+    expect(form.text()).toContain('Data baru dibuat dengan status Aktif')
+    expect(form.text()).toContain('Ubah status melalui menu Edit')
+    wrapper.unmount()
+  })
+
+  it('menerapkan respons pembaruan laboratorium langsung pada detail yang sedang dibuka', async () => {
+    api.updateLaboratory.mockResolvedValueOnce({
+      ...lab,
+      name: 'Lab Kimia Diperbarui',
+      location: 'Gedung B',
+      is_active: false,
+    })
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Edit Identitas Lab')!
+      .trigger('click')
+    await wrapper.get('[role="dialog"] input[name="name"]').setValue('Lab Kimia Diperbarui')
+    await wrapper.get('[role="dialog"] input[name="location"]').setValue('Gedung B')
+    await wrapper.get('[role="dialog"] input[name="is_active"][value="false"]').setValue(true)
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Simpan')!
+      .trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Detail Lab Kimia Diperbarui')
+    expect(wrapper.text()).toContain('Gedung B')
+    expect(wrapper.text()).not.toContain('Aktif & Siap Digunakan')
+    expect(api.updateLaboratory).toHaveBeenCalledWith('lab-1', {
+      code: lab.code,
+      name: 'Lab Kimia Diperbarui',
+      location: 'Gedung B',
+      is_active: false,
+    })
+    wrapper.unmount()
+  })
+
+  it('tidak membawa pencarian siswa ke kelas ketika navigasi berasal dari menu atau browser', async () => {
+    const { router, wrapper } = await mountAt('/app/master-data/students')
+    await wrapper.get('input[aria-label="Cari siswa"]').setValue('S-001')
+    await wrapper.get('form[role="search"]').trigger('submit.prevent')
+    await flushPromises()
+    expect(api.listStudents).toHaveBeenLastCalledWith(expect.objectContaining({ search: 'S-001' }))
+
+    await router.push('/app/master-data/classes')
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('input[aria-label="Cari kelas"]').element.value).toBe('')
+    expect(api.listClasses.mock.calls.find(([request]) => request.limit === 10)?.[0]).toEqual(
+      expect.objectContaining({ search: undefined, is_active: undefined }),
+    )
+    expect(wrapper.get('table').text()).toContain(kelas.name)
+    wrapper.unmount()
+  })
+
+  it('menormalkan halaman yang hilang saat baris terakhirnya dihapus', async () => {
+    const pageTwoStudent = { ...student, id: 'student-last', student_number: 'S-011' }
+    api.listStudents
+      .mockResolvedValueOnce({ items: [student], pagination: { total: 11, limit: 10, offset: 0 } })
+      .mockResolvedValueOnce({
+        items: [pageTwoStudent],
+        pagination: { total: 11, limit: 10, offset: 10 },
+      })
+      .mockResolvedValueOnce({ items: [], pagination: { total: 10, limit: 10, offset: 10 } })
+      .mockResolvedValueOnce({ items: [student], pagination: { total: 10, limit: 10, offset: 0 } })
+    const { wrapper } = await mountAt('/app/master-data/students')
+    await wrapper.get('button[aria-label="Halaman 2"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="delete-student-student-last"]').trigger('click')
+    await wrapper.get('[data-testid="confirm-delete-master-data"]').trigger('click')
+    await flushPromises()
+    expect(api.listStudents.mock.calls.map(([query]) => query.offset)).toEqual([0, 10, 10, 0])
+    expect(wrapper.get('table').text()).toContain('Synthetic Student')
+    expect(wrapper.get('table').text()).not.toContain('S-011')
+    wrapper.unmount()
+  })
+
+  it('memprioritaskan baris impor yang salah dan menyediakan semua baris melalui paginasi', async () => {
+    const imported = Array.from({ length: 9 }, (_, i) => ({
+      row_number: i + 2,
+      student_number: `PRA-${i}`,
+      full_name: 'Siswa Sintetis',
+      class_code: 'KELAS-1',
+      valid: i !== 8,
+      errors: i === 8 ? ['Kelas tidak ditemukan.'] : [],
+    }))
+    api.previewStudentImport.mockResolvedValueOnce({
+      total_rows: 9,
+      valid_rows: 8,
+      invalid_rows: 1,
+      can_commit: false,
+      rows: imported,
+    })
+    const { wrapper } = await mountAt('/app/master-data/students')
+    await wrapper.get('[data-testid="import-students-button"]').trigger('click')
+    const file = new File(['data sintetis'], 'test.csv', { type: 'text/csv' })
+    const input = wrapper.get<HTMLInputElement>('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
+    await input.trigger('change')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Validasi Format')!
+      .trigger('click')
+    await flushPromises()
+    const preview = wrapper.get('[aria-label="Pratinjau impor siswa"]')
+    expect(preview.get('tbody tr').text()).toContain('PRA-8')
+    expect(preview.get('tbody tr').text()).toContain('Kelas tidak ditemukan.')
+    expect(preview.findAll('tbody tr')).toHaveLength(8)
+    await wrapper
+      .get('[aria-label="Navigasi halaman baris pratinjau impor"] button[aria-label="Halaman 2"]')
+      .trigger('click')
+    expect(preview.get('tbody tr').text()).toContain('PRA-7')
+    expect(
+      wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Konfirmasi Impor')
+        ?.attributes('disabled'),
+    ).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('guru tidak melihat form relasi kelas-lab', async () => {
     const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1', 'TEACHER')
     expect(wrapper.text()).toContain('Kelas yang Dilayani')

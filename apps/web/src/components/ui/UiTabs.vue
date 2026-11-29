@@ -37,7 +37,7 @@ defineEmits<{ (e: 'update:modelValue', v: string): void }>()
   padding: 10px 14px;
   font-size: 0.86rem;
   font-weight: 600;
-  color: var(--st-text-muted);
+  color: var(--st-on-surface-variant);
   cursor: pointer;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;

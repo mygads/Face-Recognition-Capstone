@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from uuid import UUID
 
@@ -394,6 +395,72 @@ def test_master_data_rejects_empty_patch_and_unknown_resources(
         detail["field"] == "body.student_number"
         for detail in invalid_student.json()["error"]["details"]
     )
+
+
+def test_device_health_filters_match_response_badges(
+    api_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("PRESENSI_DEVICE_QUEUE_WARNING_DEPTH", "7")
+    now = datetime.now(UTC)
+    devices = {
+        "online": ({"pending_events": 6, "dead_letter_events": 0}, "online"),
+        "online without queue telemetry": ({}, "online"),
+        "paused": ({"camera_enabled": False}, "warning"),
+        "backlog at threshold": ({"pending_events": 7}, "warning"),
+        "dead letter": ({"dead_letter_events": 1}, "warning"),
+        "camera error": ({"camera_status": "error"}, "warning"),
+        "inactive": ({"is_active": False}, "offline"),
+        "no heartbeat": ({"last_seen_at": None}, "offline"),
+        "stale heartbeat": (
+            {"last_seen_at": now - timedelta(minutes=2), "pending_events": 7},
+            "offline",
+        ),
+    }
+    with api_database.begin() as session:
+        lab = Laboratory(code="UAT-LAB", name="Synthetic Laboratorium")
+        other_lab = Laboratory(code="OUTSIDE", name="Second Laboratorium")
+        session.add_all([lab, other_lab])
+        session.flush()
+        lab_id = lab.id
+        for name, (overrides, _) in devices.items():
+            fields: dict[str, object] = {"last_seen_at": now, "camera_status": "online"}
+            fields.update(overrides)
+            session.add(
+                Device(laboratory_id=lab_id, name=name, device_type="edge_pc", **fields)
+            )
+        session.add(
+            Device(
+                laboratory_id=other_lab.id,
+                name="outside lab",
+                device_type="edge_pc",
+                last_seen_at=now,
+                camera_status="online",
+                camera_enabled=False,
+            )
+        )
+    list_url = f"/api/v1/devices?laboratory_id={lab_id}"
+    response = request("GET", list_url)
+    assert response.status_code == 200
+    expected = {name: status for name, (_, status) in devices.items()}
+    assert {
+        device["name"]: device["health_status"] for device in response.json()["items"]
+    } == expected
+
+    for status in ("online", "warning", "offline"):
+        response = request("GET", f"{list_url}&health_status={status}")
+        assert response.status_code == 200
+        data = response.json()
+        assert {
+            device["name"]: device["health_status"] for device in data["items"]
+        } == {name: health for name, health in expected.items() if status == health}
+        assert data["pagination"]["total"] == len(data["items"])
+
+    active_offline_page = request(
+        "GET", f"{list_url}&health_status=offline&is_active=true&limit=1&offset=1"
+    ).json()
+    assert active_offline_page["pagination"] == {"total": 2, "limit": 1, "offset": 1}
+    assert active_offline_page["items"][0]["name"] == "stale heartbeat"
 
 
 def test_device_delete_revokes_credentials_and_preserves_audited_history(

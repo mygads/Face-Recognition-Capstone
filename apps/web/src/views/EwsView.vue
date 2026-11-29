@@ -40,6 +40,14 @@ const canViewReports = computed(() => {
 const page = ref<AtRiskPage | null>(null)
 const currentPage = ref(1)
 const pageSize = 20
+const triggerLimit = 5
+const watchlistTimezone = 'Asia/Jakarta'
+const watchlistDateFormatter = new Intl.DateTimeFormat('id-ID', {
+  timeZone: watchlistTimezone,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
 const totalPages = computed(() =>
   Math.max(1, Math.ceil((page.value?.pagination.total ?? 0) / pageSize)),
 )
@@ -71,9 +79,13 @@ const riskTone = computed(() => {
 const riskLabel = computed(() =>
   riskTone.value === 'absent' ? 'Tingkat Risiko: Tinggi' : 'Tingkat Risiko: Sedang',
 )
-const triggerList = computed(() =>
-  triggerRows.value.filter((r) => r.status === 'absent' || r.status === 'late').slice(0, 5),
-)
+
+function watchlistDate(value: Date): string {
+  const parts = watchlistDateFormatter.formatToParts(value)
+  return ['year', 'month', 'day']
+    .map((type) => parts.find((part) => part.type === type)?.value)
+    .join('-')
+}
 
 function sourceLabel(source: AttendanceReportRow['source']): string {
   if (source === 'face_recognition') return 'Rekaman biometrik'
@@ -146,14 +158,22 @@ async function loadTriggerRows(studentId: string, version: number): Promise<void
     const windowDays = page.value?.effective_window_days ?? 30
     const ends = new Date()
     const starts = new Date(ends.getTime() - windowDays * 24 * 60 * 60 * 1000)
-    const rows = await listAttendanceReportRows({
-      starts_on: starts.toISOString().slice(0, 10),
-      ends_on: ends.toISOString().slice(0, 10),
+    const query = {
+      starts_on: watchlistDate(starts),
+      ends_on: watchlistDate(ends),
+      timezone_name: watchlistTimezone,
       student_id: studentId,
-      limit: 10,
-    })
+      limit: triggerLimit,
+    }
+    // Filter before pagination; recent present sessions must not hide older triggers.
+    const [absences, lateArrivals] = await Promise.all([
+      listAttendanceReportRows({ ...query, status: 'absent' }),
+      listAttendanceReportRows({ ...query, status: 'late' }),
+    ])
     if (isCurrentDetail(studentId, version) && canViewReports.value) {
-      triggerRows.value = rows.items ?? []
+      triggerRows.value = [...absences.items, ...lateArrivals.items]
+        .sort((a, b) => Date.parse(b.session_opened_at) - Date.parse(a.session_opened_at))
+        .slice(0, triggerLimit)
     }
   } catch (err) {
     if (isCurrentDetail(studentId, version) && canViewReports.value) {
@@ -247,14 +267,14 @@ onMounted(() => void load())
     <div v-if="page" class="st-kpi">
       <UiStat
         label="Ambang keterlambatan"
-        :value="`> ${page.effective_late_count_threshold} sesi`"
-        caption="Maksimal toleransi kehadiran terlambat per semester"
+        :value="`≥ ${page.effective_late_count_threshold} sesi`"
+        caption="Sesi terlambat dalam jendela pantau"
         tone="warning"
       />
       <UiStat
         label="Ambang ketidakhadiran (absen)"
-        :value="`> ${page.effective_absence_pct_threshold}%`"
-        caption="Batas tanpa keterangan sah sebelum sanksi praktikum"
+        :value="`≥ ${page.effective_absence_pct_threshold}%`"
+        caption="Persentase absen dalam jendela pantau"
         tone="danger"
       />
       <UiStat
@@ -401,7 +421,7 @@ onMounted(() => void load())
           <div class="st-ewssec__head">
             <h3>Sesi terkait pemicu EWS</h3>
             <span v-if="canViewReports && !triggersLoading && !triggersError" class="st-chip"
-              >{{ triggerList.length }} sesi ditampilkan</span
+              >{{ triggerRows.length }} sesi ditampilkan</span
             >
           </div>
           <p v-if="!canViewReports" class="st-table__muted">
@@ -411,9 +431,9 @@ onMounted(() => void load())
           <p v-else-if="triggersError" class="st-alert st-alert--error" role="alert">
             Rincian sesi belum dapat dimuat. {{ triggersError }}
           </p>
-          <ol v-else-if="triggerList.length" class="st-ewslist">
+          <ol v-else-if="triggerRows.length" class="st-ewslist">
             <li
-              v-for="(row, idx) in triggerList"
+              v-for="(row, idx) in triggerRows"
               :key="row.attendance_record_id ?? row.session_id"
               class="st-ewslist__item"
             >

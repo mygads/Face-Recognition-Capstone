@@ -48,6 +48,9 @@
 
   --st-primary: #0b2036;
   --st-primary-container: #102a43;
+  --st-sidebar-surface: #102a43;
+  --st-sidebar-active: #1b4965;
+  --st-sidebar-divider: #0b2036;
   --st-on-primary: #ffffff;
   --st-primary-fixed: #d7e3ef;
   --st-primary-fixed-dim: #b9cde0;
@@ -63,7 +66,7 @@
   --st-on-gold: #102a43;
 
   --st-secondary: #1b4965;
-  --st-info: #0284c7;
+  --st-info: #0369a1;
   --st-info-tint: #e0f2fe;
   --st-secondary-container: #b6e3ff;
   --st-on-secondary: #ffffff;
@@ -100,6 +103,7 @@
   --st-warning: #784700;
   --st-warning-tint: #fff3d5;
   --st-danger: #9d2c32;
+  --st-on-danger: #ffffff;
   --st-danger-tint: #fceaec;
   --st-error: #ba1a1a;
   --st-error-container: #ffdad6;

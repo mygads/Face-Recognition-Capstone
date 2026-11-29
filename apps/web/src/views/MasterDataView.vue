@@ -73,6 +73,7 @@ const search = ref('')
 const classFilter = ref('')
 const statusFilter = ref('')
 const isLoading = ref(false)
+let rowsLoadVersion = 0
 const errorMessage = ref<string | null>(null)
 const formError = ref<string | null>(null)
 const nisAvailability = computed(() => {
@@ -108,6 +109,16 @@ const importMapping = ref({
   class_code_column: 'Kode Kelas',
 })
 const importPreview = ref<StudentImportPreview | null>(null)
+const importPreviewPage = ref(1)
+const importPreviewPageSize = 8
+const importPreviewRows = computed(() => {
+  const preview = importPreview.value?.rows ?? []
+  return [...preview.filter((row) => !row.valid), ...preview.filter((row) => row.valid)]
+})
+const visibleImportRows = computed(() => {
+  const start = (importPreviewPage.value - 1) * importPreviewPageSize
+  return importPreviewRows.value.slice(start, start + importPreviewPageSize)
+})
 const importError = ref<string | null>(null)
 const isDownloadingTemplate = ref(false)
 
@@ -206,6 +217,7 @@ function syncTabFromRoute(): void {
 }
 
 async function loadRows(): Promise<void> {
+  const version = ++rowsLoadVersion
   isLoading.value = true
   errorMessage.value = null
   try {
@@ -222,12 +234,19 @@ async function loadRows(): Promise<void> {
         : tab.value === 'classes'
           ? await listClasses(query)
           : await listLaboratories(query)
+    if (version !== rowsLoadVersion) return
+    const lastPage = Math.max(1, Math.ceil(result.pagination.total / pageSize))
+    if (page.value > lastPage) {
+      page.value = lastPage
+      await loadRows()
+      return
+    }
     rows.value = result.items as (Student | SchoolClass | Laboratory)[]
     total.value = result.pagination.total
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (version === rowsLoadVersion) errorMessage.value = formatError(error)
   } finally {
-    isLoading.value = false
+    if (version === rowsLoadVersion) isLoading.value = false
   }
 }
 
@@ -257,18 +276,17 @@ async function refreshAll(): Promise<void> {
   }
 }
 
-function setTab(next: string): void {
-  const nextTab = next as MasterTab
-  if (nextTab === tab.value && !route.params.id) return
+function clearListFilters(): void {
   searchText.value = ''
   search.value = ''
   classFilter.value = ''
   statusFilter.value = ''
-  // Kosongkan baris sebelum navigasi: rows bertipe union (siswa/kelas/lab) dan
-  // fetch pengganti bersifat async, sehingga baris tab lama sempat ter-render
-  // sebagai tipe tab baru (mis. UiAvatar menerima name undefined lalu crash).
-  rows.value = []
-  total.value = 0
+  page.value = 1
+}
+
+function setTab(next: string): void {
+  const nextTab = next as MasterTab
+  if (nextTab === tab.value && !route.params.id) return
   void router.push(tabPaths[nextTab])
 }
 
@@ -469,10 +487,11 @@ async function submitForm(): Promise<void> {
         location: String(form.value.location ?? '').trim() || null,
       }
       if (editingId.value) {
-        await updateLaboratory(editingId.value, {
+        const updated = await updateLaboratory(editingId.value, {
           ...payload,
           is_active: Boolean(form.value.is_active),
         })
+        if (labDetail.value?.id === updated.id) labDetail.value = updated
       } else {
         await createLaboratory(payload)
       }
@@ -536,6 +555,7 @@ async function previewImport(): Promise<void> {
   importPreview.value = null
   try {
     importPreview.value = await previewStudentImport(importFile.value, importMapping.value)
+    importPreviewPage.value = 1
   } catch (error) {
     importError.value = formatError(error)
   } finally {
@@ -714,11 +734,7 @@ function onStatusFilterChange(value: string): void {
 }
 
 function resetFilters(): void {
-  searchText.value = ''
-  search.value = ''
-  classFilter.value = ''
-  statusFilter.value = ''
-  page.value = 1
+  clearListFilters()
   void loadRows()
 }
 
@@ -731,7 +747,15 @@ function goToPage(nextPage: number): void {
 watch(
   () => route.fullPath,
   () => {
+    const previousTab = tab.value
     syncTabFromRoute()
+    if (previousTab !== tab.value) {
+      clearListFilters()
+      // The same component is reused by tab clicks, sidebar links and back/forward.
+      // Never render rows from the previous table or reuse its filters.
+      rows.value = []
+      total.value = 0
+    }
     void refreshAll()
   },
 )
@@ -1440,7 +1464,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               tahun ajaran sebelumnya.
             </p>
           </UiField>
-          <UiField label="Status Akademik Siswa" required>
+          <UiField v-if="editingId" label="Status Akademik Siswa" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" />
@@ -1490,7 +1514,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               @update:model-value="form.academic_year = $event"
             />
           </UiField>
-          <UiField label="Status" required>
+          <UiField v-if="editingId" label="Status" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" /> Aktif
@@ -1526,7 +1550,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               @update:model-value="form.location = $event"
             />
           </UiField>
-          <UiField label="Status" required>
+          <UiField v-if="editingId" label="Status" required>
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" /> Aktif
@@ -1538,6 +1562,9 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             </div>
           </UiField>
         </template>
+        <p v-if="!editingId" class="st-table__muted">
+          Data baru dibuat dengan status Aktif. Ubah status melalui menu Edit setelah disimpan.
+        </p>
       </form>
       <template #footer>
         <UiButton variant="secondary" @click="isFormOpen = false">Batal</UiButton>
@@ -1636,6 +1663,9 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           <p class="st-kpi">{{ importPreview.invalid_rows }}</p>
         </UiCard>
       </div>
+      <p v-if="importPreview?.invalid_rows" class="st-table__muted">
+        Baris yang perlu koreksi ditampilkan terlebih dahulu. Nomor baris mengikuti berkas asli.
+      </p>
       <UiDataTable v-if="importPreview" caption="Pratinjau impor siswa">
         <thead>
           <tr>
@@ -1648,7 +1678,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in importPreview.rows.slice(0, 8)" :key="row.row_number">
+          <tr v-for="row in visibleImportRows" :key="row.row_number">
             <td>{{ row.row_number }}</td>
             <td class="st-table__mono">{{ row.student_number }}</td>
             <td>{{ row.full_name }}</td>
@@ -1662,6 +1692,14 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           </tr>
         </tbody>
       </UiDataTable>
+      <UiPagination
+        v-if="importPreview"
+        v-model:page="importPreviewPage"
+        :total-pages="Math.max(1, Math.ceil(importPreviewRows.length / importPreviewPageSize))"
+        :page-size="importPreviewPageSize"
+        :total="importPreviewRows.length"
+        label="baris pratinjau impor"
+      />
       <template #footer>
         <UiButton variant="secondary" @click="isImportOpen = false">Batal</UiButton>
         <UiButton

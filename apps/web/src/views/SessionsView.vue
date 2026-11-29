@@ -48,22 +48,9 @@ const isLaborant = computed(
 )
 const schedules = ref<OpenableSchedule[]>([])
 const sessions = ref<AttendanceSession[]>([])
-// Grace period sesi baru: default 15 menit, dapat diubah per pembukaan.
-// Nilai baku diambil dari Kebijakan Presensi (satu sumber kebenaran);
-// backend tetap menerapkannya saat sesi dibuka tanpa override eksplisit.
-const gracePeriodMinutes = ref(15)
-
-async function loadPolicyGraceDefault(): Promise<void> {
-  try {
-    const policy = await getSessionOpeningPolicy()
-    const raw = policy.default_grace_period_minutes
-    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 && raw <= 1440) {
-      gracePeriodMinutes.value = Math.floor(raw)
-    }
-  } catch {
-    // Tanpa akses baca kebijakan (atau backend lama): tetap 15 menit.
-  }
-}
+// Capture the current policy when a teacher asks to open a session.
+const gracePeriodMinutes = ref<number | null>(null)
+const checkingPolicyScheduleId = ref<string | null>(null)
 const openingScheduleId = ref<string | null>(null)
 const closingSessionId = ref<string | null>(null)
 const isLoading = ref(false)
@@ -350,7 +337,6 @@ async function reload(): Promise<void> {
     ])
     schedules.value = available
     sessions.value = page.items
-    await loadPolicyGraceDefault()
     void refreshLiveRoster(
       page.items.filter((s) => s.status !== 'closed' && s.status !== 'cancelled'),
     )
@@ -559,23 +545,39 @@ watch(
   },
 )
 
-function askOpenSession(schedule: OpenableSchedule): void {
+async function askOpenSession(schedule: OpenableSchedule): Promise<void> {
+  if (checkingPolicyScheduleId.value !== null || openingScheduleId.value !== null) return
+  checkingPolicyScheduleId.value = schedule.id
   pageError.value = null
-  confirmOpenSchedule.value = schedule
+  gracePeriodMinutes.value = null
+  try {
+    const policy = await getSessionOpeningPolicy()
+    const currentGrace = policy.default_grace_period_minutes
+    if (!Number.isInteger(currentGrace) || currentGrace < 0 || currentGrace > 1440) {
+      throw new Error('Invalid grace period')
+    }
+    gracePeriodMinutes.value = currentGrace
+    confirmOpenSchedule.value = schedule
+  } catch {
+    pageError.value = 'Toleransi dari Kebijakan Presensi belum dapat dimuat. Coba buka sesi lagi.'
+  } finally {
+    checkingPolicyScheduleId.value = null
+  }
 }
 
 async function confirmOpenSession(): Promise<void> {
   const schedule = confirmOpenSchedule.value
+  const grace = gracePeriodMinutes.value
   confirmOpenSchedule.value = null
-  if (schedule) await openSession(schedule)
+  if (schedule && grace !== null) await openSession(schedule, grace)
 }
 
-async function openSession(schedule: OpenableSchedule): Promise<void> {
+async function openSession(schedule: OpenableSchedule, grace: number): Promise<void> {
   openingScheduleId.value = schedule.id
   pageError.value = null
   successMessage.value = null
   try {
-    const created = await openAttendanceSession(schedule.id, gracePeriodMinutes.value)
+    const created = await openAttendanceSession(schedule.id, grace)
     successMessage.value =
       created.status === 'manual_override'
         ? 'Sesi ' +
@@ -833,11 +835,17 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
               <UiButton
                 variant="primary"
                 :data-testid="'open-session-' + schedule.id"
-                :disabled="openingScheduleId !== null"
+                :disabled="openingScheduleId !== null || checkingPolicyScheduleId !== null"
                 @click="askOpenSession(schedule)"
               >
                 <span class="st-material-icon" aria-hidden="true">door_open</span
-                >{{ openingScheduleId === schedule.id ? 'Membuka…' : 'Buka Sesi Presensi' }}
+                >{{
+                  openingScheduleId === schedule.id
+                    ? 'Membuka…'
+                    : checkingPolicyScheduleId === schedule.id
+                      ? 'Memuat kebijakan…'
+                      : 'Buka Sesi Presensi'
+                }}
               </UiButton>
             </p>
             <p v-else class="st-table__muted">
@@ -1371,7 +1379,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             {{ displayTime(confirmOpenSchedule.start_time) }}-{{
               displayTime(confirmOpenSchedule.end_time)
             }}
-            WIB · grace {{ gracePeriodMinutes }} mnt
+            WIB · toleransi {{ gracePeriodMinutes }} menit
           </dd>
         </div>
       </dl>
@@ -1394,8 +1402,8 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       @close="confirmCloseId = null"
     >
       <p>
-        Sesi praktikum akan <strong>diakhiri dan dikunci secara permanen</strong>. Kamera pemindai
-        wajah lab akan dinonaktifkan untuk rombel ini.
+        Sesi praktikum ini akan <strong>ditutup dan tidak diaktifkan kembali</strong>. Pemindaian
+        wajah untuk sesi ini akan berhenti.
       </p>
       <p v-if="closeRosterLoading" class="st-table__muted" role="status" aria-live="polite">
         Memuat roster untuk menghitung rekap akhir…
@@ -1430,8 +1438,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         </div>
       </template>
       <p class="st-table__muted">
-        Ketentuan SOP: Setelah sesi ditutup, perubahan status hanya dapat dilakukan melalui prosedur
-        Pengajuan Koreksi Kehadiran yang disetujui admin.
+        Setelah sesi ditutup, petugas dengan izin Koreksi Sesi Tertutup dapat langsung memperbaiki
+        status kehadiran. Alasan wajib diisi dan akan dicatat di audit; tidak diperlukan persetujuan
+        admin.
       </p>
       <template #footer>
         <UiButton variant="secondary" @click="confirmCloseId = null">Batal</UiButton>

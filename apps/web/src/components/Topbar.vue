@@ -7,13 +7,11 @@ import { useAuthStore } from '../stores/auth'
 defineOptions({ name: 'AppTopbar' })
 
 defineProps<{
-  theme: 'light' | 'dark'
   sidebarExpanded: boolean
 }>()
 
 defineEmits<{
   toggleSidebar: []
-  toggleTheme: []
 }>()
 
 const auth = useAuthStore()
@@ -182,18 +180,6 @@ async function logout(): Promise<void> {
       >
         <span class="st-material-icon" aria-hidden="true">logout</span>
         <span class="app-topbar__logout-text">Keluar</span>
-      </button>
-      <button
-        class="app-topbar__theme-button"
-        type="button"
-        data-testid="theme-toggle"
-        :aria-label="theme === 'light' ? 'Aktifkan tema gelap' : 'Aktifkan tema terang'"
-        :title="theme === 'light' ? 'Aktifkan tema gelap' : 'Aktifkan tema terang'"
-        @click="$emit('toggleTheme')"
-      >
-        <span class="st-material-icon" aria-hidden="true">{{
-          theme === 'light' ? 'dark_mode' : 'light_mode'
-        }}</span>
       </button>
     </div>
   </header>
