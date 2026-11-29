@@ -88,6 +88,26 @@ describe('Kebijakan presensi: draf per panel', () => {
     }
   })
 
+  it('keeps an API-valid decimal absence threshold when saving another EWS field', async () => {
+    api.getAtRiskPolicy.mockResolvedValueOnce({ ...risk, absence_pct_threshold: 20.05 })
+    const w = mount(AttendancePolicyView)
+    try {
+      await flushPromises()
+      const absence = w.get<HTMLInputElement>('[data-testid="policy-ews-absent"]')
+      expect(absence.element.value).toBe('20.05')
+      expect(absence.element.checkValidity()).toBe(true)
+      await w.get('[data-testid="policy-ews-late"]').setValue('4')
+      await w.findAll('form')[1].trigger('submit')
+      expect(api.updateAtRiskPolicy).toHaveBeenCalledWith({
+        ...risk,
+        absence_pct_threshold: 20.05,
+        late_count_threshold: 4,
+      })
+    } finally {
+      w.unmount()
+    }
+  })
+
   it('separates automatic opening, manual opening and grace; warns without blocking 0/0', async () => {
     const w = mount(AttendancePolicyView)
     try {
