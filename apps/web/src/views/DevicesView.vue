@@ -487,6 +487,9 @@ async function toggleDeviceCamera(device: Device): Promise<void> {
     devices.value = devices.value.map((item) =>
       item.device_id === updated.device_id ? updated : item,
     )
+    if (edgeSetupDevice.value?.device_id === updated.device_id) {
+      edgeSetupDevice.value = updated
+    }
   } catch (error) {
     errorMessage.value = formatError(error)
   } finally {
@@ -1877,7 +1880,7 @@ onBeforeUnmount(() => {
           <div class="devices-view__token-row">
             <UiInput
               id="device-token"
-              :value="issuedCredential.token"
+              :model-value="issuedCredential.token"
               type="text"
               readonly
               autocomplete="off"

@@ -125,6 +125,7 @@ async function submit(): Promise<void> {
         form.value.token_ttl_hours === '' ? null : Number(form.value.token_ttl_hours),
     })
     form.value.display_name = ''
+    form.value.camera_label = ''
     form.value.token_ttl_hours = ''
     isRegisterDialogOpen.value = false
     message.value = 'Layar terdaftar. Buat PIN lalu aktifkan di komputer lab (/presensi).'
@@ -230,8 +231,17 @@ function editDisplayPin(labId: string): void {
   displayPinMessage.value = null
 }
 
-function setDisplayPinDraft(labId: string, value: string): void {
-  displayPinDrafts.value[labId] = value.replace(/[^0-9]/g, '').slice(0, 32)
+function setDisplayPinDraft(labId: string, event: Event): void {
+  const input = event.currentTarget as HTMLInputElement
+  const raw = input.value
+  const draft = raw.replace(/[^0-9]/g, '').slice(0, 32)
+  // The model alone cannot restore the DOM when normalization leaves the draft unchanged.
+  if (raw !== draft) {
+    const cursor = raw.slice(0, input.selectionStart ?? raw.length).replace(/[^0-9]/g, '').length
+    input.value = draft
+    input.setSelectionRange(cursor, cursor)
+  }
+  displayPinDrafts.value[labId] = draft
   displayPinError.value = null
 }
 
@@ -638,7 +648,7 @@ onMounted(() => void load())
           :invalid="Boolean(displayPinError)"
           required
           data-testid="laboratory-display-pin-input"
-          @update:model-value="setDisplayPinDraft(editingDisplayPinLab.id, $event)"
+          @input="setDisplayPinDraft(editingDisplayPinLab.id, $event)"
         />
         <p v-if="displayPinError" class="st-alert st-alert--error" role="alert">
           {{ displayPinError }}

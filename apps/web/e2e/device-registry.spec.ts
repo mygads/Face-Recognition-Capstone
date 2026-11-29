@@ -184,6 +184,7 @@ test('AI_EDGE admin can pause and reactivate the camera without removing the dev
     })
   })
   let cameraEnabled = true
+  let setupCardLoads = 0
   const cameraCommands: boolean[] = []
   const device = {
     device_id: deviceId,
@@ -195,7 +196,7 @@ test('AI_EDGE admin can pause and reactivate the camera without removing the dev
     deployment_profile: 'AI_EDGE',
     app_version: null,
     model_version: null,
-    camera_status: 'unknown',
+    camera_status: 'online',
     latency_summary: null,
     config_applied_revision: 0,
     config_apply_status: 'not_configured',
@@ -238,6 +239,9 @@ test('AI_EDGE admin can pause and reactivate the camera without removing the dev
       cameraCommands.push(cameraEnabled)
       return route.fulfill({ status: 200, json: { ...device, camera_enabled: cameraEnabled } })
     }
+    if (new URL(route.request().url()).searchParams.get('limit') === '1') {
+      setupCardLoads += 1
+    }
     return route.fulfill({
       status: 200,
       json: {
@@ -249,14 +253,23 @@ test('AI_EDGE admin can pause and reactivate the camera without removing the dev
 
   await loginAsAdmin(page)
   const row = page.getByRole('row').filter({ hasText: 'tes-perangkat1' })
+  const setupCard = page.getByTestId('edge-setup-progress')
   await expect(row.getByRole('button', { name: 'Jeda kamera' })).toBeVisible()
+  await expect(setupCard.getByRole('link', { name: 'Buka preview kamera' })).toBeVisible()
+  const initialSetupLoads = setupCardLoads
   await row.getByRole('button', { name: 'Jeda kamera' }).click()
   await expect(row.getByRole('button', { name: 'Aktifkan kamera' })).toBeVisible()
+  const activateFromSetup = setupCard.getByRole('button', { name: 'Aktifkan kamera' })
+  await expect(activateFromSetup).toBeVisible()
+  await expect(setupCard.getByRole('link', { name: 'Buka preview kamera' })).toHaveCount(0)
   await expect(row).toContainText('Menunggu agent dijeda')
   await expect(row).toContainText('Menunggu agent menghentikan kamera')
   expect(cameraEnabled).toBe(false)
 
-  await row.getByRole('button', { name: 'Aktifkan kamera' }).click()
+  await activateFromSetup.click()
   await expect(row.getByRole('button', { name: 'Jeda kamera' })).toBeVisible()
+  await expect(activateFromSetup).toHaveCount(0)
+  await expect(setupCard.getByRole('link', { name: 'Buka preview kamera' })).toBeVisible()
+  expect(setupCardLoads).toBe(initialSetupLoads)
   expect(cameraCommands).toEqual([false, true])
 })

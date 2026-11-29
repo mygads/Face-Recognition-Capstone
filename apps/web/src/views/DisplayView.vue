@@ -1273,6 +1273,23 @@ onBeforeUnmount(() => {
               Pakai kamera perangkat (diagnostik)
             </UiButton>
           </p>
+          <p
+            v-if="
+              showBrowserCamera && (cameraState === 'unavailable' || cameraState === 'insecure')
+            "
+            class="kiosk__muted"
+            role="status"
+            data-testid="display-diagnostic-error"
+          >
+            {{
+              cameraState === 'insecure'
+                ? 'Kamera perangkat memerlukan koneksi yang aman. Layar presensi tetap berjalan.'
+                : 'Kamera perangkat tidak dapat dibuka. Periksa izin kamera dan sambungannya. Layar presensi tetap berjalan.'
+            }}
+            <UiButton variant="text" type="button" @click="enableBrowserFallback()">
+              Coba lagi
+            </UiButton>
+          </p>
           <p v-if="streamState === 'polling'" class="kiosk__muted" role="note">
             Mode polling 5 detik (stream realtime tidak tersedia).
           </p>

@@ -1034,8 +1034,11 @@ describe('DisplayView kamera lokal', () => {
     const fakeStream = { getTracks: () => [fakeTrack] }
     Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
     const realMediaDevices = window.navigator.mediaDevices
+    const getUserMedia = vi
+      .fn(async () => fakeStream)
+      .mockRejectedValueOnce(new DOMException('Izin ditolak', 'NotAllowedError'))
     Object.defineProperty(window.navigator, 'mediaDevices', {
-      value: { getUserMedia: vi.fn(async () => fakeStream) },
+      value: { getUserMedia },
       configurable: true,
     })
     const realPlay = HTMLMediaElement.prototype.play
@@ -1059,9 +1062,20 @@ describe('DisplayView kamera lokal', () => {
         .trigger('click')
       await flushPromises()
       await flushPromises()
+      expect(w.find('[data-testid="display-local-video"]').exists()).toBe(false)
+      const retry = w.get('[data-testid="display-diagnostic-error"]').find('button')
+      expect(retry.text()).toBe('Coba lagi')
+      expect(w.get('[data-testid="display-diagnostic-error"]').text()).toContain(
+        'Layar presensi tetap berjalan.',
+      )
+      await retry.trigger('click')
+      await flushPromises()
+      await flushPromises()
+      expect(getUserMedia).toHaveBeenCalledTimes(2)
       const video = w.find('[data-testid="display-local-video"]')
       expect(video.exists()).toBe(true)
       expect((video.element as unknown as { srcObject: unknown }).srcObject).toBe(fakeStream)
+      expect(w.find('[data-testid="display-diagnostic-error"]').exists()).toBe(false)
     } finally {
       w.unmount()
       g['EventSource'] = realES

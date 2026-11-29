@@ -169,8 +169,8 @@ def update_kiosk(
     }
     if request.display_name is not None:
         row.display_name = request.display_name.strip()
-    if request.camera_label is not None:
-        row.camera_label = request.camera_label.strip() or None
+    if "camera_label" in request.model_fields_set:
+        row.camera_label = (request.camera_label or "").strip() or None
     if "token_ttl_hours" in request.model_fields_set:
         # null eksplisit = kembali ke default global (KIOSK_DISPLAY_TOKEN_TTL_HOURS).
         row.token_ttl_hours = request.token_ttl_hours
