@@ -79,7 +79,7 @@ export const routes: RouteRecordRaw[] = [
       {
         path: 'master-data',
         name: 'master-data',
-        component: MasterDataView,
+        redirect: { name: 'master-data-students' },
         meta: {
           title: 'Data master',
           description: 'Kelola data identitas siswa, kelas, dan laboratorium.',

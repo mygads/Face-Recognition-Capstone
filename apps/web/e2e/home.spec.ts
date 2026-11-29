@@ -312,6 +312,12 @@ test('collapsed admin navigation can expand and retains meaningful breadcrumbs',
   await expect(
     page.getByRole('navigation', { name: 'Jejak halaman' }).locator('[aria-current="page"]'),
   ).toHaveText('Siswa')
+
+  await page.goto('/app/master-data')
+  await expect(page).toHaveURL(/\/app\/master-data\/students$/)
+  await expect(page.getByRole('link', { name: 'Siswa', exact: true })).toHaveClass(
+    /app-sidebar__link--active/,
+  )
 })
 
 test('laborant finds the scoped kiosk directory without admin controls', async ({ page }) => {

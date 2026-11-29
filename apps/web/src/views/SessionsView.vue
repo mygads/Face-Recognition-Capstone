@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import UiAvatar from '../components/ui/UiAvatar.vue'
 import UiBadge from '../components/ui/UiBadge.vue'
 import UiButton from '../components/ui/UiButton.vue'
@@ -281,6 +281,13 @@ const liveRoster = ref<
 >({})
 const detailLiveState = ref<'idle' | 'connecting' | 'live' | 'polling' | 'reconnecting'>('idle')
 const detailLiveLabel = computed(() => {
+  if (isClosedSelected.value || isCancelledSelected.value) {
+    if (detailLiveState.value === 'live') return 'Pembaruan riwayat aktif'
+    if (detailLiveState.value === 'polling') return 'Pembaruan riwayat setiap 5 detik'
+    if (detailLiveState.value === 'connecting') return 'Menghubungkan pembaruan riwayat…'
+    if (detailLiveState.value === 'reconnecting') return 'Menyambungkan ulang pembaruan riwayat…'
+    return 'Pembaruan riwayat tidak aktif'
+  }
   if (detailLiveState.value === 'live') return 'Pembaruan langsung aktif'
   if (detailLiveState.value === 'polling') return 'Pembaruan otomatis setiap 5 detik'
   if (detailLiveState.value === 'connecting') return 'Menghubungkan pembaruan…'
@@ -545,8 +552,11 @@ watch(
   },
 )
 
-async function askOpenSession(schedule: OpenableSchedule): Promise<void> {
+async function askOpenSession(schedule: OpenableSchedule, event: MouseEvent): Promise<void> {
   if (checkingPolicyScheduleId.value !== null || openingScheduleId.value !== null) return
+  // Disabling the trigger for the policy request can blur it before the dialog mounts.
+  openScheduleTrigger =
+    event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
   checkingPolicyScheduleId.value = schedule.id
   pageError.value = null
   gracePeriodMinutes.value = null
@@ -562,13 +572,27 @@ async function askOpenSession(schedule: OpenableSchedule): Promise<void> {
     pageError.value = 'Toleransi dari Kebijakan Presensi belum dapat dimuat. Coba buka sesi lagi.'
   } finally {
     checkingPolicyScheduleId.value = null
+    if (!confirmOpenSchedule.value) void restoreOpenScheduleFocus()
   }
+}
+
+async function restoreOpenScheduleFocus(): Promise<void> {
+  const trigger = openScheduleTrigger
+  openScheduleTrigger = null
+  await nextTick()
+  if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+}
+
+function cancelOpenSession(): void {
+  confirmOpenSchedule.value = null
+  void restoreOpenScheduleFocus()
 }
 
 async function confirmOpenSession(): Promise<void> {
   const schedule = confirmOpenSchedule.value
   const grace = gracePeriodMinutes.value
   confirmOpenSchedule.value = null
+  openScheduleTrigger = null
   if (schedule && grace !== null) await openSession(schedule, grace)
 }
 
@@ -608,6 +632,7 @@ async function openSession(schedule: OpenableSchedule, grace: number): Promise<v
 }
 
 const confirmOpenSchedule = ref<OpenableSchedule | null>(null)
+let openScheduleTrigger: HTMLButtonElement | null = null
 const confirmCloseId = ref<string | null>(null)
 
 async function askClose(item: AttendanceSession): Promise<void> {
@@ -836,7 +861,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                 variant="primary"
                 :data-testid="'open-session-' + schedule.id"
                 :disabled="openingScheduleId !== null || checkingPolicyScheduleId !== null"
-                @click="askOpenSession(schedule)"
+                @click="askOpenSession(schedule, $event)"
               >
                 <span class="st-material-icon" aria-hidden="true">door_open</span
                 >{{
@@ -1087,15 +1112,41 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           ><span class="st-material-icon">visibility</span></span
         >
         <p>
-          <strong>Mode Pantau Sesi Aktif</strong>
+          <strong v-if="isClosedSelected">Riwayat Sesi Tertutup</strong>
+          <strong v-else-if="isCancelledSelected">Riwayat Sesi Dibatalkan</strong>
+          <strong v-else>Mode Pantau Sesi Aktif</strong>
           <UiBadge tone="info">Izin terbatas</UiBadge><br />
-          Anda memiliki izin memantau data kehadiran waktu nyata sesi
-          {{ selected.laboratory_name }}. Tindakan buka sesi, tutup sesi, dan ubah kehadiran
-          merupakan wewenang Guru Pengampu ({{ selected.teacher_name }}).
+          <template v-if="isClosedSelected">
+            Sesi di {{ selected.laboratory_name }} sudah ditutup. Data kehadiran ditampilkan sebagai
+            riwayat; perubahan yang sah dapat muncul saat data diperbarui.
+            <template v-if="canManualMark">
+              Anda dapat mengoreksi kehadiran dengan menyertakan alasan.
+            </template>
+            <template v-else>
+              Izin Koreksi Sesi Tertutup diperlukan untuk mengubah kehadiran.
+            </template>
+          </template>
+          <template v-else-if="isCancelledSelected">
+            Sesi di {{ selected.laboratory_name }} dibatalkan. Data yang tercatat ditampilkan
+            sebagai riwayat dan tidak dapat diubah.
+          </template>
+          <template v-else>
+            Anda memiliki izin memantau data kehadiran waktu nyata sesi
+            {{ selected.laboratory_name }}. Tindakan buka sesi, tutup sesi, dan ubah kehadiran
+            merupakan wewenang Guru Pengampu ({{ selected.teacher_name }}).
+          </template>
         </p>
         <span class="st-monitorbanner__chip">
           <span class="st-material-icon" aria-hidden="true">lock</span>
-          {{ isLaborant ? 'Akses Pantau Saja (Delegasi Laboran)' : 'Akses baca saja' }}
+          {{
+            isClosedSelected && canManualMark
+              ? 'Akses koreksi terbatas'
+              : isClosedSelected || isCancelledSelected
+                ? 'Akses baca riwayat'
+                : isLaborant
+                  ? 'Akses Pantau Saja (Delegasi Laboran)'
+                  : 'Akses baca saja'
+          }}
         </span>
       </div>
       <UiPageHeader
@@ -1346,11 +1397,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     </UiDrawer>
 
     <!-- Modal tutup sesi (B03-05) -->
-    <UiModal
-      v-if="confirmOpenSchedule"
-      title="Buka sesi presensi?"
-      @close="confirmOpenSchedule = null"
-    >
+    <UiModal v-if="confirmOpenSchedule" title="Buka sesi presensi?" @close="cancelOpenSession">
       <p class="st-table__muted">
         Periksa kembali pertemuan sebelum pemindaian wajah diaktifkan. Roster dikunci saat sesi
         dibuka.
@@ -1384,7 +1431,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         </div>
       </dl>
       <template #footer>
-        <UiButton variant="secondary" @click="confirmOpenSchedule = null">Batal</UiButton>
+        <UiButton variant="secondary" @click="cancelOpenSession">Batal</UiButton>
         <UiButton
           variant="primary"
           data-testid="confirm-open-session"

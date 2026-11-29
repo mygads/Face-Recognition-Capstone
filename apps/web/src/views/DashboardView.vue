@@ -189,36 +189,46 @@ async function load(): Promise<void> {
       return fallback
     })
   }
-  try {
-    if (isAdmin.value) {
-      const [labPage, devPage, sessPage, riskPage] = await Promise.all([
-        withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
-        withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] }),
-        withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
+  async function runningSessions(): Promise<AttendanceSession[]> {
+    const pages = await Promise.all(
+      (['active', 'manual_override'] as const).map((status) =>
+        withFallback(listAttendanceSessions({ status, limit: 100, offset: 0 }), {
           items: [] as AttendanceSession[],
         }),
+      ),
+    )
+    const sessions = new Map<string, AttendanceSession>()
+    for (const page of pages) for (const item of page.items ?? []) sessions.set(item.id, item)
+    return [...sessions.values()].sort(
+      (first, second) => Date.parse(second.opened_at) - Date.parse(first.opened_at),
+    )
+  }
+  try {
+    if (isAdmin.value) {
+      const [labPage, devPage, running, riskPage] = await Promise.all([
+        withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
+        withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] }),
+        runningSessions(),
         withFallback(listAtRiskStudents({ limit: 25, offset: 0 }), {
           items: [] as AtRiskStudentRow[],
         }),
       ])
       labs.value = labPage.items ?? []
       devices.value = devPage.items ?? []
-      activeSessions.value = sessPage.items ?? []
+      activeSessions.value = running
       atRisk.value = (riskPage.items ?? []) as AtRiskStudentRow[]
       await loadAttendanceSummary()
     } else if (isTeacher.value) {
-      const [clsPage, sessPage, riskPage] = await Promise.all([
+      const [clsPage, running, riskPage] = await Promise.all([
         withFallback(listMyClasses({ limit: 50 }), { items: [] as SchoolClass[] }),
-        withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
-          items: [] as AttendanceSession[],
-        }),
+        runningSessions(),
         withFallback(listAtRiskStudents({ limit: 25, offset: 0 }), {
           items: [] as AtRiskStudentRow[],
         }),
       ])
       myClasses.value = clsPage.items ?? []
       const classNames = new Set(myClasses.value.map((c) => c.name))
-      activeSessions.value = (sessPage.items ?? []).filter((s) => classNames.has(s.class_name))
+      activeSessions.value = running.filter((s) => classNames.has(s.class_name))
       atRisk.value = (riskPage.items ?? []) as AtRiskStudentRow[]
     } else {
       const accountId = auth.account?.id
@@ -229,23 +239,19 @@ async function load(): Promise<void> {
         : { items: [] as typeof myLabs.value }
       myLabs.value = assign.items ?? []
       const labNames = new Set(myLabs.value.map((a) => a.name ?? '').filter(Boolean))
-      const [labPage, devPage, sessPage] = await Promise.all([
+      const [labPage, devPage, running] = await Promise.all([
         withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
         canOperateDevices.value
           ? withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] })
           : Promise.resolve({ items: [] as Device[] }),
-        canViewSessions.value
-          ? withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
-              items: [] as AttendanceSession[],
-            })
-          : Promise.resolve({ items: [] as AttendanceSession[] }),
+        canViewSessions.value ? runningSessions() : Promise.resolve([] as AttendanceSession[]),
       ])
       labs.value = (labPage.items ?? []).filter((l) => labNames.has(l.name))
       const assignedLabIds = new Set(myLabs.value.map((lab) => lab.laboratory_id))
       devices.value = (devPage.items ?? []).filter((device) =>
         assignedLabIds.has(device.laboratory_id),
       )
-      activeSessions.value = (sessPage.items ?? []).filter((s) => labNames.has(s.laboratory_name))
+      activeSessions.value = running.filter((s) => labNames.has(s.laboratory_name))
     }
   } catch (error) {
     pageError.value = errMsg(error)
@@ -647,7 +653,7 @@ onMounted(load)
             <UiCard
               v-if="canViewSessions"
               title="Sesi Presensi"
-              subtitle="Pantau sesi berjalan pada lab penugasan Anda."
+              :subtitle="`${activeSessions.length} sesi berjalan pada lab penugasan Anda.`"
             >
               <UiButton variant="primary" @click="go('/app/sessions')">Pantau sesi</UiButton>
             </UiCard>

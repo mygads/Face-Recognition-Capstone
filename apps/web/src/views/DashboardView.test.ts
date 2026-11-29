@@ -35,6 +35,7 @@ const sessions = [
   {
     id: 'sess-1',
     status: 'active',
+    opened_at: '2026-11-06T06:20:00Z',
     opened_automatically: true,
     subject: 'Praktikum Kimia: Uji Larutan',
     class_name: 'XI IPA 1',
@@ -264,6 +265,35 @@ describe('dashboard guru ala Stitch B01-04', () => {
     expect(html).not.toContain('similarity')
     expect(wrapper.findAll('[data-testid="at-risk-row"]')).toHaveLength(1)
   })
+})
+
+describe('running sessions across dashboard roles', () => {
+  it.each([
+    ['admin', adminAccount, 'Praktikum Override'],
+    ['teacher', teacherAccount, 'Praktikum Override'],
+    ['laborant', laboranAccount(['session_view']), '1 sesi berjalan pada lab penugasan Anda'],
+  ])(
+    'includes a manual override that is still running for %s',
+    async (_role, account, expected) => {
+      api.listAttendanceSessions.mockImplementation(async ({ status }) => ({
+        items:
+          status === 'manual_override'
+            ? [{ ...sessions[0], status: 'manual_override', subject: 'Praktikum Override' }]
+            : [],
+      }))
+      const wrapper = mount(DashboardView, {
+        global: { plugins: [piniaWith(account), testRouter()] },
+      })
+      await flushPromises()
+      expect(wrapper.text()).toContain(expected)
+      expect(api.listAttendanceSessions).toHaveBeenCalledWith({
+        status: 'manual_override',
+        limit: 100,
+        offset: 0,
+      })
+      wrapper.unmount()
+    },
+  )
 })
 
 describe('dashboard laboran ala Stitch B01-06/B01-07', () => {

@@ -56,6 +56,11 @@ const canExport = computed(() => hasPermission('reports_export'))
 const canViewEws = computed(() => hasPermission('ews_read'))
 const canLoadScheduleOptions = computed(() => hasPermission('schedule_read'))
 const canLoadSessionOptions = computed(() => hasPermission('session_view'))
+const canUpdateAttendance = computed(
+  () =>
+    canLoadSessionOptions.value &&
+    (hasPermission('attendance_manual') || hasPermission('attendance_correct_closed')),
+)
 const scheduleOptionsError = ref(false)
 const sessionOptionsError = ref(false)
 const scopeLabel = computed(() => {
@@ -94,6 +99,16 @@ function colVisible(key: string): boolean {
   return !hiddenCols.value.includes(key)
 }
 const visibleColCount = computed(() => reportColumns.filter((c) => colVisible(c.key)).length || 1)
+function changeColumnVisibility(key: string, event: Event): void {
+  const checkbox = event.target as HTMLInputElement
+  if (checkbox.checked) {
+    hiddenCols.value = hiddenCols.value.filter((column) => column !== key)
+  } else if (visibleColCount.value > 1) {
+    hiddenCols.value = [...hiddenCols.value, key]
+  } else {
+    checkbox.checked = true
+  }
+}
 const visibleRows = computed(() => {
   const q = tableSearch.value.trim().toLowerCase()
   if (!q) return rows.value
@@ -452,7 +467,9 @@ onMounted(async () => {
           guru/aslab.
         </p>
       </div>
-      <RouterLink class="st-btnlink" to="/app/sessions">Perbarui di Sesi Presensi →</RouterLink>
+      <RouterLink v-if="canUpdateAttendance" class="st-btnlink" to="/app/sessions"
+        >Perbarui di Sesi Presensi →</RouterLink
+      >
     </div>
 
     <UiCard title="Daftar Presensi Peserta Praktikum" :subtitle="`${total} entri`">
@@ -468,10 +485,10 @@ onMounted(async () => {
             <div class="st-coltoggle__panel" role="group" aria-label="Visibilitas kolom">
               <label v-for="c in reportColumns" :key="c.key">
                 <input
-                  v-model="hiddenCols"
                   type="checkbox"
-                  :value="c.key"
+                  :checked="colVisible(c.key)"
                   :disabled="visibleColCount === 1 && colVisible(c.key)"
+                  @change="changeColumnVisibility(c.key, $event)"
                 />
                 {{ c.label }}
               </label>

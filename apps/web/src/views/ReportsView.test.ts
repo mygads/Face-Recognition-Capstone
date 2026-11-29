@@ -105,9 +105,46 @@ describe('reports view teacher notes', () => {
     expect(table.text()).toContain('Surat dokter dari TU')
     expect(table.text()).toContain('-')
   })
+
+  it('checks columns actually visible and keeps the last visible column enabled in the table', async () => {
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    await flushPromises()
+    const boxes = wrapper.findAll<HTMLInputElement>('.st-coltoggle input[type="checkbox"]')
+    expect(boxes).toHaveLength(10)
+    expect(boxes.every((box) => box.element.checked)).toBe(true)
+    for (const box of boxes.slice(0, -1)) await box.setValue(false)
+    expect(wrapper.findAll('thead th').map((header) => header.text())).toEqual(['Waktu tercatat'])
+    expect(boxes[9].element.disabled).toBe(true)
+    await boxes[0].setValue(true)
+    expect(wrapper.findAll('thead th').map((header) => header.text())).toEqual([
+      'Waktu sesi',
+      'Waktu tercatat',
+    ])
+    expect(boxes[9].element.disabled).toBe(false)
+  })
 })
 
 describe('report filter permissions', () => {
+  it.each([
+    [['reports_read'], false],
+    [['reports_read', 'session_view'], false],
+    [['reports_read', 'session_view', 'attendance_manual'], true],
+    [['reports_read', 'session_view', 'attendance_correct_closed'], true],
+  ])(
+    'offers the update link only with applicable attendance permissions (%j)',
+    async (grants, show) => {
+      api.getAttendanceReportSummary.mockResolvedValueOnce({ ...summary, absent_count: 1 })
+      const wrapper = mount(ReportsView, {
+        global: {
+          plugins: [staffPinia(['LABORANT'], grants)],
+          stubs: { RouterLink: RouterLinkStub },
+        },
+      })
+      await flushPromises()
+      expect(wrapper.text().includes('Perbarui di Sesi Presensi')).toBe(show)
+    },
+  )
+
   it('loads the report without querying other endpoints for reports-only laboran', async () => {
     const wrapper = mount(ReportsView, {
       global: { plugins: [staffPinia(['LABORANT'], ['reports_read'])] },
