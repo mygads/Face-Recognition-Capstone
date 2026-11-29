@@ -1419,6 +1419,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/enrollments/captures/review": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review multiple enrollment captures without saving templates
+         * @description Checks image quality and potential duplicates without saving images or templates. A short-lived receipt binds the review to this operator, student, model and exact capture set.
+         */
+        post: operations["review_enrollment_captures_api_v1_enrollments_captures_review_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/enrollments/captures/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm reviewed captures and store encrypted templates
+         * @description Requires explicit confirmation and exactly the reviewed captures. Rechecks authorization, image quality, and the current duplicate warning before saving. Uploaded images are discarded.
+         */
+        post: operations["confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/enrollments/captures": {
         parameters: {
             query?: never;
@@ -1429,10 +1469,11 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Process multiple enrollment captures and store encrypted templates
-         * @description The API rejects invalid, low-quality, or multi-face captures. It stores only encrypted embeddings and quality metadata; uploaded images are discarded after request processing.
+         * Confirm reviewed enrollment captures (deprecated alias)
+         * @deprecated
+         * @description Requires a review receipt and explicit confirmation. Use /confirm.
          */
-        post: operations["submit_enrollment_captures_api_v1_enrollments_captures_post"];
+        post: operations["confirm_enrollment_captures_api_v1_enrollments_captures_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2258,6 +2299,40 @@ export interface components {
             /** Class Code Column */
             class_code_column: string;
         };
+        /** Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post */
+        Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post: {
+            /**
+             * Student Id
+             * Format: uuid
+             */
+            student_id: string;
+            /** Captures */
+            captures: string[];
+            /** Review Token */
+            review_token?: string | null;
+            /**
+             * Confirmed
+             * @default false
+             */
+            confirmed: boolean;
+        };
+        /** Body_confirm_enrollment_captures_api_v1_enrollments_captures_post */
+        Body_confirm_enrollment_captures_api_v1_enrollments_captures_post: {
+            /**
+             * Student Id
+             * Format: uuid
+             */
+            student_id: string;
+            /** Captures */
+            captures: string[];
+            /** Review Token */
+            review_token?: string | null;
+            /**
+             * Confirmed
+             * @default false
+             */
+            confirmed: boolean;
+        };
         /** Body_login_api_v1_auth_login_post */
         Body_login_api_v1_auth_login_post: {
             /** Grant Type */
@@ -2296,8 +2371,8 @@ export interface components {
             /** Class Code Column */
             class_code_column: string;
         };
-        /** Body_submit_enrollment_captures_api_v1_enrollments_captures_post */
-        Body_submit_enrollment_captures_api_v1_enrollments_captures_post: {
+        /** Body_review_enrollment_captures_api_v1_enrollments_captures_review_post */
+        Body_review_enrollment_captures_api_v1_enrollments_captures_review_post: {
             /**
              * Student Id
              * Format: uuid
@@ -2770,6 +2845,17 @@ export interface components {
         };
         /** EnrollmentCaptureResultResponse */
         EnrollmentCaptureResultResponse: {
+            /** Accepted Frames */
+            accepted_frames: number;
+            /** Rejected Frames */
+            rejected_frames: number;
+            /** Template Count */
+            template_count: number;
+            /**
+             * Duplicate Warnings
+             * @description A generic review notice without candidate identities or scores.
+             */
+            duplicate_warnings?: components["schemas"]["EnrollmentDuplicateWarning"][];
             /**
              * Student Id
              * Format: uuid
@@ -2785,33 +2871,45 @@ export interface components {
              * @enum {string}
              */
             template_status: "enrolled" | "needs_reenrollment";
+            /**
+             * Confirmation Required
+             * @default false
+             */
+            confirmation_required: boolean;
+        };
+        /** EnrollmentCaptureReviewResponse */
+        EnrollmentCaptureReviewResponse: {
             /** Accepted Frames */
             accepted_frames: number;
             /** Rejected Frames */
             rejected_frames: number;
             /** Template Count */
             template_count: number;
-            /** Duplicate Warnings */
-            duplicate_warnings?: components["schemas"]["EnrollmentDuplicateWarning"][];
             /**
-             * Confirmation Required
-             * @default true
+             * Duplicate Warnings
+             * @description A generic review notice without candidate identities or scores.
              */
-            confirmation_required: boolean;
-        };
-        /** EnrollmentDuplicateWarning */
-        EnrollmentDuplicateWarning: {
+            duplicate_warnings?: components["schemas"]["EnrollmentDuplicateWarning"][];
             /**
              * Student Id
              * Format: uuid
              */
             student_id: string;
-            /** Student Number */
-            student_number: string;
-            /** Full Name */
-            full_name: string;
-            /** Similarity */
-            similarity: number;
+            /** Review Token */
+            review_token: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+        };
+        /** EnrollmentDuplicateWarning */
+        EnrollmentDuplicateWarning: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "potential_duplicate";
         };
         /** EnrollmentQualityConfiguration */
         EnrollmentQualityConfiguration: {
@@ -18944,7 +19042,7 @@ export interface operations {
             };
         };
     };
-    submit_enrollment_captures_api_v1_enrollments_captures_post: {
+    review_enrollment_captures_api_v1_enrollments_captures_review_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -18953,7 +19051,289 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "multipart/form-data": components["schemas"]["Body_submit_enrollment_captures_api_v1_enrollments_captures_post"];
+                "multipart/form-data": components["schemas"]["Body_review_enrollment_captures_api_v1_enrollments_captures_review_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentCaptureReviewResponse"];
+                };
+            };
+            /** @description The request could not be processed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Authentication is required. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description You are not allowed to perform this action. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The requested resource was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This method is not allowed for the resource. */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The request conflicts with the current resource state. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The uploaded file exceeds the allowed size. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The file extension or media type is not supported. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request validation failed. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description An unexpected server error occurred. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This API operation is not implemented yet. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The service is temporarily unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrollmentCaptureResultResponse"];
+                };
+            };
+            /** @description The request could not be processed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Authentication is required. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description You are not allowed to perform this action. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The requested resource was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This method is not allowed for the resource. */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The request conflicts with the current resource state. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The uploaded file exceeds the allowed size. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The file extension or media type is not supported. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request validation failed. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description An unexpected server error occurred. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This API operation is not implemented yet. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The service is temporarily unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    confirm_enrollment_captures_api_v1_enrollments_captures_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_confirm_enrollment_captures_api_v1_enrollments_captures_post"];
             };
         };
         responses: {

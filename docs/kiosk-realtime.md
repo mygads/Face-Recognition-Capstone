@@ -69,6 +69,12 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
 - Koneksi DB validasi ditutup sebelum stream dimulai; generator membuka sesi
   singkat per tick agar kiosk tidak menahan koneksi pool berjam-jam.
 
+## Pemulihan di pilot
+
+Dalam konfigurasi browser yang mendukung SSE fetch, setelah stream putus atau berakhir normal, kiosk mengambil snapshot dengan polling sekitar 5 detik sambil mencoba kembali koneksi SSE terautentikasi. Jeda percobaan ulang naik sampai maksimum 60 detik. Token yang gagal berotasi sementara dicoba ulang hanya sampai masa berlakunya habis. Ini bukan jaminan tampilan selalu terbaru selama jaringan putus; verifikasi pencatatan di Core API dan gunakan presensi manual bila status tak bisa dikonfirmasi. Uji skenario itu dalam [checklist Windows](windows-lab-pilot.md#4-target-dan-uji-lapangan) sebelum pilot ruang lab.
+
+Frame JPEG dari agent yang berumur 3 detik atau lebih tidak dilayani sebagai gambar segar. MJPEG tidak mengirim ulang cache usang. Preview staf menandai status sumber tidak terverifikasi bila pemeriksaan terhenti; kiosk menyembunyikan video usang dan petunjuk pengenalan, lalu menampilkan lagi frame segar tanpa membuka stream kedua. Browser atau agent lama yang tidak melaporkan kesegaran masih mengikuti fallback lama. Jika indikator berhenti, cek status agent dan kamera fisik.
+
 ## Token display: TTL 4 jam default + rotasi proaktif
 
 - TTL display default 4 jam via `KIOSK_DISPLAY_TOKEN_TTL_HOURS` (env, 1-12 jam, `api/security/dependencies.py`; dibaca dinamis tiap penerbitan token). Frontend

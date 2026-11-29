@@ -157,8 +157,10 @@ sequenceDiagram
 
 Enrollment: operator ADMIN/LABORANT memilih kelas + siswa, capture 4 frame
 setelah countdown 3 detik, API memproses YuNet/SFace, menolak frame
-buruk/multi-wajah, menyimpan 3–5 embedding terbaik terenkripsi AES-256-GCM.
-Raw capture dibuang. Revokasi menghapus SEMUA template aktif siswa sekaligus.
+buruk/multi-wajah. Review tidak menyimpan atau mengaktifkan acuan wajah;
+setelah konfirmasi eksplisit, API menyimpan 3–5 embedding terbaik terenkripsi
+AES-256-GCM. Raw capture dibuang. Revokasi menghapus SEMUA template aktif
+siswa sekaligus.
 
 ## Baseline UI
 

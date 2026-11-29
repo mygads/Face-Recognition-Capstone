@@ -14,17 +14,23 @@ if (Minimal 3 diterima?) then (Tidak)
   stop
 else (Ya)
 endif
-:Simpan maks 5 template AES-256-GCM + model name-version;
-if (Mirip siswa lain di atas 0,85?) then (Ya)
-  :Peringatan duplicate: verifikasi manual;
+if (Ada peringatan kemiripan?) then (Ya)
+  :Peringatan umum: periksa siswa;
 else (Tidak)
+endif
+if (Konfirmasi simpan?) then (Ya)
+  :Simpan maks 5 template AES-256-GCM + versi model;
+else (Tidak)
+  :Batal tanpa simpan;
+  stop
 endif
 :Selesai dan audit;
 stop
 
 note right
   POST /enrollments metadata-only ditolak 422
-  captures_required; gunakan POST /enrollments/captures.
+  captures_required; gunakan /enrollments/captures/review
+  lalu /enrollments/captures/confirm.
   Revoke per batch + audit; siswa dinonaktifkan
   ikut me-revoke template aktifnya.
 end note

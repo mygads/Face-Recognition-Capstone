@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -67,11 +68,27 @@ def main() -> int:
         action="store_true",
         help="run the optional web HMR container",
     )
+    parser.add_argument(
+        "--compose-project",
+        metavar="NAME",
+        help="use an explicit Docker Compose project (does not change host ports)",
+    )
     args = parser.parse_args()
+    if args.compose_project is not None and not re.fullmatch(
+        r"[a-z0-9][a-z0-9_-]*", args.compose_project
+    ):
+        parser.error(
+            "--compose-project must start with a lowercase letter or digit, "
+            "and contain only lowercase letters, digits, hyphens, or underscores"
+        )
 
     ensure_env_file()
+    compose = ["docker", "compose"]
+    if args.compose_project is not None:
+        compose.extend(("--project-name", args.compose_project))
+
     if args.task == "dev-up":
-        command = ["docker", "compose"]
+        command = list(compose)
         if args.central:
             command.extend(("--profile", "central"))
         if args.web_container:
@@ -82,8 +99,7 @@ def main() -> int:
 
         setup_commands = [
             [
-                "docker",
-                "compose",
+                *compose,
                 "run",
                 "--rm",
                 "api",
@@ -92,8 +108,7 @@ def main() -> int:
                 "head",
             ],
             [
-                "docker",
-                "compose",
+                *compose,
                 "run",
                 "--rm",
                 "api",
@@ -102,8 +117,7 @@ def main() -> int:
                 "presensi_api.db.seed_roles",
             ],
             [
-                "docker",
-                "compose",
+                *compose,
                 "run",
                 "--rm",
                 "api",
@@ -120,8 +134,7 @@ def main() -> int:
     if args.task == "dev-down":
         return run(
             [
-                "docker",
-                "compose",
+                *compose,
                 "--profile",
                 "central",
                 "--profile",
@@ -130,17 +143,13 @@ def main() -> int:
             ]
         )
 
-    commands = [
-        ["docker", "compose", "config", "--quiet"],
-    ]
-    if run(commands[0]) != 0:
+    if run([*compose, "config", "--quiet"]) != 0:
         return 1
     if run_web_build() != 0:
         return 1
 
     api_test = [
-        "docker",
-        "compose",
+        *compose,
         "run",
         "--build",
         "--rm",
@@ -172,8 +181,7 @@ def main() -> int:
         return 1
 
     ai_test = [
-        "docker",
-        "compose",
+        *compose,
         "--profile",
         "central",
         "run",

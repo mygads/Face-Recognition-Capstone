@@ -12,16 +12,18 @@ Ubuntu; Python 3.11+; Node.js 22 atau 24; dan npm.
 
 ```powershell
 # Windows
-git clone https://github.com/mygads/Face-Recognition-Capstone.git
+git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
-py -3 scripts/start-local.py --edge
+git rev-parse HEAD
+py -3 scripts/start-local.py --edge --compose-project presensi-local-dev
 ```
 
 ```bash
 # Ubuntu
-git clone https://github.com/mygads/Face-Recognition-Capstone.git
+git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
-python3 scripts/start-local.py --edge
+git rev-parse HEAD
+python3 scripts/start-local.py --edge --compose-project presensi-local-dev
 ```
 
 Tunggu sampai API dan Vite berjalan, lalu buka:
@@ -33,6 +35,12 @@ Profile `--edge` menjalankan web, API, dan PostgreSQL. Agent AI_EDGE dan webcam
 adalah proses terpisah di PC kamera; inference hanya berjalan saat agent itu
 dikonfigurasi dan dijalankan. Lihat [arsitektur](architecture/overview.md)
 sebelum memasang kamera.
+
+Untuk menghentikan stack tanpa menghapus data, jalankan `scripts/dev.py
+dev-down --compose-project presensi-local-dev` dengan peluncur Python yang sama.
+Jangan menunjuk checkout kedua ke proyek atau port yang sedang dipakai.
+Lihat [panduan Windows](windows-lab-pilot.md#pisahkan-stack-server-uat) sebelum
+menyiapkan stack UAT pada mesin yang sudah memiliki database lain.
 
 ## Akun ADMIN pertama
 

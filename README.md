@@ -30,25 +30,42 @@ enrollment dan session-to-attendance): [docs/architecture/overview.md](docs/arch
 Stack: Vue 3 + Vite + TypeScript · FastAPI + SQLAlchemy 2 + Alembic ·
 PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
-## 3. Jalan 5 menit
+## 3. Mulai dari clone GitHub
 
-Prasyarat: Git, Docker + Compose, Python 3.11+, Node/npm sesuai
-`apps/web/package.json`. Windows: Docker Desktop + WSL2. Ubuntu: Docker Engine
-+ plugin Compose.
+Prasyarat: Git, Python 3.11+, Node.js/npm sesuai
+[`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2.
+Di Windows, mulai Docker Desktop dengan backend WSL2 dan mode Linux
+containers. Di Ubuntu, mulai Docker Engine dengan plugin Compose.
+Pastikan `git --version`, `docker compose version`, `node --version`, dan
+`npm --version` berhasil sebelum mulai.
+
+Contoh di bawah memakai direktori baru dan port default. Jangan lanjut dengan
+port atau proyek Compose yang sama jika stack lain sudah menggunakan
+komputer/Docker Engine ini. Lihat [cara memisahkan proyek dan
+data UAT](docs/windows-lab-pilot.md#pisahkan-stack-server-uat).
 
 ```powershell
 # Windows
-git clone https://github.com/mygads/Face-Recognition-Capstone.git
+git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
-py -3 scripts/start-local.py
+git rev-parse HEAD
+py -3 scripts/start-local.py --edge --compose-project presensi-local-dev
 ```
 
 ```bash
 # Ubuntu
-git clone https://github.com/mygads/Face-Recognition-Capstone.git
+git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
-python3 scripts/start-local.py
+git rev-parse HEAD
+python3 scripts/start-local.py --edge --compose-project presensi-local-dev
 ```
+
+Bila mengikuti rilis yang sudah disetujui, checkout SHA rilis itu sebelum
+startup dan simpan SHA di catatan UAT. Profile `--edge` menyiapkan Core API,
+Postgres, dan Vite; proses kamera Edge di PC lab terpisah. Run pertama
+menghasilkan rahasia lokal di `.env` (jangan commit), migrasi, dan bootstrap
+akun kosong. Bila unduhan model tertunda, UI/API tetap bisa diperiksa;
+pendaftaran/pengenalan tidak dianggap siap.
 
 Buka `http://127.0.0.1:5173` (API `http://127.0.0.1:8000`). Login awal:
 `admin@local.test` / `1234abcd`, wajib ganti password (min 12 karakter).
@@ -59,12 +76,16 @@ Login gagal — cek tiga hal ini dulu:
 
 1. **Password salah.** Pakai `1234abcd` (bukan `123456789abcd` versi lama),
    atau nilai `PRESENSI_BOOTSTRAP_PASSWORD` di `.env` bila dioverride.
-2. **Database sudah berisi akun.** Bootstrap tidak me-reset akun yang ada;
-   masuk dengan password lama, atau reset volume dev
-   (`scripts/dev.py dev-down` lalu `docker compose down -v`, data dev hilang)
-   dan jalankan `start-local.py` lagi.
+2. **Database sudah berisi akun.** Bootstrap tidak mereset akun yang ada.
+   Gunakan kredensial yang berlaku atau ikuti alur pemulihan akun. Jangan
+   menghapus volume Docker untuk mengatasi login.
 3. **Belum ganti password pertama.** Ikuti redirect buat password baru, lalu
    masuk kembali. Jangan expose stack dev sebelum password diganti.
+
+Untuk berhenti, tekan Ctrl+C pada startup Vite, lalu jalankan
+`py -3 scripts/dev.py dev-down --compose-project presensi-local-dev`
+(Windows) atau `python3 scripts/dev.py dev-down --compose-project presensi-local-dev`
+(Ubuntu). Gunakan **nama proyek yang sama**; operasi ini tidak menghapus volume.
 
 Readiness sebelum presensi nyata: model YuNet+SFace terprovisioning
 (checksum-verified otomatis saat setup pertama); **threshold Top-1/margin
@@ -86,7 +107,8 @@ Unduh laporan/ekspor CSV-XLSX (filter tanggal, kelas, lab, status; maks
 sebagai absen dini.
 
 **Admin/laboran:** kelola akun staf, master data (siswa/kelas/lab + impor
-CSV/XLSX), enrollment wajah (4 frame per siswa, template terenkripsi),
+CSV/XLSX), enrollment wajah (4 frame per siswa, review, konfirmasi eksplisit,
+lalu template terenkripsi),
 perangkat kamera (registrasi + kredensial satu kali + setup bundle),
 layar kiosk per lab (pairing device+lab + PIN sekali tampil di halaman
 **Layar Presensi**, dibuka siswa di route `/presensi`), dan
@@ -128,8 +150,12 @@ field test (Postgres live + Playwright parity sudah TERBUKTI via
 
 Catatan: `docs/final-audit.md` (2026-10-02) sudah basi dan dihapus saat
 konsolidasi docs; snapshot PASS-nya tercatat sebagai arsip di backlog, bukan
-klaim berlaku kini. Gate berjalan: 491 pytest, 103 Vitest (29 berkas),
-ruff/format/mypy/eslint/prettier/vue-tsc/e2e-typecheck hijau.
+klaim berlaku kini. Ikuti gate [Quality checks](.github/workflows/quality.yml)
+untuk commit yang sedang ditinjau, termasuk migrasi Postgres, lint/type/unit,
+serta Playwright. Hasil software tidak menggantikan uji kamera, rollback
+installer, liveness, atau validasi presensi otomatis di lab.
+
+Untuk PC kamera Windows yang diawasi operator, ikuti [Pilot AI Edge di Windows](docs/windows-lab-pilot.md). Panduan itu mencakup satu perintah dengan bundle, checklist, rollback dan fallback manual. Windows pilot bukan bukti siap produksi atau siap presensi wajah otomatis.
 
 ## 7. Link docs detail
 
@@ -145,6 +171,7 @@ ruff/format/mypy/eslint/prettier/vue-tsc/e2e-typecheck hijau.
 | Model, lisensi, kalibrasi | [docs/models.md](docs/models.md) |
 | Kontrol biometrik + retensi | [docs/security-and-privacy.md](docs/security-and-privacy.md) |
 | Kamera dan model lokal | [docs/camera-usage.md](docs/camera-usage.md) |
+| Windows lab AI Edge: preflight, setup, rollback, penerimaan | [docs/windows-lab-pilot.md](docs/windows-lab-pilot.md) |
 | Lisensi Gentelella | [docs/licenses/](docs/licenses/) |
 | Keputusan arsitektur | [docs/adr/](docs/adr/) |
 

@@ -51,15 +51,18 @@ flowchart TD
   Q -- Tidak --> C
   Q -- Ya --> N{Minimal 3 diterima?}
   N -- Tidak --> F([Gagal: ulangi capture])
-  N -- Ya --> M[Simpan maks 5 template AES-256-GCM + model name-version]
-  M --> D{Mirip siswa lain di atas 0,85?}
-  D -- Ya --> W[Peringatan duplicate: verifikasi manual]
-  D -- Tidak --> E([Selesai dan audit])
-  W --> E
+  N -- Ya --> D{Ada peringatan kemiripan?}
+  D -- Ya --> W[Peringatan umum: periksa siswa]
+  D -- Tidak --> A{Konfirmasi simpan?}
+  W --> A
+  A -- Tidak --> B([Batal tanpa simpan])
+  A -- Ya --> M[Simpan maks 5 template AES-256-GCM + versi model]
+  M --> E([Selesai dan audit])
 ```
 
 > `POST /enrollments` metadata-only (tanpa capture) ditolak 422
-> `captures_required`; gunakan `POST /enrollments/captures`. Revoke
+> `captures_required`; gunakan `/enrollments/captures/review` lalu
+> `/enrollments/captures/confirm`. Revoke
 > template per batch mencatat jumlah + audit; siswa dinonaktifkan ikut
 > me-revoke template aktifnya.
 

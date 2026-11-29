@@ -272,6 +272,7 @@ def regression_harness(
         json.dumps({"regression-v1": base64.b64encode(b"r" * 32).decode("ascii")}),
     )
     monkeypatch.setenv("PRESENSI_FACE_TEMPLATE_ACTIVE_KEY_ID", "regression-v1")
+    monkeypatch.setenv("JWT_SECRET", "test-school-day-secret-never-use-in-production")
     monkeypatch.setenv("PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD", "0.92")
 
     clock = {"now": SYNTHETIC_START}
@@ -428,16 +429,27 @@ def test_synthetic_school_day_attendance_regression(
     # 2. LABORANT enrolls two dummy students through a fake, deterministic processor.
     harness.use_role(RoleCode.LABORANT)
     for marker, student_id in ((0, present_student_id), (1, late_student_id)):
-        enrollment = client.post(
-            "/api/v1/enrollments/captures",
+        preview = client.post(
+            "/api/v1/enrollments/captures/review",
             data={"student_id": str(student_id)},
+            files=_enrollment_captures(marker),
+        )
+        assert preview.status_code == 200, preview.text
+        assert _active_template_count(harness.factory, student_id) == 0
+        enrollment = client.post(
+            "/api/v1/enrollments/captures/confirm",
+            data={
+                "student_id": str(student_id),
+                "review_token": preview.json()["review_token"],
+                "confirmed": "true",
+            },
             files=_enrollment_captures(marker),
         )
         assert enrollment.status_code == 201, enrollment.text
         body = enrollment.json()
         assert body["template_status"] == "enrolled"
         assert body["template_count"] == 5
-        assert body["confirmation_required"] is True
+        assert body["confirmation_required"] is False
         assert "embedding" not in body and "embedding_ciphertext" not in body
         assert _active_template_count(harness.factory, student_id) == 5
     assert _template_audit_count(harness.factory) == 2

@@ -7,15 +7,20 @@ import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from PIL import Image, ImageDraw
 
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.gallery_cache import SessionGallery, SessionGalleryCache
-from presensi_ai_service.gallery_provider import GalleryProviderError
+from presensi_ai_service.gallery_provider import (
+    CoreApiGalleryProvider,
+    GalleryProviderError,
+)
 from presensi_ai_service.inference import RecognitionRunner
 from presensi_ai_service.main import create_app
 from recognition_core.domain import (
@@ -336,7 +341,11 @@ def test_empty_device_tokens_fail_closed_with_auth_misconfigured() -> None:
     assert response.json()["error"]["code"] == "auth_misconfigured"
 
 
-def test_open_auth_survives_only_when_gallery_validation_is_delegated() -> None:
+def test_open_auth_survives_only_when_gallery_validation_is_delegated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core_get = AsyncMock(side_effect=GalleryProviderError(None))
+    monkeypatch.setattr(CoreApiGalleryProvider, "_get", core_get)
     app = _app(
         settings=_settings(
             device_tokens={},
@@ -357,9 +366,9 @@ def test_open_auth_survives_only_when_gallery_validation_is_delegated() -> None:
 
     response = asyncio.run(exercise())
 
-    # core-api.test is unreachable, so session validation fails AFTER device
-    # auth passes: the request must get past auth (no auth_misconfigured) and
-    # fail at the delegated Core API validation step instead.
+    # The simulated outage occurs only after delegated validation is reached.
+    # The fixture does not depend on DNS, proxy settings, or the network.
+    core_get.assert_awaited_once()
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "core_api_unavailable"
 

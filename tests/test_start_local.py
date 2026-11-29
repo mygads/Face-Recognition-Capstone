@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
-from pytest import MonkeyPatch
+import pytest
+from pytest import CaptureFixture, MonkeyPatch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "start-local.py"
 SPEC = importlib.util.spec_from_file_location("presensi_start_local", SCRIPT)
@@ -95,3 +97,73 @@ def test_skipping_model_download_is_persisted(
     monkeypatch.setattr(start_local, "local_models_are_verified", lambda: False)
     assert start_local.setup_local_models("edge", "skip") is False
     assert start_local.read_local_env_setting("PRESENSI_LOCAL_MODEL_SETUP") == "skipped"
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_start_local_passes_project_and_prints_matching_stop_command(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str], windows: bool
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        start_local, "os", SimpleNamespace(name="nt" if windows else "posix")
+    )
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda profile: profile)
+    monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
+    monkeypatch.setattr(start_local, "ensure_web_dependencies", lambda: True)
+    monkeypatch.setattr(start_local, "run", lambda command: calls.append(command) or 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "scripts/start-local.py",
+            "--profile",
+            "central",
+            "--compose-project",
+            "lab-pilot",
+        ],
+    )
+
+    assert start_local.main() == 0
+    assert calls[0][1:] == [
+        "scripts/dev.py",
+        "dev-up",
+        "--compose-project",
+        "lab-pilot",
+        "--central",
+    ]
+    assert calls[1] == start_local.npm_command("--prefix", "apps/web", "run", "dev")
+    launcher = "py -3" if windows else "python3"
+    output = capsys.readouterr().out
+    assert f"{launcher} scripts/dev.py dev-down --compose-project lab-pilot" in output
+    assert "http://127.0.0.1:5173" in output
+
+
+def test_start_local_bad_project_stops_before_host_checks(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        start_local.shutil, "which", lambda _name: pytest.fail("checked")
+    )
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/start-local.py", "--compose-project", "../bad"]
+    )
+
+    with pytest.raises(SystemExit, match="2"):
+        start_local.main()
+
+
+def test_start_local_failed_up_prints_named_cleanup(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda _profile: "edge")
+    monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
+    monkeypatch.setattr(start_local, "run", lambda _command: 1)
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/start-local.py", "--compose-project=lab-pilot"]
+    )
+
+    assert start_local.main() == 1
+    assert (
+        "scripts/dev.py dev-down --compose-project lab-pilot" in capsys.readouterr().out
+    )

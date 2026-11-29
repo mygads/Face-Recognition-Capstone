@@ -1,22 +1,26 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import os
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.request_rate_limit import EnrollmentOperator
-from presensi_api.api.security.roles import RoleCode
-from presensi_api.api.security.scope import is_admin
+from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
+from presensi_api.api.security.scope import ensure_student_read, is_admin
 from presensi_api.api.v1.schemas.common import PageResponse, Pagination
 from presensi_api.api.v1.schemas.enrollment import (
     EnrollmentCaptureResultResponse,
+    EnrollmentCaptureReviewResponse,
     EnrollmentDuplicateWarning,
     EnrollmentStudentStatusResponse,
     FaceTemplateResponse,
@@ -45,6 +49,13 @@ from presensi_api.enrollment_processing import (
     EnrollmentProcessor,
     build_enrollment_processor,
     get_enrollment_processor,
+)
+from presensi_api.enrollment_review import (
+    MAX_REVIEW_TOKEN_LENGTH,
+    ReviewFacts,
+    ReviewReceipt,
+    issue_review_token,
+    verify_review_token,
 )
 from presensi_api.runtime_configuration import configuration_values
 from presensi_api.session_lifecycle import as_utc
@@ -147,33 +158,134 @@ def create_enrollment(
 
 
 @router.post(
-    "/enrollments/captures",
-    response_model=EnrollmentCaptureResultResponse,
-    status_code=status.HTTP_201_CREATED,
+    "/enrollments/captures/review",
+    response_model=EnrollmentCaptureReviewResponse,
     responses=OPENAPI_ERROR_RESPONSES,
-    summary="Process multiple enrollment captures and store encrypted templates",
+    summary="Review multiple enrollment captures without saving templates",
     description=(
-        "The API rejects invalid, low-quality, or multi-face captures. It stores "
-        "only encrypted embeddings and quality metadata; uploaded images are "
-        "discarded after request processing."
+        "Checks image quality and potential duplicates without saving images "
+        "or templates. A short-lived receipt binds the review to this "
+        "operator, student, model and exact capture set."
     ),
 )
-async def submit_enrollment_captures(
+async def review_enrollment_captures(
     student_id: Annotated[UUID, Form()],
     captures: Annotated[list[UploadFile], File(min_length=3, max_length=MAX_CAPTURES)],
     principal: EnrollmentOperator,
     session: DbSession,
+    response: Response,
+    processor: EnrollmentProcessor = Depends(configured_enrollment_processor),
+) -> EnrollmentCaptureReviewResponse:
+    _authorize_enrollment(session, principal, student_id)
+    uploaded_frames = await _read_enrollment_captures(captures)
+    processed = _process_enrollment_captures(processor, uploaded_frames)
+    keyring = require_face_template_keyring()
+    _check_no_active_enrollment(session, student_id, processed)
+    duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
+    facts = processed.review_facts(duplicate_count)
+    token, expires_at = issue_review_token(
+        principal.id, student_id, uploaded_frames, facts
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return EnrollmentCaptureReviewResponse(
+        student_id=student_id,
+        review_token=token,
+        expires_at=expires_at,
+        accepted_frames=facts.accepted_frames,
+        rejected_frames=facts.rejected_frames,
+        template_count=facts.template_count,
+        duplicate_warnings=_duplicate_warnings(duplicate_count),
+    )
+
+
+@router.post(
+    "/enrollments/captures",
+    response_model=EnrollmentCaptureResultResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses=OPENAPI_ERROR_RESPONSES,
+    summary="Confirm reviewed enrollment captures (deprecated alias)",
+    description="Requires a review receipt and explicit confirmation. Use /confirm.",
+    deprecated=True,
+)
+@router.post(
+    "/enrollments/captures/confirm",
+    response_model=EnrollmentCaptureResultResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses=OPENAPI_ERROR_RESPONSES,
+    summary="Confirm reviewed captures and store encrypted templates",
+    description=(
+        "Requires explicit confirmation and exactly the reviewed captures. "
+        "Rechecks authorization, image quality, and the current duplicate "
+        "warning before saving. Uploaded images are discarded."
+    ),
+)
+async def confirm_enrollment_captures(
+    student_id: Annotated[UUID, Form()],
+    captures: Annotated[list[UploadFile], File(min_length=3, max_length=MAX_CAPTURES)],
+    principal: EnrollmentOperator,
+    session: DbSession,
+    review_token: Annotated[
+        str | None, Form(max_length=MAX_REVIEW_TOKEN_LENGTH)
+    ] = None,
+    confirmed: Annotated[bool, Form()] = False,
     processor: EnrollmentProcessor = Depends(configured_enrollment_processor),
 ) -> EnrollmentCaptureResultResponse:
-    student = session.scalar(
-        select(Student).where(Student.id == student_id).with_for_update()
+    if not confirmed or not review_token:
+        raise ApiProblem(
+            422,
+            "enrollment_confirmation_required",
+            "Tinjau capture dan konfirmasi identitas sebelum menyimpan template.",
+        )
+    _authorize_enrollment(session, principal, student_id)
+    uploaded_frames = await _read_enrollment_captures(captures)
+    receipt = verify_review_token(
+        review_token, principal.id, student_id, uploaded_frames
     )
-    if student is None or not student.is_active:
+
+    # Upload reads finish before locking; no await while the student lock
+    # protects the duplicate-confirm check and the transaction below.
+    _authorize_enrollment(session, principal, student_id, lock_student=True)
+    receipt.assert_fresh()
+    previous = _previous_confirmation(session, principal, student_id, receipt)
+    if previous is not None:
+        return previous
+
+    processed = _process_enrollment_captures(processor, uploaded_frames)
+    keyring = require_face_template_keyring()
+    _check_no_active_enrollment(session, student_id, processed)
+    _lock_enrollment_model(session, processed)
+    duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
+    facts = processed.review_facts(duplicate_count)
+    receipt.assert_matches(facts)
+    _authorize_enrollment(session, principal, student_id)
+    receipt.assert_fresh()
+    return _persist_enrollment(
+        session,
+        principal,
+        student_id,
+        receipt.batch_id,
+        keyring,
+        processed,
+        duplicate_count,
+    )
+
+
+def _authorize_enrollment(
+    session: Session,
+    principal: AuthenticatedUser,
+    student_id: UUID,
+    *,
+    lock_student: bool = False,
+) -> None:
+    query = select(Student.is_active).where(Student.id == student_id)
+    if lock_student:
+        query = query.with_for_update()
+    if not session.scalar(query):
         raise ApiProblem(404, "student_not_found", "Siswa aktif tidak ditemukan.")
-    from presensi_api.api.security.scope import ensure_student_read as _esr
+    ensure_student_read(session, principal, student_id)
 
-    _esr(session, principal, student_id)
 
+async def _read_enrollment_captures(captures: list[UploadFile]) -> list[bytes]:
     uploaded_frames: list[bytes] = []
     total_bytes = 0
     for capture in captures:
@@ -198,7 +310,31 @@ async def submit_enrollment_captures(
                 413, "enrollment_upload_too_large", "Total capture melebihi 15 MB."
             )
         uploaded_frames.append(data)
+    return uploaded_frames
 
+
+@dataclass(frozen=True)
+class _ProcessedCaptures:
+    model_name: str
+    model_version: str
+    accepted_frames: int
+    rejected_frames: int
+    chosen: list[EnrollmentFrameResult]
+
+    def review_facts(self, duplicate_count: int) -> ReviewFacts:
+        return ReviewFacts(
+            model_name=self.model_name,
+            model_version=self.model_version,
+            accepted_frames=self.accepted_frames,
+            rejected_frames=self.rejected_frames,
+            template_count=len(self.chosen),
+            has_duplicate_warning=bool(duplicate_count),
+        )
+
+
+def _process_enrollment_captures(
+    processor: EnrollmentProcessor, uploaded_frames: list[bytes]
+) -> _ProcessedCaptures:
     results: list[EnrollmentFrameResult] = []
     for data in uploaded_frames:
         try:
@@ -211,7 +347,6 @@ async def submit_enrollment_captures(
             ) from exc
         results.append(result)
     accepted = [result for result in results if result.accepted]
-    rejected_count = len(results) - len(accepted)
     if len(accepted) < MIN_ACCEPTED_TEMPLATES:
         raise ApiProblem(
             422,
@@ -235,73 +370,188 @@ async def submit_enrollment_captures(
             "enrollment_embedding_missing",
             "Embedding hasil capture tidak lengkap.",
         )
+    return _ProcessedCaptures(
+        model_name,
+        model_version,
+        len(accepted),
+        len(results) - len(accepted),
+        chosen,
+    )
 
-    keyring = require_face_template_keyring()
-    active_existing = session.scalars(
-        select(FaceTemplate).where(
-            FaceTemplate.student_id == student_id,
-            FaceTemplate.model_name == model_name,
-            FaceTemplate.model_version == model_version,
-            FaceTemplate.revoked_at.is_(None),
+
+def _check_no_active_enrollment(
+    session: Session, student_id: UUID, processed: _ProcessedCaptures
+) -> None:
+    if (
+        session.scalar(
+            select(FaceTemplate.id)
+            .where(
+                FaceTemplate.student_id == student_id,
+                FaceTemplate.model_name == processed.model_name,
+                FaceTemplate.model_version == processed.model_version,
+                FaceTemplate.revoked_at.is_(None),
+            )
+            .limit(1)
         )
-    ).all()
-    if active_existing:
+        is not None
+    ):
         raise ApiProblem(
             409,
             "templates_already_enrolled",
             "Template aktif sudah ada. Cabut enrollment saat ini sebelum re-enroll.",
         )
 
-    duplicate_warnings = _find_duplicate_lookalikes(
+
+def _lock_enrollment_model(session: Session, processed: _ProcessedCaptures) -> None:
+    if session.get_bind().dialect.name != "postgresql":
+        return
+    # The production database is PostgreSQL. Serialize writes for the same
+    # model before the global comparison so two simultaneous confirmations
+    # cannot both review a view of the gallery missing the other new batch.
+    model_identity = json.dumps(
+        (processed.model_name, processed.model_version),
+        separators=(",", ":"),
+    ).encode()
+    lock_digest = hashlib.sha256(
+        b"presensi:enrollment-model:" + model_identity
+    ).digest()
+    lock_id = int.from_bytes(lock_digest[:8], "big", signed=True)
+    session.execute(select(func.pg_advisory_xact_lock(lock_id)))
+
+
+def _compare_enrollment(
+    session: Session,
+    keyring: FaceTemplateKeyring,
+    student_id: UUID,
+    processed: _ProcessedCaptures,
+) -> int:
+    return _count_duplicate_lookalikes(
         session,
         keyring,
         student_id=student_id,
-        model_name=model_name,
-        model_version=model_version,
+        model_name=processed.model_name,
+        model_version=processed.model_version,
         new_embeddings=tuple(
-            result.embedding for result in chosen if result.embedding is not None
+            result.embedding
+            for result in processed.chosen
+            if result.embedding is not None
         ),
     )
-    batch_id = uuid4()
-    created: list[FaceTemplate] = []
-    for result in chosen:
+
+
+def _duplicate_warnings(duplicate_count: int) -> list[EnrollmentDuplicateWarning]:
+    if duplicate_count:
+        return [EnrollmentDuplicateWarning(code="potential_duplicate")]
+    return []
+
+
+def _previous_confirmation(
+    session: Session,
+    principal: AuthenticatedUser,
+    student_id: UUID,
+    receipt: ReviewReceipt,
+) -> EnrollmentCaptureResultResponse | None:
+    audit = session.get(AuditLog, receipt.batch_id)
+    if audit is None:
+        return None
+    after = audit.after_state
+    if (
+        audit.action != "face_template.enrolled"
+        or audit.entity_id != receipt.batch_id
+        or audit.actor_user_id != principal.id
+        or after is None
+        or after.get("student_id") != str(student_id)
+        or after.get("explicitly_confirmed") is not True
+    ):
+        raise ApiProblem(409, "enrollment_conflict", "Enrollment tidak dapat disimpan.")
+    count = after.get("template_count")
+    accepted = after.get("accepted_frames")
+    rejected = after.get("rejected_frames")
+    warnings = after.get("duplicate_warning_count")
+    active = session.scalar(
+        select(func.count())
+        .select_from(FaceTemplate)
+        .where(
+            FaceTemplate.student_id == student_id,
+            FaceTemplate.enrollment_batch_id == receipt.batch_id,
+            FaceTemplate.revoked_at.is_(None),
+        )
+    )
+    if not (
+        isinstance(count, int)
+        and count == active
+        and 3 <= count <= 5
+        and isinstance(accepted, int)
+        and isinstance(rejected, int)
+        and isinstance(warnings, int)
+    ):
+        raise ApiProblem(
+            409,
+            "enrollment_review_changed",
+            "Batch ini sudah tidak aktif. Tinjau ulang capture sebelum menyimpan.",
+        )
+    return EnrollmentCaptureResultResponse(
+        student_id=student_id,
+        enrollment_batch_id=receipt.batch_id,
+        template_status="enrolled",
+        accepted_frames=accepted,
+        rejected_frames=rejected,
+        template_count=count,
+        duplicate_warnings=_duplicate_warnings(warnings),
+    )
+
+
+def _persist_enrollment(
+    session: Session,
+    principal: AuthenticatedUser,
+    student_id: UUID,
+    batch_id: UUID,
+    keyring: FaceTemplateKeyring,
+    processed: _ProcessedCaptures,
+    duplicate_warning_count: int,
+) -> EnrollmentCaptureResultResponse:
+    for result in processed.chosen:
         assert result.embedding is not None
         template_id = uuid4()
         encrypted = keyring.encrypt(
             result.embedding,
             template_id=template_id,
             student_id=student_id,
-            model_name=model_name,
-            model_version=model_version,
+            model_name=processed.model_name,
+            model_version=processed.model_version,
         )
-        template = FaceTemplate(
-            id=template_id,
-            student_id=student_id,
-            enrollment_batch_id=batch_id,
-            model_name=model_name,
-            model_version=model_version,
-            embedding_ciphertext=encrypted.ciphertext,
-            encryption_key_id=encrypted.key_id,
-            embedding_dimension=encrypted.dimension,
-            quality_metadata=dict(result.quality_metadata),
-            created_by_user_id=principal.id,
+        session.add(
+            FaceTemplate(
+                id=template_id,
+                student_id=student_id,
+                enrollment_batch_id=batch_id,
+                model_name=processed.model_name,
+                model_version=processed.model_version,
+                embedding_ciphertext=encrypted.ciphertext,
+                encryption_key_id=encrypted.key_id,
+                embedding_dimension=encrypted.dimension,
+                quality_metadata=dict(result.quality_metadata),
+                created_by_user_id=principal.id,
+            )
         )
-        created.append(template)
-        session.add(template)
     session.add(
         AuditLog(
+            # An existing durable primary key also acts as the one-time
+            # confirmation claim, atomically committed with all templates.
+            id=batch_id,
             actor_user_id=principal.id,
             action="face_template.enrolled",
             entity_type="face_template_batch",
             entity_id=batch_id,
             after_state={
                 "student_id": str(student_id),
-                "model_name": model_name,
-                "model_version": model_version,
-                "template_count": len(created),
-                "accepted_frames": len(accepted),
-                "rejected_frames": rejected_count,
-                "duplicate_warning_count": len(duplicate_warnings),
+                "model_name": processed.model_name,
+                "model_version": processed.model_version,
+                "template_count": len(processed.chosen),
+                "accepted_frames": processed.accepted_frames,
+                "rejected_frames": processed.rejected_frames,
+                "duplicate_warning_count": duplicate_warning_count,
+                "explicitly_confirmed": True,
             },
         )
     )
@@ -316,11 +566,10 @@ async def submit_enrollment_captures(
         student_id=student_id,
         enrollment_batch_id=batch_id,
         template_status="enrolled",
-        accepted_frames=len(accepted),
-        rejected_frames=rejected_count,
-        template_count=len(created),
-        duplicate_warnings=duplicate_warnings,
-        confirmation_required=True,
+        accepted_frames=processed.accepted_frames,
+        rejected_frames=processed.rejected_frames,
+        template_count=len(processed.chosen),
+        duplicate_warnings=_duplicate_warnings(duplicate_warning_count),
     )
 
 
@@ -339,9 +588,13 @@ def revoke_face_template_batch(
     selected = session.get(FaceTemplate, template_id)
     if selected is None:
         raise ApiProblem(404, "face_template_not_found", "Template tidak ditemukan.")
-    from presensi_api.api.security.scope import ensure_student_read as _esr2
-
-    _esr2(session, principal, selected.student_id)
+    ensure_student_read(session, principal, selected.student_id)
+    # Serialize with confirmation/retry for this same student, then see the
+    # latest state if another request revoked the batch while we waited.
+    session.execute(
+        select(Student.id).where(Student.id == selected.student_id).with_for_update()
+    )
+    session.refresh(selected)
     if selected.revoked_at is not None:
         raise ApiProblem(
             409, "face_template_already_revoked", "Template sudah dicabut."
@@ -465,7 +718,7 @@ def list_face_templates(
     )
 
 
-def _find_duplicate_lookalikes(
+def _count_duplicate_lookalikes(
     session: Session,
     keyring: FaceTemplateKeyring,
     *,
@@ -473,7 +726,8 @@ def _find_duplicate_lookalikes(
     model_name: str,
     model_version: str,
     new_embeddings: tuple[tuple[float, ...], ...],
-) -> list[EnrollmentDuplicateWarning]:
+) -> int:
+    """Keep the global comparison, but only return the capped audit count."""
     raw_threshold = os.getenv("PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD", "0.85")
     try:
         threshold = float(raw_threshold)
@@ -486,8 +740,10 @@ def _find_duplicate_lookalikes(
             503, "duplicate_threshold_invalid", "Duplicate review threshold is invalid."
         )
 
-    rows = session.execute(
-        select(FaceTemplate, Student.student_number, Student.full_name)
+    # Do not select candidate names or student numbers. Student IDs are only
+    # used internally for decryption and deduplicating matched templates.
+    templates = session.scalars(
+        select(FaceTemplate)
         .join(Student, Student.id == FaceTemplate.student_id)
         .where(
             FaceTemplate.student_id != student_id,
@@ -498,8 +754,8 @@ def _find_duplicate_lookalikes(
             Student.is_active.is_(True),
         )
     ).all()
-    max_by_student: dict[UUID, tuple[str, str, float]] = {}
-    for template, student_number, full_name in rows:
+    max_by_student: dict[UUID, float] = {}
+    for template in templates:
         if (
             template.embedding_ciphertext is None
             or template.encryption_key_id is None
@@ -526,24 +782,6 @@ def _find_duplicate_lookalikes(
             cosine_similarity(candidate, existing) for candidate in new_embeddings
         )
         current = max_by_student.get(template.student_id)
-        if current is None or similarity > current[2]:
-            max_by_student[template.student_id] = (
-                student_number,
-                full_name,
-                similarity,
-            )
-    warnings = [
-        EnrollmentDuplicateWarning(
-            student_id=candidate_id,
-            student_number=student_number,
-            full_name=full_name,
-            similarity=round(similarity, 5),
-        )
-        for candidate_id, (
-            student_number,
-            full_name,
-            similarity,
-        ) in max_by_student.items()
-        if similarity >= threshold
-    ]
-    return sorted(warnings, key=lambda item: item.similarity, reverse=True)[:5]
+        if current is None or similarity > current:
+            max_by_student[template.student_id] = similarity
+    return min(5, sum(score >= threshold for score in max_by_student.values()))

@@ -65,6 +65,8 @@ def test_openapi_lists_each_versioned_router_group() -> None:
         "/api/v1/enrollments",
         "/api/v1/enrollments/class-status",
         "/api/v1/enrollments/captures",
+        "/api/v1/enrollments/captures/review",
+        "/api/v1/enrollments/captures/confirm",
         "/api/v1/face-templates",
         "/api/v1/attendance",
         "/api/v1/attendance/recognition-events",
@@ -89,6 +91,15 @@ def test_openapi_uses_pydantic_contract_and_shared_error_schema() -> None:
     assert "ErrorEnvelope" in schemas
     assert "EnrollmentStudentStatusResponse" in schemas
     assert "EnrollmentCaptureResultResponse" in schemas
+    assert "EnrollmentCaptureReviewResponse" in schemas
+    assert document["paths"]["/api/v1/enrollments/captures"]["post"]["deprecated"]
+    assert set(schemas["EnrollmentDuplicateWarning"]["properties"]) == {"code"}
+    assert (
+        schemas["EnrollmentCaptureResultResponse"]["properties"]["duplicate_warnings"][
+            "maxItems"
+        ]
+        == 1
+    )
     assert "RecognitionEventRequest" in schemas
     assert "RecognitionEventDecisionResponse" in schemas
     assert "SessionDashboardSnapshot" in schemas

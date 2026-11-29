@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, fail, raises
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "dev.py"
 SPEC = importlib.util.spec_from_file_location("presensi_dev_runner", SCRIPT)
@@ -34,3 +34,115 @@ def test_dev_up_runs_migrations_roles_and_bootstrap_after_compose(
     ]
     assert calls[2][-1] == "presensi_api.db.seed_roles"
     assert calls[3][-1] == "presensi_api.auth.bootstrap_admin"
+
+
+def test_named_dev_up_uses_one_project_for_start_migration_roles_and_admin(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: None)
+    monkeypatch.setattr(dev_runner, "run", lambda command: calls.append(command) or 0)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "scripts/dev.py",
+            "dev-up",
+            "--compose-project",
+            "lab-pilot_2",
+            "--central",
+            "--web-container",
+        ],
+    )
+
+    assert dev_runner.main() == 0
+    project = ["docker", "compose", "--project-name", "lab-pilot_2"]
+    assert calls == [
+        [
+            *project,
+            "--profile",
+            "central",
+            "--profile",
+            "web-container",
+            "up",
+            "--build",
+            "--detach",
+        ],
+        [*project, "run", "--rm", "api", "alembic", "upgrade", "head"],
+        [*project, "run", "--rm", "api", "python", "-m", "presensi_api.db.seed_roles"],
+        [
+            *project,
+            "run",
+            "--rm",
+            "api",
+            "python",
+            "-m",
+            "presensi_api.auth.bootstrap_admin",
+        ],
+    ]
+
+
+def test_named_down_targets_project_without_removing_volumes(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: None)
+    monkeypatch.setattr(dev_runner, "run", lambda command: calls.append(command) or 0)
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/dev.py", "dev-down", "--compose-project", "lab-pilot"]
+    )
+
+    assert dev_runner.main() == 0
+    assert calls == [
+        [
+            "docker",
+            "compose",
+            "--project-name",
+            "lab-pilot",
+            "--profile",
+            "central",
+            "--profile",
+            "web-container",
+            "down",
+        ]
+    ]
+
+
+def test_named_test_targets_project_for_config_and_both_test_containers(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: None)
+    monkeypatch.setattr(dev_runner, "run", lambda command: calls.append(command) or 0)
+    monkeypatch.setattr(dev_runner, "run_web_build", lambda: 0)
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/dev.py", "test", "--compose-project=lab-pilot"]
+    )
+
+    assert dev_runner.main() == 0
+    project = ["docker", "compose", "--project-name", "lab-pilot"]
+    assert len(calls) == 3
+    assert all(command[:4] == project for command in calls)
+    assert calls[0][4:] == ["config", "--quiet"]
+    assert calls[1][4:8] == ["run", "--build", "--rm", "--no-deps"]
+    assert calls[1][-1] == "/workspace/apps/api/tests"
+    assert calls[2][4:11] == [
+        "--profile",
+        "central",
+        "run",
+        "--build",
+        "--rm",
+        "--no-deps",
+        "ai-service",
+    ]
+
+
+def test_invalid_project_stops_before_environment_setup(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: fail("env setup called"))
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/dev.py", "dev-up", "--compose-project", "Lab/A"]
+    )
+
+    with raises(SystemExit, match="2"):
+        dev_runner.main()

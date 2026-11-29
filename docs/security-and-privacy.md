@@ -64,6 +64,10 @@ SaaS proposal is a stop-and-ask architecture change per AGENTS.md.
   configuration. Multipart parser spooling is configured to that same ceiling,
   so accepted request files stay in memory rather than rolling over to temporary
   disk files. Per-capture and aggregate enrollment limits remain in force.
+- Enrollment review does not persist captures, embeddings or active templates.
+  Confirmation requires the same operator, target, model state, and captures
+  covered by a signed short-lived receipt. Do not include receipts or uploads
+  in logs. Lookalike warnings carry no other student's identity or similarity.
 - `PRESENSI_DEVICE_API_REQUESTS_PER_MINUTE` defaults to 120 per authenticated
   device. `PRESENSI_ENROLLMENT_REQUESTS_PER_MINUTE` defaults to 10 per authorized
   operator. Login is guarded before Argon2/audit cost: at most

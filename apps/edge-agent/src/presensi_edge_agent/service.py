@@ -122,6 +122,7 @@ class EdgeService:
         self._preview_thread: threading.Thread | None = None
         self._frame_condition = threading.Condition()
         self._latest_frame: object | None = None
+        self._latest_frame_at = 0.0
         self._frame_sequence = 0
         self._active_session_id: UUID | None = None
         self._active_bundle: SessionCacheBundle | None = None
@@ -254,7 +255,7 @@ class EdgeService:
                 captured = self._next_camera_frame(last_sequence)
                 if captured is None:
                     continue
-                last_sequence, frame = captured
+                last_sequence, frame, _captured_at = captured
                 if frame is None or not self._camera_enabled:
                     continue
                 if self.preview is not None:
@@ -342,6 +343,7 @@ class EdgeService:
                     ok, frame, read_duration_ms = read_camera_frame(
                         self.camera, self.camera_metrics
                     )
+                    captured_at = time.monotonic()
                     if self.performance is not None:
                         self.performance.observe("camera_read_ms", read_duration_ms)
                     if not ok or frame is None:
@@ -350,7 +352,7 @@ class EdgeService:
                         self.performance.increment("camera_frames")
                     self.camera_metrics.record_frame(frame)
                     self._publish_camera_metrics()
-                    self._publish_camera_frame(frame)
+                    self._publish_camera_frame(frame, captured_at=captured_at)
                     if self.performance is not None:
                         self.performance.maybe_log()
                 except Exception as exc:
@@ -388,29 +390,37 @@ class EdgeService:
             captured = self._next_camera_frame(last_sequence)
             if captured is None:
                 continue
-            last_sequence, frame = captured
+            last_sequence, frame, captured_at = captured
             if frame is None or not self._camera_enabled:
                 preview.clear_frame()
                 continue
             if not (preview.has_active_viewer() or preview.has_kiosk_stream_consumer()):
                 continue
             preview_started = time.perf_counter_ns()
-            if preview.update_frame(frame) and self.performance is not None:
+            if (
+                preview.update_frame(frame, captured_at=captured_at)
+                and self.performance is not None
+            ):
                 self.performance.increment("preview_frames")
                 self.performance.observe(
                     "preview_encode_ms",
                     (time.perf_counter_ns() - preview_started) / 1_000_000,
                 )
 
-    def _publish_camera_frame(self, frame: object | None) -> None:
+    def _publish_camera_frame(
+        self, frame: object | None, *, captured_at: float | None = None
+    ) -> None:
         with self._frame_condition:
             self._latest_frame = frame
+            self._latest_frame_at = (
+                time.monotonic() if captured_at is None else captured_at
+            )
             self._frame_sequence += 1
             self._frame_condition.notify_all()
 
     def _next_camera_frame(
         self, last_sequence: int
-    ) -> tuple[int, object | None] | None:
+    ) -> tuple[int, object | None, float] | None:
         with self._frame_condition:
             self._frame_condition.wait_for(
                 lambda: (
@@ -420,7 +430,7 @@ class EdgeService:
             )
             if self._frame_sequence <= last_sequence:
                 return None
-            return self._frame_sequence, self._latest_frame
+            return self._frame_sequence, self._latest_frame, self._latest_frame_at
 
     def stop(self) -> None:
         self.stop_event.set()

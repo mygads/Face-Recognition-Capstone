@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Page, type Request as PlaywrightRequest } from '@playwright/test'
 import { stubNoActiveBrowserSession } from './session-fixture'
 
 const classId = 'class-enrollment-1'
@@ -37,16 +37,23 @@ async function stubLocalAgentPreview(
 ): Promise<void> {
   let sessionNumber = 0
   let streamRequestNumber = 0
+  let frameSequence = 0
   if (!baseURL) throw new Error('Enrollment preview fixture requires a Playwright baseURL')
   const origin = new URL(baseURL).origin
   const headers = {
     'access-control-allow-origin': origin,
     'access-control-allow-methods': 'GET, POST, DELETE, OPTIONS',
     'access-control-allow-headers': 'Authorization, Content-Type, X-Presensi-Preview-Token',
+    'access-control-expose-headers': 'X-Presensi-Frame-Sequence',
     'access-control-allow-private-network': 'true',
   }
   const pixel = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2lA3sAAAAASUVORK5CYII=',
+    'base64',
+  )
+  // A solid-color JPEG with no face; the suffix distinguishes the capture order.
+  const capturePixel = Buffer.from(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAT/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAABP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIwDg3//2Q==',
     'base64',
   )
   await page.route('http://127.0.0.1:8765/**', async (route) => {
@@ -101,10 +108,16 @@ async function stubLocalAgentPreview(
       if (options.failFirstStream && url.pathname === '/v1/stream' && streamRequestNumber++ === 0) {
         return route.fulfill({ status: 401, headers, json: { error: 'unauthorized' } })
       }
+      const isFrame = url.pathname === '/v1/frame.jpg'
+      if (isFrame) frameSequence += 1
       return route.fulfill({
         status: 200,
-        headers: { ...headers, 'content-type': 'image/png' },
-        body: pixel,
+        headers: {
+          ...headers,
+          'content-type': isFrame ? 'image/jpeg' : 'image/png',
+          ...(isFrame ? { 'X-Presensi-Frame-Sequence': String(frameSequence) } : {}),
+        },
+        body: isFrame ? Buffer.concat([capturePixel, Buffer.from(String(frameSequence))]) : pixel,
       })
     }
     return route.fulfill({ status: 404, headers, json: { error: 'not_found' } })
@@ -212,7 +225,37 @@ test('enrollment reconnects AI_EDGE stream after an expired preview token', asyn
   expect(corsFrame.frameBytes).toBeGreaterThan(0)
 })
 
-test('laborant captures a student, confirms identity, and advances to the next student', async ({
+async function capturedForm(request: PlaywrightRequest): Promise<{
+  form: FormData
+  bytes: string[]
+}> {
+  expect(request.method()).toBe('POST')
+  const contentType = request.headers()['content-type'] ?? ''
+  expect(contentType).toContain('multipart/form-data')
+  const body = request.postDataBuffer()
+  expect(body).not.toBeNull()
+  const form = await new Request('http://localhost/fixture', {
+    method: 'POST',
+    headers: { 'content-type': contentType },
+    body: Uint8Array.from(body!),
+  }).formData()
+  const captures = form.getAll('captures') as File[]
+  expect(captures.map((capture) => capture.type)).toEqual(Array(4).fill('image/jpeg'))
+  expect(captures.map((capture) => capture.name)).toEqual([
+    'capture-1.jpg',
+    'capture-2.jpg',
+    'capture-3.jpg',
+    'capture-4.jpg',
+  ])
+  return {
+    form,
+    bytes: await Promise.all(
+      captures.map(async (capture) => Buffer.from(await capture.arrayBuffer()).toString('hex')),
+    ),
+  }
+}
+
+test('laborant reviews before saving, recovers an uncertain confirmation, and advances without another write', async ({
   page,
   baseURL,
 }) => {
@@ -223,6 +266,12 @@ test('laborant captures a student, confirms identity, and advances to the next s
     [roster[1].id]: 'needs_reenrollment',
     [roster[2].id]: 'enrolled',
   }
+  let reviewRequests = 0
+  let confirmRequests = 0
+  let legacyRequests = 0
+  let persistedBatches = 0
+  let reviewedBytes: string[] = []
+  const reviewToken = 'synthetic-staged-review-a1'
 
   await page.route('**/api/v1/classes?**', (route) =>
     route.fulfill({
@@ -252,12 +301,42 @@ test('laborant captures a student, confirms identity, and advances to the next s
     }),
   )
   await page.route('**/api/v1/enrollments/captures', async (route) => {
-    const request = route.request()
-    expect(request.method()).toBe('POST')
-    expect(request.headers()['content-type']).toContain('multipart/form-data')
-    const payload = request.postDataBuffer()?.toString('latin1') ?? ''
-    expect(payload.match(/name="captures"/g)).toHaveLength(4)
-    templateStatus[roster[0].id] = 'enrolled'
+    legacyRequests += 1
+    await route.abort()
+  })
+  await page.route('**/api/v1/enrollments/captures/review', async (route) => {
+    reviewRequests += 1
+    const { form, bytes } = await capturedForm(route.request())
+    reviewedBytes = bytes
+    expect(new Set(reviewedBytes).size).toBe(4)
+    expect(form.get('student_id')).toBe(roster[0].id)
+    expect(form.has('review_token')).toBe(false)
+    expect(form.has('confirmed')).toBe(false)
+    await route.fulfill({
+      status: 200,
+      json: {
+        student_id: roster[0].id,
+        review_token: reviewToken,
+        expires_at: '2026-12-01T00:10:00Z',
+        accepted_frames: 4,
+        rejected_frames: 0,
+        template_count: 4,
+        duplicate_warnings: [{ code: 'potential_duplicate' }],
+      },
+    })
+  })
+  await page.route('**/api/v1/enrollments/captures/confirm', async (route) => {
+    confirmRequests += 1
+    const { form, bytes } = await capturedForm(route.request())
+    expect(bytes).toEqual(reviewedBytes)
+    expect(form.get('student_id')).toBe(roster[0].id)
+    expect(form.get('review_token')).toBe(reviewToken)
+    expect(form.get('confirmed')).toBe('true')
+    if (confirmRequests === 1) {
+      persistedBatches += 1
+      templateStatus[roster[0].id] = 'enrolled'
+      return route.abort('connectionreset')
+    }
     await route.fulfill({
       status: 201,
       json: {
@@ -267,15 +346,8 @@ test('laborant captures a student, confirms identity, and advances to the next s
         accepted_frames: 4,
         rejected_frames: 0,
         template_count: 4,
-        duplicate_warnings: [
-          {
-            student_id: roster[2].id,
-            student_number: roster[2].student_number,
-            full_name: roster[2].full_name,
-            similarity: 0.91,
-          },
-        ],
-        confirmation_required: true,
+        duplicate_warnings: [{ code: 'potential_duplicate' }],
+        confirmation_required: false,
       },
     })
   })
@@ -320,6 +392,11 @@ test('laborant captures a student, confirms identity, and advances to the next s
   // a dense local mesh and should not render a misleading face skeleton.
   await expect(page.locator('.face-overlay__skeleton')).toHaveCount(0)
   await expect(page.getByTestId('start-enrollment-capture')).toBeDisabled()
+  await expect(page.getByTestId('enrollment-save-notice')).toContainText(
+    'Pemeriksaan tidak menyimpan acuan',
+  )
+  expect(reviewRequests).toBe(0)
+  expect(confirmRequests).toBe(0)
   await page.getByTestId('enrollment-identity-confirmation').check()
   const observedCapturePoses = page.evaluate(
     () =>
@@ -356,20 +433,97 @@ test('laborant captures a student, confirms identity, and advances to the next s
   await expect(page.getByText(/4 dari 4 gambar diterima, 0 tidak digunakan/i)).toBeVisible({
     timeout: 10_000,
   })
+  const review = page.getByTestId('enrollment-review')
+  const warning = page.getByTestId('enrollment-lookalike-warning')
+  const confirm = page.getByTestId('confirm-enrollment-captures')
+  const target = page.getByTestId(`enrollment-student-${roster[0].id}`)
+  await expect(review).toBeFocused()
+  await expect(review).toContainText('Pemeriksaan ini belum menyimpan acuan')
+  await expect(warning).toContainText('sebelum menyimpan')
+  await expect(warning).not.toContainText('Synthetic Student Three')
+  await expect(target).toContainText('Belum terdaftar')
+  await expect(page.getByTestId('enrollment-lab-stream')).toHaveCount(0)
+  expect(reviewRequests).toBe(1)
+  expect(confirmRequests).toBe(0)
+  expect(persistedBatches).toBe(0)
+  expect(
+    await page.evaluate((token) => {
+      return [localStorage, sessionStorage].some((storage) =>
+        Object.values(storage).some((value) => String(value).includes(token)),
+      )
+    }, reviewToken),
+  ).toBe(false)
+
+  await confirm.click()
   await expect(
-    page.getByText(/Ada kemungkinan wajah mirip dengan Synthetic Student Three/),
+    page.getByRole('alert').filter({ hasText: 'Status simpan belum terkonfirmasi' }),
   ).toBeVisible()
+  await expect(target).toContainText('Belum terdaftar')
+  await expect(page.getByTestId('cancel-enrollment-review')).toHaveCount(0)
+  await expect(confirm).toHaveText('Coba lagi konfirmasi yang sama')
+  expect(confirmRequests).toBe(1)
+  await confirm.click()
+  await expect(warning).toContainText('Acuan siswa ini sudah aktif')
+  await expect(target).toContainText('Terdaftar')
   await expect(page.getByText('0.91')).toHaveCount(0)
   await expect(page.getByText(/embedding|similarity|threshold/i)).toHaveCount(0)
 
-  await expect(page.getByTestId('confirm-enrollment-identity')).toHaveCount(0)
-  await expect(page.getByTestId('continue-enrollment')).toBeVisible()
+  await expect(confirm).toHaveCount(0)
+  await expect(page.getByTestId('continue-enrollment')).toHaveText('Ke siswa berikutnya')
   await page.getByTestId('continue-enrollment').click()
 
   await expect(page.getByTestId(`enrollment-student-${roster[1].id}`)).toHaveClass(
     /st-list__item--active/,
   )
   await expect(page.locator('p.st-alert--success')).toContainText('Synthetic Student Two dipilih')
+  expect(reviewRequests).toBe(1)
+  expect(confirmRequests).toBe(2)
+  expect(legacyRequests).toBe(0)
+  expect(persistedBatches).toBe(1)
+})
+
+test('laborant can cancel staged review without submitting activation', async ({
+  page,
+  baseURL,
+}) => {
+  await stubFallbackFirst(page)
+  await stubLocalAgentPreview(page, baseURL)
+  await stubEnrollmentRoster(page)
+  let confirmRequests = 0
+  await page.route('**/api/v1/enrollments/captures/review', (route) =>
+    route.fulfill({
+      status: 200,
+      json: {
+        student_id: roster[0].id,
+        review_token: 'discarded-review-token',
+        expires_at: '2026-12-01T00:10:00Z',
+        accepted_frames: 3,
+        rejected_frames: 1,
+        template_count: 3,
+        duplicate_warnings: [],
+      },
+    }),
+  )
+  await page.route('**/api/v1/enrollments/captures/confirm', async (route) => {
+    confirmRequests += 1
+    await route.abort()
+  })
+
+  await loginAsLaborant(page)
+  await page.getByTestId('enrollment-link').click()
+  await expect(page.getByTestId('enrollment-face-guidance')).toContainText('Wajah siap ditangkap')
+  await page.getByTestId('enrollment-identity-confirmation').check()
+  await page.getByTestId('start-enrollment-capture').click()
+  await page.getByTestId('cancel-enrollment-review').click({ timeout: 12_000 })
+  await expect(
+    page.getByRole('status').filter({ hasText: 'Pemeriksaan dibatalkan.' }),
+  ).toBeVisible()
+  await expect(page.getByTestId(`enrollment-student-${roster[0].id}`)).toContainText(
+    'Belum terdaftar',
+  )
+  await expect(page.getByTestId('confirm-enrollment-captures')).toHaveCount(0)
+  await expect(page.getByTestId('start-enrollment-capture')).toBeDisabled()
+  expect(confirmRequests).toBe(0)
 })
 
 test('laborant can revoke an active template before re-enrollment', async ({ page }) => {
@@ -456,5 +610,7 @@ test('laborant can revoke an active template before re-enrollment', async ({ pag
   await expect(page.locator('p.st-alert--success')).toContainText(
     'semua acuan wajah aktif sudah dicabut',
   )
-  await expect(page.getByTestId('start-enrollment-capture')).toHaveText('Daftar ulang siswa')
+  await expect(page.getByTestId('start-enrollment-capture')).toHaveText(
+    'Ambil & periksa gambar baru',
+  )
 })

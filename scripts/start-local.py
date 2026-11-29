@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -210,7 +211,19 @@ def main() -> int:
         const="skip",
         help="skip model provisioning for this run",
     )
+    parser.add_argument(
+        "--compose-project",
+        metavar="NAME",
+        help="use an explicit Docker Compose project (does not change host ports)",
+    )
     args = parser.parse_args()
+    if args.compose_project is not None and not re.fullmatch(
+        r"[a-z0-9][a-z0-9_-]*", args.compose_project
+    ):
+        parser.error(
+            "--compose-project must start with a lowercase letter or digit, "
+            "and contain only lowercase letters, digits, hyphens, or underscores"
+        )
 
     missing = [tool for tool in ("docker", "node", "npm") if shutil.which(tool) is None]
     if missing:
@@ -250,6 +263,14 @@ def main() -> int:
         "starting Vue Vite."
     )
     dev_command = [sys.executable, "scripts/dev.py", "dev-up"]
+    stop_command = (
+        "py -3 scripts/dev.py dev-down"
+        if os.name == "nt"
+        else "python3 scripts/dev.py dev-down"
+    )
+    if args.compose_project is not None:
+        dev_command.extend(("--compose-project", args.compose_project))
+        stop_command += f" --compose-project {args.compose_project}"
     if local_profile == "central":
         dev_command.append("--central")
         print(
@@ -263,20 +284,19 @@ def main() -> int:
             "their model files and thresholds are configured."
         )
     if run(dev_command) != 0:
+        if args.compose_project is not None:
+            print(f"Stop the named project if it partially started: {stop_command}")
         return 1
     if not ensure_web_dependencies():
         print(
             "Web dependency installation failed. PostgreSQL and API may still "
             "be running."
         )
+        if args.compose_project is not None:
+            print(f"Stop the API and database later with: {stop_command}")
         return 1
 
     print("Open http://127.0.0.1:5173. Press Ctrl+C to stop Vite.")
-    stop_command = (
-        "py -3 scripts/dev.py dev-down"
-        if os.name == "nt"
-        else "python3 scripts/dev.py dev-down"
-    )
     print(f"Stop the API and database later with: {stop_command}")
     try:
         return run(npm_command("--prefix", "apps/web", "run", "dev"))

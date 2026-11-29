@@ -2658,7 +2658,8 @@ def test_slow_preview_encode_does_not_block_camera_capture(tmp_path: Path) -> No
     encode_started = threading.Event()
     release_encode = threading.Event()
 
-    def slow_encode(_frame: object) -> bool:
+    def slow_encode(_frame: object, *, captured_at: float | None = None) -> bool:
+        assert captured_at is not None
         encode_started.set()
         release_encode.wait(timeout=2)
         return True

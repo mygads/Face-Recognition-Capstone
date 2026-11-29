@@ -213,6 +213,10 @@ cocok. Upgrade: backup dulu, checkout rilis terreview, rebuild, migrasi via
 service `migrate`, verifikasi health + smoke sesi; rollback = symlink/rilis
 sebelumnya + restore dump bila skema berubah.
 
+### Pilot Windows untuk PC kamera AI Edge
+
+Gunakan [runbook Windows](windows-lab-pilot.md) untuk preflight, commissioning, backup, rollback dan syarat perangkat lab. Jangan menjalankan skrip Windows dari branch bergerak pada instalasi aktif atau menganggap Windows boot otomatis tanpa uji akun dan kamera. Mekanisme rollback versi Windows dan migrasi server adalah dua pemeriksaan terpisah.
+
 ### Acceptance live (server + API + web nyata, kedua profile)
 
 Jalankan UAT reprodusibel `scripts/live-uat.py` (bootstrap→ganti

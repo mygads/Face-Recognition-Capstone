@@ -73,6 +73,139 @@ describe('camera preview confidence companion', () => {
     }
   })
 
+  it('recovers when AI Edge initially responds 503 before its service is ready', async () => {
+    vi.useFakeTimers()
+    const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
+    Object.defineProperty(window, 'location', {
+      value: { hostname: '127.0.0.1' },
+      configurable: true,
+      writable: true,
+    })
+    let opens = 0
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/session') && init?.method === 'POST') {
+        opens += 1
+        return opens === 1
+          ? { ok: false, status: 503 }
+          : { ok: true, status: 201, json: async () => ({ preview_token: 'ready-token' }) }
+      }
+      if (url.endsWith('/v1/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            device_id: 'dev-1',
+            camera_open: true,
+            session_active: false,
+            recognition_state: 'waiting_for_session',
+          }),
+        }
+      }
+      return { ok: true, status: 204 }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    try {
+      await flushPromises()
+      expect(opens).toBe(1)
+      expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+      expect(opens).toBe(2)
+      expect(wrapper.get('[data-testid="preview-stream-img"]').attributes('src')).toContain(
+        'ready-token',
+      )
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
+    }
+  })
+
+  it('marks a stalled MJPEG frame or status poll and resumes without replacing the stream', async () => {
+    vi.useFakeTimers()
+    const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
+    Object.defineProperty(window, 'location', {
+      value: { hostname: '127.0.0.1' },
+      configurable: true,
+      writable: true,
+    })
+    let opens = 0
+    let frameStatus: { frame_fresh?: boolean; frame_age_ms?: number | null } = {}
+    const goodStatus = () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        device_id: 'dev-1',
+        camera_open: true,
+        session_active: false,
+        recognition_state: 'waiting_for_session',
+        ...frameStatus,
+      }),
+    })
+    let hangStatus = false
+    let resolveStatus: ((result: ReturnType<typeof goodStatus>) => void) | undefined
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input)
+        if (url.endsWith('/v1/session') && init?.method === 'POST') {
+          opens += 1
+          return { ok: true, status: 201, json: async () => ({ preview_token: 'preview-token' }) }
+        }
+        if (url.endsWith('/v1/status')) {
+          return hangStatus
+            ? new Promise<ReturnType<typeof goodStatus>>((resolve) => {
+                resolveStatus = resolve
+              })
+            : goodStatus()
+        }
+        return { ok: true, status: 204 }
+      }),
+    )
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    const warning = '[data-testid="preview-stale-warning"]'
+    const image = '[data-testid="preview-stream-img"]'
+    try {
+      await flushPromises()
+      const originalImage = wrapper.get(image).element
+      const originalSource = wrapper.get(image).attributes('src')
+      // Older agents omit the new fields, so they aren't automatically stale.
+      expect(wrapper.find(warning).exists()).toBe(false)
+
+      frameStatus = { frame_fresh: false, frame_age_ms: null }
+      await vi.advanceTimersByTimeAsync(500)
+      expect(wrapper.get(warning).text()).toContain('Belum ada frame baru')
+
+      frameStatus = { frame_fresh: false, frame_age_ms: 4200 }
+      await vi.advanceTimersByTimeAsync(500)
+      expect(wrapper.get(warning).text()).toContain('Frame beku')
+      expect(wrapper.get(image).attributes('alt')).toBe('Frame terakhir, bukan video langsung')
+
+      frameStatus = { frame_fresh: true, frame_age_ms: 24 }
+      await vi.advanceTimersByTimeAsync(500)
+      expect(wrapper.find(warning).exists()).toBe(false)
+
+      hangStatus = true
+      await vi.advanceTimersByTimeAsync(3001)
+      expect(wrapper.get(warning).text()).toContain('Status kamera terputus')
+      expect(wrapper.get(image).attributes('alt')).toBe('Frame terakhir, bukan video langsung')
+
+      hangStatus = false
+      resolveStatus?.(goodStatus())
+      await flushPromises()
+      expect(wrapper.find(warning).exists()).toBe(false)
+      expect(wrapper.get(image).element).toBe(originalImage)
+      expect(wrapper.get(image).attributes('src')).toBe(originalSource)
+      expect(opens).toBe(1)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
+    }
+  })
+
   it('does not expose identity candidates before a session and never creates attendance', async () => {
     const fetchCalls: string[] = []
     const nowSeconds = Date.now() / 1000

@@ -183,6 +183,10 @@ upgrade head` single-head, dan seed roles+admin; API live di `:8017`, web
 live di `:4173`. Detail status: [backlog](backlog.md) baris P2-2. Panduan
 menjalankan ulang stack live ada di [deployment](deployment.md).
 
+## Acceptance Windows AI Edge
+
+Gunakan [checklist pilot Windows](windows-lab-pilot.md#4-target-dan-uji-lapangan). Pisahkan angka terukur dan target. Untuk otomatis, pastikan dua identitas berbeda dengan template aktif di galeri sesi, sampel sah serta independen untuk kalibrasi, liveness, dan bukti dari kamera sampai catatan Core API dan tampilan kiosk. Uji jaringan putus, stream berakhir normal, kamera macet, dan rollback dengan antrean. Tanpa syarat tersebut, jangan klaim siap produksi; pakai manual.
+
 ## Privasi pengujian
 
 Tanpa data anak di CI; tanpa foto siswa/minor di repo/fixture/laporan. Semua
