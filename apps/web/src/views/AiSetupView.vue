@@ -422,6 +422,7 @@ onBeforeUnmount(() => {
           :disabled="isLoading"
           @click="refreshReadiness(true)"
         >
+          <span class="st-material-icon" aria-hidden="true">refresh</span>
           {{ isLoading ? 'Memuat…' : 'Muat ulang' }}
         </UiButton>
       </template>
@@ -430,7 +431,11 @@ onBeforeUnmount(() => {
     <p v-if="errorMessage && !activeConfigModal" class="st-alert st-alert--error" role="alert">
       {{ errorMessage }}
     </p>
-    <p v-if="successMessage && !activeConfigModal" class="ai-setup-view__success" role="status">
+    <p
+      v-if="successMessage && !activeConfigModal"
+      class="ai-setup-view__success st-alert st-alert--success"
+      role="status"
+    >
       {{ successMessage }}
     </p>
 
@@ -503,7 +508,7 @@ onBeforeUnmount(() => {
                 data-testid="edit-capture-quality"
                 @click="openConfigModal('quality')"
               >
-                Konfigurasi
+                <span class="st-material-icon" aria-hidden="true">edit</span> Atur kualitas kamera
               </UiButton>
             </div>
           </article>
@@ -596,7 +601,7 @@ onBeforeUnmount(() => {
                 data-testid="edit-edge-recognition"
                 @click="openConfigModal('edge')"
               >
-                Konfigurasi
+                <span class="st-material-icon" aria-hidden="true">edit</span> Atur pengenalan
               </UiButton>
             </div>
           </article>

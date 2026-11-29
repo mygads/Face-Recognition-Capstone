@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
@@ -44,11 +46,17 @@ const filters = reactive({
 const schedules = ref<Schedule[]>([])
 const sessions = ref<AttendanceSession[]>([])
 const auth = useAuthStore()
-const canExport = computed(() => {
-  const roles = auth.account?.roles ?? []
-  if (roles.includes('ADMIN')) return true
-  return (auth.account?.permissions as string[] | undefined)?.includes('reports_export') ?? false
-})
+function hasPermission(permission: string): boolean {
+  return (
+    auth.account?.roles.includes('ADMIN') === true ||
+    ((auth.account?.permissions ?? []) as string[]).includes(permission)
+  )
+}
+const canExport = computed(() => hasPermission('reports_export'))
+const canLoadScheduleOptions = computed(() => hasPermission('schedule_read'))
+const canLoadSessionOptions = computed(() => hasPermission('session_view'))
+const scheduleOptionsError = ref(false)
+const sessionOptionsError = ref(false)
 const scopeLabel = computed(() => {
   const roles = auth.account?.roles ?? []
   if (roles.includes('ADMIN')) return 'Cakupan: seluruh sekolah'
@@ -94,10 +102,12 @@ const visibleRows = computed(() => {
   )
 })
 const page = ref(0)
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const appliedQuery = ref<AttendanceReportQuery | null>(null)
 const isLoading = ref(false)
 const downloading = ref<'csv' | 'xlsx' | null>(null)
 const errorMessage = ref<string | null>(null)
+const reportLoadFailed = ref(false)
 const classOptions = computed(() => {
   const options = new Map<string, Schedule>()
   schedules.value.forEach((schedule) => options.set(schedule.class_id, schedule))
@@ -143,7 +153,9 @@ async function loadRows(query: AttendanceReportQuery): Promise<void> {
 }
 
 async function applyFilters(): Promise<void> {
+  if (isLoading.value) return
   page.value = 0
+  reportLoadFailed.value = false
   isLoading.value = true
   errorMessage.value = null
   const query = buildQuery(0)
@@ -157,6 +169,7 @@ async function applyFilters(): Promise<void> {
     rows.value = reportRows.items
     total.value = reportRows.pagination.total
   } catch (error) {
+    reportLoadFailed.value = true
     summary.value = null
     rows.value = []
     total.value = 0
@@ -167,16 +180,21 @@ async function applyFilters(): Promise<void> {
 }
 
 async function goToPage(nextPage: number): Promise<void> {
-  const totalPages = Math.max(1, Math.ceil(total.value / pageSize))
-  if (nextPage < 0 || nextPage >= totalPages || nextPage === page.value || !appliedQuery.value) {
+  if (
+    isLoading.value ||
+    nextPage < 0 ||
+    nextPage >= totalPages.value ||
+    nextPage === page.value ||
+    !appliedQuery.value
+  ) {
     return
   }
-  page.value = nextPage
   isLoading.value = true
   errorMessage.value = null
   try {
-    const query = { ...appliedQuery.value, offset: page.value * pageSize }
+    const query = { ...appliedQuery.value, offset: nextPage * pageSize }
     await loadRows(query)
+    page.value = nextPage
   } catch (error) {
     errorMessage.value = formatError(error)
   } finally {
@@ -221,6 +239,8 @@ function sessionLabel(session: AttendanceSession): string {
 }
 
 function resetFilters(): void {
+  if (isLoading.value) return
+  tableSearch.value = ''
   Object.assign(filters, {
     starts_on: localDate(-6),
     ends_on: localDate(0),
@@ -233,16 +253,23 @@ function resetFilters(): void {
   void applyFilters()
 }
 
-async function loadOptions(): Promise<void> {
+async function loadScheduleOptions(): Promise<void> {
+  if (!canLoadScheduleOptions.value) return
   try {
-    const [schedulePage, sessionPage] = await Promise.all([
-      listSchedules({ limit: 100, offset: 0 }),
-      listAttendanceSessions({ limit: 100, offset: 0 }),
-    ])
+    const schedulePage = await listSchedules({ limit: 100, offset: 0 })
     schedules.value = schedulePage.items
+  } catch {
+    scheduleOptionsError.value = true
+  }
+}
+
+async function loadSessionOptions(): Promise<void> {
+  if (!canLoadSessionOptions.value) return
+  try {
+    const sessionPage = await listAttendanceSessions({ limit: 100, offset: 0 })
     sessions.value = sessionPage.items
-  } catch (error) {
-    errorMessage.value = formatError(error)
+  } catch {
+    sessionOptionsError.value = true
   }
 }
 
@@ -260,7 +287,7 @@ onMounted(async () => {
   if (pick('session_id')) filters.session_id = pick('session_id')
   if (pick('starts_on')) filters.starts_on = pick('starts_on')
   if (pick('ends_on')) filters.ends_on = pick('ends_on')
-  await Promise.all([loadOptions(), applyFilters()])
+  await Promise.all([loadScheduleOptions(), loadSessionOptions(), applyFilters()])
 })
 </script>
 
@@ -302,10 +329,12 @@ onMounted(async () => {
 
     <UiCard title="Filter Parameter Laporan">
       <template #header>
-        <UiButton variant="secondary" type="button" @click="resetFilters">Reset Semua</UiButton>
+        <UiButton variant="secondary" type="button" :disabled="isLoading" @click="resetFilters">
+          Reset filter
+        </UiButton>
       </template>
       <form aria-label="Filter laporan" @submit.prevent="applyFilters">
-        <div class="reports__filters">
+        <div class="reports__filters st-data-filter-grid">
           <label class="st-field"
             ><span>Mulai tanggal</span><UiInput v-model="filters.starts_on" type="date" required
           /></label>
@@ -317,9 +346,9 @@ onMounted(async () => {
             ><span>Siswa · NIS/NISN</span
             ><UiInput v-model="filters.student_number" type="text" placeholder="cth. 2401"
           /></label>
-          <label class="st-field"
+          <label v-if="canLoadScheduleOptions" class="st-field"
             ><span>Laboratorium</span>
-            <UiSelect v-model="filters.laboratory_id">
+            <UiSelect v-model="filters.laboratory_id" :disabled="scheduleOptionsError">
               <option value="">Semua laboratorium</option>
               <option
                 v-for="lab in laboratoryOptions"
@@ -330,18 +359,18 @@ onMounted(async () => {
               </option>
             </UiSelect>
           </label>
-          <label class="st-field"
+          <label v-if="canLoadScheduleOptions" class="st-field"
             ><span>Kelas</span>
-            <UiSelect v-model="filters.class_id">
+            <UiSelect v-model="filters.class_id" :disabled="scheduleOptionsError">
               <option value="">Semua kelas</option>
               <option v-for="cls in classOptions" :key="cls.class_id" :value="cls.class_id">
                 {{ cls.class_name }}
               </option>
             </UiSelect>
           </label>
-          <label class="st-field"
+          <label v-if="canLoadSessionOptions" class="st-field"
             ><span>Sesi Praktikum</span>
-            <UiSelect v-model="filters.session_id">
+            <UiSelect v-model="filters.session_id" :disabled="sessionOptionsError">
               <option value="">Semua sesi</option>
               <option v-for="session in sessions" :key="session.id" :value="session.id">
                 {{ sessionLabel(session) }}
@@ -360,7 +389,16 @@ onMounted(async () => {
             </UiSelect>
           </label>
         </div>
-        <div style="display: flex; gap: 8px; margin-top: 12px">
+        <p v-if="!canLoadScheduleOptions || !canLoadSessionOptions" class="st-table__muted">
+          Pilihan filter mengikuti izin jadwal dan sesi akun ini.
+        </p>
+        <p v-if="scheduleOptionsError" class="st-table__muted" role="status">
+          Pilihan kelas dan laboratorium belum dapat dimuat. Filter lain tetap tersedia.
+        </p>
+        <p v-if="sessionOptionsError" class="st-table__muted" role="status">
+          Pilihan sesi belum dapat dimuat. Filter lain tetap tersedia.
+        </p>
+        <div class="st-data-filter-actions">
           <UiButton variant="primary" type="submit" :disabled="isLoading">{{
             isLoading ? 'Memuat…' : 'Terapkan filter'
           }}</UiButton>
@@ -374,7 +412,7 @@ onMounted(async () => {
       <UiStat
         label="Total terdaftar"
         :value="summary.total_rows"
-        :caption="`${total} baris pada halaman ini`"
+        :caption="`${total} baris untuk filter ini`"
         icon="groups"
         :progress="100"
       />
@@ -421,117 +459,121 @@ onMounted(async () => {
         <div class="reports__tabletools">
           <UiSearchInput
             v-model="tableSearch"
-            placeholder="Cari NIS atau Nama Siswa…"
+            placeholder="Cari di halaman ini…"
             aria-label="Cari NIS atau nama siswa"
           />
           <details class="st-coltoggle">
             <summary><span class="st-material-icon" aria-hidden="true">tune</span>Kolom</summary>
             <div class="st-coltoggle__panel" role="group" aria-label="Visibilitas kolom">
               <label v-for="c in reportColumns" :key="c.key">
-                <input v-model="hiddenCols" type="checkbox" :value="c.key" /> {{ c.label }}
+                <input
+                  v-model="hiddenCols"
+                  type="checkbox"
+                  :value="c.key"
+                  :disabled="visibleColCount === 1 && colVisible(c.key)"
+                />
+                {{ c.label }}
               </label>
             </div>
           </details>
         </div>
       </template>
-      <div class="st-tablewrap">
-        <table class="st-table reports__table">
-          <thead>
-            <tr>
-              <th v-if="colVisible('session_time')" scope="col">Waktu sesi</th>
-              <th v-if="colVisible('student')" scope="col">Siswa</th>
-              <th v-if="colVisible('class')" scope="col">Kelas</th>
-              <th v-if="colVisible('lab')" scope="col">Laboratorium</th>
-              <th v-if="colVisible('subject')" scope="col">Praktikum</th>
-              <th v-if="colVisible('teacher')" scope="col">Guru</th>
-              <th v-if="colVisible('status')" scope="col">Status</th>
-              <th v-if="colVisible('late')" scope="col">Terlambat</th>
-              <th v-if="colVisible('note')" scope="col">Catatan</th>
-              <th v-if="colVisible('recorded')" scope="col">Waktu tercatat</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="isLoading">
-              <td :colspan="visibleColCount"><UiEmptyState title="Memuat laporan…" /></td>
-            </tr>
-            <tr v-else-if="visibleRows.length === 0">
-              <td :colspan="visibleColCount">
-                <UiEmptyState title="Tidak ada data untuk filter ini." />
-              </td>
-            </tr>
-            <tr v-for="row in visibleRows" v-else :key="`${row.session_id}-${row.student_id}`">
-              <td v-if="colVisible('session_time')" data-label="Waktu sesi" class="st-table__mono">
-                {{ formatDate(row.session_opened_at) }}
-              </td>
-              <td v-if="colVisible('student')" data-label="Siswa">
-                <strong>{{ row.student_name }}</strong
-                ><span class="st-table__sub">{{ row.student_number }}</span>
-              </td>
-              <td v-if="colVisible('class')" data-label="Kelas">{{ row.class_name }}</td>
-              <td v-if="colVisible('lab')" data-label="Laboratorium">{{ row.laboratory_name }}</td>
-              <td v-if="colVisible('subject')" data-label="Praktikum">{{ row.subject }}</td>
-              <td v-if="colVisible('teacher')" data-label="Guru">{{ row.teacher_name }}</td>
-              <td v-if="colVisible('status')" data-label="Status">
-                <UiBadge
-                  :tone="
-                    row.status === 'present'
-                      ? 'present'
-                      : row.status === 'late'
-                        ? 'late'
-                        : row.status === 'absent'
-                          ? 'absent'
-                          : row.status === 'excused'
-                            ? 'excused'
-                            : 'neutral'
-                  "
-                  >{{ statusLabel(row.status) }}</UiBadge
-                >
-              </td>
-              <td v-if="colVisible('late')" data-label="Terlambat">
-                <small v-if="minutesLate(row) != null">telat {{ minutesLate(row) }} mnt</small>
-                <span v-else class="st-table__muted">-</span>
-              </td>
-              <td v-if="colVisible('note')" data-label="Catatan">
-                <small v-if="row.note">{{ row.note }}</small>
-                <span v-else class="st-table__muted">-</span>
-              </td>
-              <td v-if="colVisible('recorded')" data-label="Waktu tercatat" class="st-table__mono">
-                {{ formatDate(row.recorded_at) }}
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <div
-        class="master-data__pagination"
-        aria-label="Navigasi halaman laporan"
-        style="display: flex; justify-content: space-between; align-items: center; margin-top: 12px"
+      <UiDataTable
+        caption="Rincian laporan kehadiran"
+        table-class="reports__table"
+        :busy="isLoading"
       >
-        <span class="st-table__muted">{{
-          total === 0
-            ? '0 baris'
-            : `${page * pageSize + 1}-${Math.min((page + 1) * pageSize, total)} dari ${total}`
-        }}</span>
-        <div style="display: flex; gap: 8px; align-items: center">
-          <UiButton
-            variant="secondary"
-            type="button"
-            :disabled="page === 0 || isLoading"
-            @click="goToPage(page - 1)"
-            >Sebelumnya</UiButton
-          >
-          <span class="st-table__muted"
-            >Halaman {{ page + 1 }} dari {{ Math.max(1, Math.ceil(total / pageSize)) }}</span
-          >
-          <UiButton
-            variant="secondary"
-            type="button"
-            :disabled="page + 1 >= Math.max(1, Math.ceil(total / pageSize)) || isLoading"
-            @click="goToPage(page + 1)"
-            >Berikutnya</UiButton
-          >
-        </div>
-      </div>
+        <thead>
+          <tr>
+            <th v-if="colVisible('session_time')" scope="col">Waktu sesi</th>
+            <th v-if="colVisible('student')" scope="col">Siswa</th>
+            <th v-if="colVisible('class')" scope="col">Kelas</th>
+            <th v-if="colVisible('lab')" scope="col">Laboratorium</th>
+            <th v-if="colVisible('subject')" scope="col">Praktikum</th>
+            <th v-if="colVisible('teacher')" scope="col">Guru</th>
+            <th v-if="colVisible('status')" scope="col">Status</th>
+            <th v-if="colVisible('late')" scope="col">Terlambat</th>
+            <th v-if="colVisible('note')" scope="col">Catatan</th>
+            <th v-if="colVisible('recorded')" scope="col">Waktu tercatat</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="isLoading">
+            <td :colspan="visibleColCount" class="st-table__empty">
+              <UiEmptyState title="Memuat laporan…" />
+            </td>
+          </tr>
+          <tr v-else-if="visibleRows.length === 0">
+            <td :colspan="visibleColCount" class="st-table__empty">
+              <UiEmptyState
+                :title="
+                  reportLoadFailed
+                    ? 'Laporan belum dapat dimuat'
+                    : tableSearch.trim()
+                      ? 'Tidak ada siswa yang cocok di halaman ini'
+                      : 'Tidak ada data untuk filter ini'
+                "
+                :description="
+                  reportLoadFailed
+                    ? 'Coba terapkan ulang filter untuk memuat data.'
+                    : tableSearch.trim()
+                      ? 'Ubah pencarian atau gunakan filter NIS/NISN untuk mencari seluruh hasil laporan.'
+                      : 'Ubah rentang tanggal atau filter untuk menampilkan laporan.'
+                "
+              />
+            </td>
+          </tr>
+          <tr v-for="row in visibleRows" v-else :key="`${row.session_id}-${row.student_id}`">
+            <td v-if="colVisible('session_time')" data-label="Waktu sesi" class="st-table__mono">
+              {{ formatDate(row.session_opened_at) }}
+            </td>
+            <td v-if="colVisible('student')" data-label="Siswa">
+              <strong>{{ row.student_name }}</strong
+              ><span class="st-table__sub">{{ row.student_number }}</span>
+            </td>
+            <td v-if="colVisible('class')" data-label="Kelas">{{ row.class_name }}</td>
+            <td v-if="colVisible('lab')" data-label="Laboratorium">{{ row.laboratory_name }}</td>
+            <td v-if="colVisible('subject')" data-label="Praktikum">{{ row.subject }}</td>
+            <td v-if="colVisible('teacher')" data-label="Guru">{{ row.teacher_name }}</td>
+            <td v-if="colVisible('status')" data-label="Status">
+              <UiBadge
+                :tone="
+                  row.status === 'present'
+                    ? 'present'
+                    : row.status === 'late'
+                      ? 'late'
+                      : row.status === 'absent'
+                        ? 'absent'
+                        : row.status === 'excused'
+                          ? 'excused'
+                          : 'neutral'
+                "
+                >{{ statusLabel(row.status) }}</UiBadge
+              >
+            </td>
+            <td v-if="colVisible('late')" data-label="Terlambat">
+              <small v-if="minutesLate(row) != null">telat {{ minutesLate(row) }} mnt</small>
+              <span v-else class="st-table__muted">-</span>
+            </td>
+            <td v-if="colVisible('note')" data-label="Catatan">
+              <small v-if="row.note">{{ row.note }}</small>
+              <span v-else class="st-table__muted">-</span>
+            </td>
+            <td v-if="colVisible('recorded')" data-label="Waktu tercatat" class="st-table__mono">
+              {{ formatDate(row.recorded_at) }}
+            </td>
+          </tr>
+        </tbody>
+      </UiDataTable>
+      <UiPagination
+        :page="page + 1"
+        :total-pages="totalPages"
+        :page-size="pageSize"
+        :total="total"
+        :disabled="isLoading"
+        label="baris laporan"
+        @update:page="goToPage($event - 1)"
+      />
     </UiCard>
 
     <UiCard

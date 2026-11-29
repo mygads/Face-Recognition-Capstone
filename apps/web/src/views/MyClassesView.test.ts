@@ -9,6 +9,9 @@ const api = vi.hoisted(() => ({
   listMyClasses: vi.fn(),
   getMyClass: vi.fn(),
   listTeacherAssignments: vi.fn(),
+  listClassLaboratories: vi.fn(),
+  listLaboratories: vi.fn(),
+  listSchedules: vi.fn(),
 }))
 
 vi.mock('../api/client', () => ({
@@ -77,6 +80,18 @@ beforeEach(() => {
     pagination: { total: 2 },
   })
   api.getMyClass.mockResolvedValue(detail)
+  api.listSchedules.mockResolvedValue({
+    items: [
+      {
+        class_id: 'class-1',
+        laboratory_name: 'Lab IPA Contoh',
+        subject: 'Praktikum IPA',
+        weekday: 2,
+        start_time: '09:00:00',
+        end_time: '11:00:00',
+      },
+    ],
+  })
   api.listTeacherAssignments.mockResolvedValue({
     items: [
       { class_id: 'class-1', starts_on: '2026-07-01', ends_on: '2027-06-30', is_substitute: false },
@@ -94,6 +109,9 @@ describe('my classes view (Stitch B02-07/08)', () => {
     expect(wrapper.text()).toContain('Buka Roster Siswa')
     expect(wrapper.text()).toContain('Aktif sampai 2027-06-30')
     expect(api.listMyClasses).toHaveBeenCalled()
+    expect(api.listClassLaboratories).not.toHaveBeenCalled()
+    expect(api.listLaboratories).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Lab IPA Contoh')
     wrapper.unmount()
   })
 

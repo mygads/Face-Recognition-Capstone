@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { useRouter } from 'vue-router'
+import UiCard from '../components/ui/UiCard.vue'
+import UiPageHeader from '../components/ui/UiPageHeader.vue'
 import PasswordChangeForm from '../components/PasswordChangeForm.vue'
 import { useAuthStore } from '../stores/auth'
 
@@ -13,13 +15,12 @@ async function finishPasswordChange(): Promise<void> {
 </script>
 
 <template>
-  <section class="auth-card" aria-labelledby="change-password-title">
-    <span class="auth-card__mark" aria-hidden="true">P</span>
-    <p class="auth-card__eyebrow">Keamanan akun</p>
-    <h1 id="change-password-title">Buat kata sandi baru</h1>
-    <p class="auth-card__description">
-      Kata sandi sementara hanya untuk masuk pertama kali. Ganti sekarang sebelum membuka aplikasi.
-    </p>
+  <UiCard>
+    <UiPageHeader
+      eyebrow="Keamanan akun"
+      title="Buat kata sandi baru"
+      description="Kata sandi sementara hanya untuk masuk pertama kali. Ganti sebelum membuka aplikasi."
+    />
     <PasswordChangeForm first-login @saved="finishPasswordChange" />
-  </section>
+  </UiCard>
 </template>

@@ -140,9 +140,7 @@ describe('enrollment revoke dialog', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    await wrapper
-      .find('[data-testid="enrollment-student-student-enrolled"] .st-rowbtn')
-      .trigger('click')
+    await wrapper.find('[data-testid="enrollment-select-student-enrolled"]').trigger('click')
     await flushPromises()
 
     const opener = wrapper.find('[data-testid="revoke-enrollment-template"]')
@@ -184,9 +182,7 @@ describe('enrollment revoke dialog', () => {
     const wrapper = mountView()
     await flushPromises()
 
-    await wrapper
-      .find('[data-testid="enrollment-student-student-enrolled"] .st-rowbtn')
-      .trigger('click')
+    await wrapper.find('[data-testid="enrollment-select-student-enrolled"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="revoke-enrollment-template"]').trigger('click')
     await wrapper
@@ -234,9 +230,7 @@ describe('enrollment camera source', () => {
     try {
       await flushPromises()
 
-      await wrapper
-        .find('[data-testid="enrollment-student-student-enrolled"] .st-rowbtn')
-        .trigger('click')
+      await wrapper.find('[data-testid="enrollment-select-student-enrolled"]').trigger('click')
       await flushPromises()
 
       expect(wrapper.find('[data-testid="enrollment-lab-stream"]').exists()).toBe(true)
@@ -372,9 +366,7 @@ describe('enrollment camera source', () => {
     api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent])
     const wrapper = mountView()
     await flushPromises()
-    await wrapper
-      .find('[data-testid="enrollment-student-student-pending"] .st-rowbtn')
-      .trigger('click')
+    await wrapper.find('[data-testid="enrollment-select-student-pending"]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-testid="enrollment-source-lab"]').setValue('lab')
     expect(wrapper.find('[data-testid="enrollment-lab-stream"]').exists()).toBe(true)

@@ -40,10 +40,13 @@ const canViewSessions = computed(
     perms.value.includes('session_operate'),
 )
 const canViewReports = computed(() => isAdmin.value || perms.value.includes('reports_read'))
+const canOperateDevices = computed(() => isAdmin.value || perms.value.includes('device_operate'))
+const canEnrollFaces = computed(() => isAdmin.value || perms.value.includes('enrollment_manage'))
 const firstName = computed(() => (auth.account?.full_name ?? 'Staf').split(' ').at(0) ?? 'Staf')
 
 const isLoading = ref(true)
 const pageError = ref<string | null>(null)
+const partialLoad = ref(false)
 const labFilter = ref('')
 const dateFilter = ref(jakartaDateInputValue())
 const dateInputRef = ref<HTMLInputElement | null>(null)
@@ -83,9 +86,32 @@ function errMsg(error: unknown): string {
 const visibleLabs = computed(() =>
   labFilter.value ? labs.value.filter((l) => l.id === labFilter.value) : labs.value,
 )
-const onlineDevices = computed(
-  () => devices.value.filter((d) => (d.health_status ?? 'unknown') === 'online').length,
+const visibleDevices = computed(() =>
+  labFilter.value
+    ? devices.value.filter((device) => device.laboratory_id === labFilter.value)
+    : devices.value,
 )
+const visibleSessions = computed(() => {
+  if (!labFilter.value) return activeSessions.value
+  const selectedLab = visibleLabs.value[0]
+  return selectedLab ? sessionsForLab(selectedLab.name) : []
+})
+const onlineDevices = computed(
+  () => visibleDevices.value.filter((d) => (d.health_status ?? 'unknown') === 'online').length,
+)
+const queue = computed(() => {
+  const reported = devices.value.filter(
+    (device) =>
+      device.health_status === 'online' &&
+      device.pending_events != null &&
+      device.dead_letter_events != null,
+  )
+  return {
+    reported: reported.length,
+    pending: reported.reduce((total, device) => total + (device.pending_events ?? 0), 0),
+    failed: reported.reduce((total, device) => total + (device.dead_letter_events ?? 0), 0),
+  }
+})
 
 function sessionsForLab(labName: string): AttendanceSession[] {
   return activeSessions.value.filter((s) => s.laboratory_name === labName)
@@ -119,10 +145,14 @@ function jakartaDateInputValue(): string {
 }
 
 async function loadAttendanceSummary(): Promise<void> {
-  if (!isAdmin.value || !dateFilter.value) return
+  if (!isAdmin.value) return
   const requestId = ++attendanceSummaryRequest
   attendanceSummary.value = null
   attendanceSummaryError.value = null
+  if (!dateFilter.value) {
+    attendanceSummaryLoading.value = false
+    return
+  }
   attendanceSummaryLoading.value = true
   try {
     const result = await getAttendanceReportSummary({
@@ -152,17 +182,24 @@ function openDatePicker(): void {
 async function load(): Promise<void> {
   isLoading.value = true
   pageError.value = null
+  partialLoad.value = false
+  function withFallback<T, U>(request: Promise<T>, fallback: U): Promise<T | U> {
+    return request.catch(() => {
+      partialLoad.value = true
+      return fallback
+    })
+  }
   try {
     if (isAdmin.value) {
       const [labPage, devPage, sessPage, riskPage] = await Promise.all([
-        listLaboratories({ limit: 100, offset: 0 }).catch(() => ({ items: [] as Laboratory[] })),
-        listDevices({ limit: 100, offset: 0 }).catch(() => ({ items: [] as Device[] })),
-        listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }).catch(() => ({
+        withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
+        withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] }),
+        withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
           items: [] as AttendanceSession[],
-        })),
-        listAtRiskStudents({ limit: 25, offset: 0 }).catch(() => ({
+        }),
+        withFallback(listAtRiskStudents({ limit: 25, offset: 0 }), {
           items: [] as AtRiskStudentRow[],
-        })),
+        }),
       ])
       labs.value = labPage.items ?? []
       devices.value = devPage.items ?? []
@@ -171,13 +208,13 @@ async function load(): Promise<void> {
       await loadAttendanceSummary()
     } else if (isTeacher.value) {
       const [clsPage, sessPage, riskPage] = await Promise.all([
-        listMyClasses({ limit: 50 }).catch(() => ({ items: [] as SchoolClass[] })),
-        listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }).catch(() => ({
+        withFallback(listMyClasses({ limit: 50 }), { items: [] as SchoolClass[] }),
+        withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
           items: [] as AttendanceSession[],
-        })),
-        listAtRiskStudents({ limit: 25, offset: 0 }).catch(() => ({
+        }),
+        withFallback(listAtRiskStudents({ limit: 25, offset: 0 }), {
           items: [] as AtRiskStudentRow[],
-        })),
+        }),
       ])
       myClasses.value = clsPage.items ?? []
       const classNames = new Set(myClasses.value.map((c) => c.name))
@@ -186,23 +223,28 @@ async function load(): Promise<void> {
     } else {
       const accountId = auth.account?.id
       const assign = accountId
-        ? await listLaborantAssignments(accountId).catch(() => ({
+        ? await withFallback(listLaborantAssignments(accountId), {
             items: [] as typeof myLabs.value,
-          }))
+          })
         : { items: [] as typeof myLabs.value }
       myLabs.value = assign.items ?? []
       const labNames = new Set(myLabs.value.map((a) => a.name ?? '').filter(Boolean))
       const [labPage, devPage, sessPage] = await Promise.all([
-        listLaboratories({ limit: 100, offset: 0 }).catch(() => ({ items: [] as Laboratory[] })),
-        listDevices({ limit: 100, offset: 0 }).catch(() => ({ items: [] as Device[] })),
+        withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
+        canOperateDevices.value
+          ? withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] })
+          : Promise.resolve({ items: [] as Device[] }),
         canViewSessions.value
-          ? listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }).catch(() => ({
+          ? withFallback(listAttendanceSessions({ status: 'active', limit: 100, offset: 0 }), {
               items: [] as AttendanceSession[],
-            }))
+            })
           : Promise.resolve({ items: [] as AttendanceSession[] }),
       ])
       labs.value = (labPage.items ?? []).filter((l) => labNames.has(l.name))
-      devices.value = (devPage.items ?? []).filter((d) => labNames.has(d.laboratory_name))
+      const assignedLabIds = new Set(myLabs.value.map((lab) => lab.laboratory_id))
+      devices.value = (devPage.items ?? []).filter((device) =>
+        assignedLabIds.has(device.laboratory_id),
+      )
       activeSessions.value = (sessPage.items ?? []).filter((s) => labNames.has(s.laboratory_name))
     }
   } catch (error) {
@@ -224,41 +266,58 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="st-page" data-testid="dashboard-page">
-    <div v-if="isLoading">Memuat ringkasan…</div>
-    <div v-else-if="pageError" class="master-data__alert" role="alert">{{ pageError }}</div>
+  <div class="st-page dashboard" data-testid="dashboard-page">
+    <UiCard v-if="isLoading"><p role="status">Memuat ringkasan…</p></UiCard>
+    <UiCard v-else-if="pageError">
+      <p class="master-data__alert" role="alert">{{ pageError }}</p>
+      <UiButton variant="outlined" @click="load">Coba lagi</UiButton>
+    </UiCard>
     <template v-else>
+      <div v-if="partialLoad" class="dashboard__warning" role="status">
+        <p>Sebagian ringkasan tidak dapat dimuat. Angka atau daftar yang kosong belum tentu nol.</p>
+        <UiButton variant="outlined" size="sm" @click="load">Muat ulang</UiButton>
+      </div>
       <!-- ADMIN -->
       <template v-if="isAdmin">
         <UiPageHeader
           title="Dashboard Admin"
+          eyebrow="Ruang kerja · Admin"
           description="Pantau presensi, kondisi kamera, dan siswa yang perlu perhatian."
         >
           <template #actions>
-            <UiSelect v-model="labFilter" aria-label="Filter laboratorium">
-              <option value="">Semua Laboratorium</option>
-              <option v-for="lab in labs" :key="lab.id" :value="lab.id">{{ lab.name }}</option>
-            </UiSelect>
-            <div class="dashboard__date-filter">
-              <input
-                ref="dateInputRef"
-                v-model="dateFilter"
-                class="st-input"
-                type="date"
-                aria-label="Filter tanggal"
-              />
-              <button
-                class="dashboard__calendar-button"
-                type="button"
-                aria-label="Buka kalender"
-                title="Buka kalender"
-                @click="openDatePicker"
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <path d="M7 2v3m10-3v3M4 9h16M5 4h14a1 1 0 0 1 1 1v15H4V5a1 1 0 0 1 1-1Z" />
-                  <path d="M8 13h2m4 0h2m-8 4h2m4 0h2" />
-                </svg>
-              </button>
+            <div class="dashboard__filters" role="group" aria-label="Filter dashboard">
+              <label class="dashboard__filter">
+                <span>Laboratorium</span>
+                <UiSelect v-model="labFilter" aria-label="Filter laboratorium">
+                  <option value="">Semua laboratorium</option>
+                  <option v-for="lab in labs" :key="lab.id" :value="lab.id">{{ lab.name }}</option>
+                </UiSelect>
+              </label>
+              <div class="dashboard__filter">
+                <label for="dashboard-date">Tanggal rekap</label>
+                <div class="dashboard__date-filter">
+                  <input
+                    id="dashboard-date"
+                    ref="dateInputRef"
+                    v-model="dateFilter"
+                    class="st-input"
+                    type="date"
+                    aria-label="Filter tanggal"
+                  />
+                  <button
+                    class="dashboard__calendar-button"
+                    type="button"
+                    aria-label="Buka kalender"
+                    title="Buka kalender"
+                    @click="openDatePicker"
+                  >
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M7 2v3m10-3v3M4 9h16M5 4h14a1 1 0 0 1 1 1v15H4V5a1 1 0 0 1 1-1Z" />
+                      <path d="M8 13h2m4 0h2m-8 4h2m4 0h2" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             </div>
           </template>
         </UiPageHeader>
@@ -267,23 +326,25 @@ onMounted(load)
           <UiCard>
             <p class="st-kpi__label">Sesi Praktikum Aktif</p>
             <p class="st-kpi__value">
-              {{ activeSessions.length }} Sesi
+              {{ visibleSessions.length }} Sesi
               <UiBadge
-                :tone="activeSessions.length ? 'present' : 'neutral'"
+                :tone="visibleSessions.length ? 'present' : 'neutral'"
                 data-testid="dashboard-active-session-status"
               >
-                {{ activeSessions.length ? 'Berjalan' : 'Tidak aktif' }}
+                {{ visibleSessions.length ? 'Berjalan' : 'Tidak aktif' }}
               </UiBadge>
             </p>
           </UiCard>
           <UiCard>
             <p class="st-kpi__label">Kesiapan Perangkat Kamera</p>
             <p class="st-kpi__value">
-              {{ onlineDevices }} / {{ devices.length }}
-              <UiBadge tone="present"
+              {{ onlineDevices }} / {{ visibleDevices.length }}
+              <UiBadge :tone="onlineDevices ? 'present' : 'neutral'"
                 >Online
                 {{
-                  devices.length ? Math.round((onlineDevices / devices.length) * 100) : 0
+                  visibleDevices.length
+                    ? Math.round((onlineDevices / visibleDevices.length) * 100)
+                    : 0
                 }}%</UiBadge
               >
             </p>
@@ -291,7 +352,7 @@ onMounted(load)
           <UiCard>
             <p class="st-kpi__label">Siswa Terpantau EWS</p>
             <p class="st-kpi__value">
-              {{ atRisk.length }} Siswa <UiBadge tone="neutral">Watchlist</UiBadge>
+              {{ atRisk.length }} Siswa <UiBadge tone="neutral">Seluruh sekolah</UiBadge>
             </p>
           </UiCard>
         </div>
@@ -301,7 +362,12 @@ onMounted(load)
           :subtitle="`Rekap kehadiran untuk ${dateFilter || 'tanggal yang dipilih'}`"
           data-testid="dashboard-attendance-summary"
         >
-          <p v-if="attendanceSummaryLoading" role="status">Memuat rekap presensi…</p>
+          <UiEmptyState
+            v-if="!dateFilter"
+            title="Pilih tanggal rekap"
+            description="Ringkasan kehadiran akan tampil untuk tanggal yang dipilih."
+          />
+          <p v-else-if="attendanceSummaryLoading" role="status">Memuat rekap presensi…</p>
           <p v-else-if="attendanceSummaryError" class="master-data__alert" role="alert">
             {{ attendanceSummaryError }}
           </p>
@@ -339,7 +405,13 @@ onMounted(load)
           </div>
         </UiCard>
 
+        <UiEmptyState
+          v-if="!visibleLabs.length"
+          title="Belum ada laboratorium"
+          description="Status sesi dan perangkat akan tampil setelah laboratorium terdaftar."
+        />
         <div
+          v-else
           class="st-grid2 dashboard__lab-grid"
           :class="{ 'dashboard__lab-grid--single': visibleLabs.length === 1 }"
         >
@@ -370,7 +442,7 @@ onMounted(load)
                   </p>
                 </div>
                 <UiButton variant="outlined" @click="go(`/app/sessions/${s.id}`)"
-                  >Detail Lab</UiButton
+                  >Detail sesi</UiButton
                 >
               </div>
               <UiEmptyState
@@ -444,6 +516,7 @@ onMounted(load)
       <template v-else-if="isTeacher">
         <UiPageHeader
           :title="`Selamat datang, ${firstName}`"
+          eyebrow="Ruang kerja · Guru"
           description="Pantau praktikum aktif dan rekapitulasi kehadiran kelas penugasan Anda"
         >
           <template #actions
@@ -524,6 +597,7 @@ onMounted(load)
       <template v-else>
         <UiPageHeader
           title="Dashboard Laboran"
+          eyebrow="Ruang kerja · Laboran"
           :description="
             myLabs.length
               ? `Kesiapan perangkat, sesi presensi, dan laporan operasional di ${myLabs.map((l) => l.name ?? l.code).join(', ')}`
@@ -535,8 +609,7 @@ onMounted(load)
           wajah dapat diakses.
         </div>
         <div class="st-grid2">
-          <UiCard title="Perangkat dan kamera">
-            <template #header><span /></template>
+          <UiCard v-if="canOperateDevices" title="Perangkat dan kamera">
             <div class="st-list">
               <div v-for="d in devices.slice(0, 3)" :key="d.device_id" class="st-listrow">
                 <div>
@@ -564,7 +637,7 @@ onMounted(load)
                 description="Perangkat laboratorium akan tampil di sini setelah ditugaskan."
               />
             </div>
-            <div style="margin-top: 12px">
+            <div class="dashboard__card-actions">
               <UiButton variant="primary" @click="go('/app/camera-preview')"
                 >Preview kamera</UiButton
               >
@@ -588,12 +661,32 @@ onMounted(load)
           </div>
         </div>
         <UiCard
+          v-if="canOperateDevices"
           title="Antrean dan sinkronisasi"
           subtitle="Status antrean pengiriman perangkat lab penugasan"
         >
-          <p class="st-kpi__value">0 menunggu <UiBadge tone="present">Tersinkron</UiBadge></p>
+          <UiEmptyState
+            v-if="!queue.reported"
+            title="Status antrean belum tersedia"
+            description="Perangkat harus online dan mengirim laporan antrean terlebih dahulu."
+          />
+          <template v-else>
+            <p class="st-kpi__value">
+              {{ queue.pending }} menunggu
+              <UiBadge :tone="queue.failed ? 'absent' : queue.pending ? 'late' : 'neutral'">
+                {{ queue.failed }} gagal dikirim
+              </UiBadge>
+            </p>
+            <p class="st-listrow__desc">
+              Data dari {{ queue.reported }} dari {{ devices.length }} perangkat penugasan.
+            </p>
+          </template>
         </UiCard>
-        <UiCard title="Pendaftaran Wajah" subtitle="Template wajah aktif siswa lab penugasan">
+        <UiCard
+          v-if="canEnrollFaces"
+          title="Pendaftaran Wajah"
+          subtitle="Template wajah aktif siswa lab penugasan"
+        >
           <UiButton variant="primary" @click="go('/app/enrollment')">Pendaftaran Wajah</UiButton>
         </UiCard>
       </template>
@@ -602,11 +695,30 @@ onMounted(load)
 </template>
 
 <style scoped>
+.dashboard__filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(8.5rem, 1fr));
+  align-items: end;
+  gap: 0.75rem;
+  max-width: 100%;
+}
+.dashboard__filter {
+  display: grid;
+  gap: 0.25rem;
+  min-width: 0;
+  color: var(--st-text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.dashboard__filter :deep(select) {
+  width: 100%;
+  min-width: 0;
+}
 .dashboard__date-filter {
   position: relative;
   display: flex;
   align-items: center;
-  width: min(230px, 100%);
+  width: 100%;
 }
 .dashboard__date-filter .st-input {
   width: 100%;
@@ -650,9 +762,33 @@ onMounted(load)
 .dashboard__attendance-summary {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
+.dashboard__card-actions {
+  margin-top: 0.75rem;
+}
+.dashboard__warning {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--st-border);
+  border-radius: var(--st-radius-sm);
+  background: var(--st-warning-tint);
+  color: var(--st-text-main);
+}
+.dashboard__warning p {
+  margin: 0;
+  font-size: 0.875rem;
+}
 @media (max-width: 760px) {
   .dashboard__attendance-summary {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .dashboard__filters {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 .st-kpi__label {

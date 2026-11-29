@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ApiError,
@@ -896,72 +898,77 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
         placeholder="Cari NIS atau Nama Siswa…"
         aria-label="Cari siswa"
       />
-      <div class="st-tablewrap" style="margin-top: 10px">
-        <table class="st-table">
-          <thead>
-            <tr>
-              <th>Nomor siswa</th>
-              <th>Nama lengkap</th>
-              <th>Status acuan</th>
-              <th><span class="st-table__actions">Tindakan</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-if="isLoading">
-              <td colspan="4"><UiEmptyState title="Memuat kelas dan siswa…" /></td>
-            </tr>
-            <tr v-else-if="!selectedClassId">
-              <td colspan="4"><UiEmptyState title="Belum ada kelas aktif untuk dipilih." /></td>
-            </tr>
-            <tr v-else-if="filteredStudents.length === 0">
-              <td colspan="4"><UiEmptyState title="Tidak ada siswa yang cocok." /></td>
-            </tr>
-            <tr
-              v-for="student in filteredStudents"
-              v-else
-              :key="student.id"
-              :data-testid="`enrollment-student-${student.id}`"
-              :class="{ 'st-list__item--active': student.id === selectedStudentId }"
-            >
-              <td class="st-table__mono">{{ student.student_number }}</td>
-              <td>
-                <span class="st-table__who"
-                  ><UiAvatar :name="student.full_name" />{{ student.full_name }}</span
-                >
-              </td>
-              <td>
-                <UiBadge
-                  :tone="
-                    student.template_status === 'enrolled'
-                      ? 'present'
-                      : student.template_status === 'needs_reenrollment'
-                        ? 'late'
-                        : 'neutral'
-                  "
-                >
-                  {{ statusLabel(student.template_status) }}
-                </UiBadge>
-              </td>
-              <td class="st-table__actions">
-                <button
-                  class="st-rowbtn"
-                  type="button"
-                  :disabled="isStarting"
-                  @click="selectStudent(student)"
-                >
-                  {{
-                    student.id === selectedStudentId
-                      ? 'Dipilih ✓'
-                      : student.template_status === 'enrolled'
-                        ? 'Ambil Ulang'
-                        : 'Mulai Pendaftaran'
-                  }}
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <UiDataTable caption="Daftar siswa untuk pendaftaran wajah" :busy="isLoading">
+        <thead>
+          <tr>
+            <th scope="col">Nomor siswa</th>
+            <th scope="col">Nama lengkap</th>
+            <th scope="col">Status acuan</th>
+            <th scope="col" class="st-table__actions">Tindakan</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="isLoading">
+            <td colspan="4" class="st-table__empty">
+              <UiEmptyState title="Memuat kelas dan siswa…" />
+            </td>
+          </tr>
+          <tr v-else-if="!selectedClassId">
+            <td colspan="4" class="st-table__empty">
+              <UiEmptyState title="Belum ada kelas aktif untuk dipilih." />
+            </td>
+          </tr>
+          <tr v-else-if="filteredStudents.length === 0">
+            <td colspan="4" class="st-table__empty">
+              <UiEmptyState title="Tidak ada siswa yang cocok." />
+            </td>
+          </tr>
+          <tr
+            v-for="student in filteredStudents"
+            v-else
+            :key="student.id"
+            :data-testid="`enrollment-student-${student.id}`"
+            :class="{ 'st-list__item--active': student.id === selectedStudentId }"
+          >
+            <td class="st-table__mono">{{ student.student_number }}</td>
+            <td>
+              <span class="st-table__who"
+                ><UiAvatar :name="student.full_name" />{{ student.full_name }}</span
+              >
+            </td>
+            <td>
+              <UiBadge
+                :tone="
+                  student.template_status === 'enrolled'
+                    ? 'present'
+                    : student.template_status === 'needs_reenrollment'
+                      ? 'late'
+                      : 'neutral'
+                "
+              >
+                {{ statusLabel(student.template_status) }}
+              </UiBadge>
+            </td>
+            <td class="st-table__actions">
+              <UiRowAction
+                :disabled="isStarting"
+                :data-testid="`enrollment-select-${student.id}`"
+                title="Pilih siswa untuk pendaftaran wajah"
+                icon="camera"
+                @click="selectStudent(student)"
+              >
+                {{
+                  student.id === selectedStudentId
+                    ? 'Dipilih ✓'
+                    : student.template_status === 'enrolled'
+                      ? 'Ambil Ulang'
+                      : 'Mulai Pendaftaran'
+                }}
+              </UiRowAction>
+            </td>
+          </tr>
+        </tbody>
+      </UiDataTable>
     </UiCard>
 
     <UiCard

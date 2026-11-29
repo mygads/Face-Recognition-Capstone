@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import UiAvatar from '../components/ui/UiAvatar.vue'
 import UiBadge from '../components/ui/UiBadge.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
 import UiDrawer from '../components/ui/UiDrawer.vue'
+import UiEmptyState from '../components/ui/UiEmptyState.vue'
 import UiField from '../components/ui/UiField.vue'
 import UiInput from '../components/ui/UiInput.vue'
 import UiModal from '../components/ui/UiModal.vue'
@@ -81,6 +84,9 @@ const markDrafts = reactive<
 const manualMarkMessage = ref<string | null>(null)
 const isAdmin = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
 const staffPermissions = computed(() => (auth.account?.permissions ?? []) as string[])
+const canReadReports = computed(
+  () => isAdmin.value || staffPermissions.value.includes('reports_read'),
+)
 const canOperateSessions = computed(
   () => isAdmin.value || isTeacher.value || staffPermissions.value.includes('session_operate'),
 )
@@ -991,61 +997,70 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     >
       <div class="st-sectionrow">
         <h2 id="history-title" class="st-section">Riwayat Sesi Terakhir</h2>
-        <RouterLink class="st-link" to="/app/reports">Lihat Semua Laporan →</RouterLink>
+        <RouterLink v-if="canReadReports" class="st-link" to="/app/reports"
+          >Lihat Semua Laporan →</RouterLink
+        >
       </div>
       <div class="st-card">
-        <div class="st-tablewrap">
-          <table class="st-table">
-            <thead>
-              <tr>
-                <th scope="col">Tanggal &amp; Waktu</th>
-                <th scope="col">Judul Praktikum</th>
-                <th scope="col">Ruang Lab</th>
-                <th scope="col">Statistik Siswa</th>
-                <th scope="col">Status Sesi</th>
-                <th scope="col" class="st-table__actions">Aksi</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-if="isLoading">
-                <td colspan="6" class="st-table__muted">Memuat sesi…</td>
-              </tr>
-              <tr v-else-if="!historySessions.length">
-                <td colspan="6" class="st-table__muted">Belum ada riwayat sesi.</td>
-              </tr>
-              <tr v-for="item in historySessions" v-else :key="item.id">
-                <td>{{ displayDateTime(item.opened_at, item.timezone_name) }}</td>
-                <td>
-                  <strong>{{ displaySessionSubject(item.subject) }}</strong
-                  ><br />
-                  <span class="st-table__muted">{{ item.class_name }}</span>
-                </td>
-                <td>{{ item.laboratory_name }}</td>
-                <td>{{ item.student_count }} siswa · grace {{ item.grace_period_minutes }} mnt</td>
-                <td>
-                  <span
-                    class="status-badge"
-                    :class="sessionStatusClass(item.status)"
-                    :data-testid="
-                      item.status === 'manual_override' ? 'session-status-override' : undefined
-                    "
-                    >{{ sessionStatusLabel(item.status) }}</span
-                  >
-                </td>
-                <td class="st-table__actions">
-                  <button
-                    type="button"
-                    class="st-link"
-                    :data-testid="'show-status-' + item.id"
-                    @click="showStatus(item)"
-                  >
-                    Lihat Rekap →
-                  </button>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <UiDataTable caption="Riwayat sesi presensi" :busy="isLoading">
+          <thead>
+            <tr>
+              <th scope="col">Tanggal &amp; Waktu</th>
+              <th scope="col">Judul Praktikum</th>
+              <th scope="col">Ruang Lab</th>
+              <th scope="col">Statistik Siswa</th>
+              <th scope="col">Status Sesi</th>
+              <th scope="col" class="st-table__actions">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="isLoading">
+              <td colspan="6" class="st-table__empty"><UiEmptyState title="Memuat sesi…" /></td>
+            </tr>
+            <tr v-else-if="!historySessions.length">
+              <td colspan="6" class="st-table__empty">
+                <UiEmptyState
+                  :title="pageError ? 'Riwayat sesi belum dapat dimuat' : 'Belum ada riwayat sesi'"
+                  :description="
+                    pageError
+                      ? 'Coba muat ulang halaman.'
+                      : 'Sesi yang selesai akan muncul di sini.'
+                  "
+                />
+              </td>
+            </tr>
+            <tr v-for="item in historySessions" v-else :key="item.id">
+              <td>{{ displayDateTime(item.opened_at, item.timezone_name) }}</td>
+              <td>
+                <strong>{{ displaySessionSubject(item.subject) }}</strong
+                ><br />
+                <span class="st-table__muted">{{ item.class_name }}</span>
+              </td>
+              <td>{{ item.laboratory_name }}</td>
+              <td>{{ item.student_count }} siswa · grace {{ item.grace_period_minutes }} mnt</td>
+              <td>
+                <span
+                  class="status-badge"
+                  :class="sessionStatusClass(item.status)"
+                  :data-testid="
+                    item.status === 'manual_override' ? 'session-status-override' : undefined
+                  "
+                  >{{ sessionStatusLabel(item.status) }}</span
+                >
+              </td>
+              <td class="st-table__actions">
+                <UiRowAction
+                  :data-testid="'show-status-' + item.id"
+                  title="Lihat rekap sesi"
+                  icon="view"
+                  @click="showStatus(item)"
+                >
+                  Lihat Rekap →
+                </UiRowAction>
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
       </div>
     </section>
 
@@ -1118,7 +1133,11 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
 
       <div class="st-card sessions-view__roster-card">
         <h3 class="st-card__title">Roster sesi</h3>
-        <form class="st-toolbar sessions-view__roster-toolbar" @submit.prevent>
+        <form
+          class="st-toolbar st-data-toolbar sessions-view__roster-toolbar"
+          role="search"
+          @submit.prevent
+        >
           <UiSearchInput
             v-model="rosterSearch"
             placeholder="Nama atau NIS…"
@@ -1147,76 +1166,72 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         <p v-else-if="filteredRoster.length === 0" class="st-table__muted">
           Tidak ada siswa yang cocok dengan pencarian atau filter.
         </p>
-        <div v-else class="st-tablewrap">
-          <table class="st-table" data-testid="roster-table">
-            <thead>
-              <tr>
-                <th scope="col">No</th>
-                <th scope="col">Nama Siswa</th>
-                <th scope="col">Waktu Presensi</th>
-                <th scope="col">Verifikasi</th>
-                <th scope="col">Status</th>
-                <th v-if="canManualMark" scope="col" class="st-table__actions">Aksi</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr
-                v-for="(entry, idx) in filteredRoster"
-                :key="entry.student_id"
-                data-testid="roster-row"
-              >
-                <td>{{ idx + 1 }}</td>
-                <td>
-                  <span class="st-identity">
-                    <UiAvatar :name="entry.full_name" />
-                    <span
-                      ><strong>{{ entry.full_name }}</strong
-                      ><br /><span class="st-table__muted">{{ entry.student_number }}</span></span
-                    >
-                  </span>
-                </td>
-                <td>
-                  <span v-if="entry.recorded_at">{{
-                    displayDateTime(entry.recorded_at, selected?.timezone_name ?? 'Asia/Jakarta')
-                  }}</span>
-                  <span v-else class="st-table__muted">-</span>
-                  <span v-if="entry.minutes_late != null">
-                    · telat {{ entry.minutes_late }} mnt</span
+        <UiDataTable v-else caption="Daftar presensi sesi" table-test-id="roster-table">
+          <thead>
+            <tr>
+              <th scope="col" class="st-table__numeric">No.</th>
+              <th scope="col">Nama Siswa</th>
+              <th scope="col">Waktu Presensi</th>
+              <th scope="col">Verifikasi</th>
+              <th scope="col">Status</th>
+              <th v-if="canManualMark" scope="col" class="st-table__actions">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="(entry, idx) in filteredRoster"
+              :key="entry.student_id"
+              data-testid="roster-row"
+            >
+              <td>{{ idx + 1 }}</td>
+              <td>
+                <span class="st-identity">
+                  <UiAvatar :name="entry.full_name" />
+                  <span
+                    ><strong>{{ entry.full_name }}</strong
+                    ><br /><span class="st-table__muted">{{ entry.student_number }}</span></span
                   >
-                </td>
-                <td class="st-table__muted">{{ entry.record_note ?? '-' }}</td>
-                <td>
-                  <UiBadge
-                    :tone="
-                      effectiveRosterStatus(entry) === 'present'
-                        ? 'present'
-                        : effectiveRosterStatus(entry) === 'late'
-                          ? 'late'
-                          : effectiveRosterStatus(entry) === 'excused'
-                            ? 'info'
-                            : effectiveRosterStatus(entry) === 'absent'
-                              ? 'absent'
-                              : 'neutral'
-                    "
-                  >
-                    {{ rosterStatusLabel(effectiveRosterStatus(entry)) }}
-                  </UiBadge>
-                </td>
-                <td v-if="canManualMark" class="st-table__actions">
-                  <UiButton
-                    variant="secondary"
-                    size="sm"
-                    :data-testid="'edit-attendance-' + entry.student_id"
-                    :aria-label="'Edit kehadiran ' + entry.full_name"
-                    @click="openAttendanceEditor(entry)"
-                  >
-                    Edit
-                  </UiButton>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+                </span>
+              </td>
+              <td>
+                <span v-if="entry.recorded_at">{{
+                  displayDateTime(entry.recorded_at, selected?.timezone_name ?? 'Asia/Jakarta')
+                }}</span>
+                <span v-else class="st-table__muted">-</span>
+                <span v-if="entry.minutes_late != null"> · telat {{ entry.minutes_late }} mnt</span>
+              </td>
+              <td class="st-table__muted">{{ entry.record_note ?? '-' }}</td>
+              <td>
+                <UiBadge
+                  :tone="
+                    effectiveRosterStatus(entry) === 'present'
+                      ? 'present'
+                      : effectiveRosterStatus(entry) === 'late'
+                        ? 'late'
+                        : effectiveRosterStatus(entry) === 'excused'
+                          ? 'info'
+                          : effectiveRosterStatus(entry) === 'absent'
+                            ? 'absent'
+                            : 'neutral'
+                  "
+                >
+                  {{ rosterStatusLabel(effectiveRosterStatus(entry)) }}
+                </UiBadge>
+              </td>
+              <td v-if="canManualMark" class="st-table__actions">
+                <UiRowAction
+                  :data-testid="'edit-attendance-' + entry.student_id"
+                  :aria-label="'Edit kehadiran ' + entry.full_name"
+                  title="Edit kehadiran"
+                  icon="edit"
+                  @click="openAttendanceEditor(entry)"
+                >
+                  Edit
+                </UiRowAction>
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
       </div>
 
       <p v-if="manualMarkMessage" class="st-alert st-alert--success" role="status">
@@ -1436,13 +1451,21 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
 <style scoped>
 .sessions-view {
   gap: 24px;
+  min-inline-size: 0;
 }
 
 .sessions-view__section,
 .sessions-view__detail {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
-  min-width: 0;
+  min-inline-size: 0;
+}
+
+.sessions-view__section > *,
+.sessions-view__detail > *,
+.sessions-view__roster-card > * {
+  min-inline-size: 0;
 }
 
 .sessions-view__section .st-sectionrow {
@@ -1641,6 +1664,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
 
 .sessions-view__roster-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   padding: 24px;
 }

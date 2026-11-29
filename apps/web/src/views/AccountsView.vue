@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
+import UiEmptyState from '../components/ui/UiEmptyState.vue'
 import { computed, onMounted, ref } from 'vue'
 import UiDrawer from '../components/ui/UiDrawer.vue'
 import { UiBadge, UiButton, UiInput, UiModal, UiPageHeader, UiSelect } from '../components/ui'
@@ -40,6 +44,11 @@ const createError = ref<string | null>(null)
 const createdMessage = ref<string | null>(null)
 const accounts = ref<Account[]>([])
 const accountsTotal = ref(0)
+const accountsPageSize = 20
+const accountsPage = ref(1)
+const accountsTotalPages = computed(() =>
+  Math.max(1, Math.ceil(accountsTotal.value / accountsPageSize)),
+)
 const isLoadingAccounts = ref(false)
 const accountsError = ref<string | null>(null)
 const selectedDetail = ref<AccountDetail | null>(null)
@@ -159,13 +168,17 @@ const setPasswordMessage = ref<string | null>(null)
 const setPasswordError = ref<string | null>(null)
 const isSettingPassword = ref(false)
 
-async function loadAccounts(): Promise<void> {
+async function loadAccounts(nextPage = accountsPage.value): Promise<void> {
   isLoadingAccounts.value = true
   accountsError.value = null
   try {
-    const page = await listAccounts({ limit: 100, offset: 0 })
+    const page = await listAccounts({
+      limit: accountsPageSize,
+      offset: (nextPage - 1) * accountsPageSize,
+    })
     accounts.value = page.items
     accountsTotal.value = page.pagination.total
+    accountsPage.value = nextPage
   } catch (error) {
     accountsError.value = formatError(error)
   } finally {
@@ -469,71 +482,85 @@ function closeCreate(): void {
           variant="secondary"
           type="button"
           :disabled="isLoadingAccounts"
-          @click="loadAccounts"
+          @click="loadAccounts()"
         >
           {{ isLoadingAccounts ? 'Memuat…' : 'Muat ulang' }}
         </UiButton>
       </div>
       <p v-if="accountsError" class="st-alert st-alert--error" role="alert">{{ accountsError }}</p>
-      <p v-else-if="isLoadingAccounts" class="accounts-view__hint">Memuat daftar akun…</p>
-      <p
-        v-else-if="accounts.length && accounts.length < accountsTotal"
-        class="accounts-view__hint"
-        role="status"
+      <UiDataTable
+        caption="Akun staf terdaftar"
+        data-testid="account-list"
+        :busy="isLoadingAccounts"
       >
-        Menampilkan {{ accounts.length }} dari {{ accountsTotal }} akun (100 terbaru). Gunakan
-        filter/paginasi API untuk sisanya.
-      </p>
-      <div v-else-if="accounts.length" class="st-tablewrap" data-testid="account-list">
-        <table class="st-table">
-          <thead>
-            <tr>
-              <th scope="col">Nama</th>
-              <th scope="col">Email</th>
-              <th scope="col">Role</th>
-              <th scope="col">Status</th>
-              <th scope="col">Aksi</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="account in accounts" :key="account.id">
-              <td class="st-table__mono">{{ account.full_name }}</td>
-              <td>{{ account.email }}</td>
-              <td>
-                <div class="accounts-view__roles">
-                  <UiBadge
-                    v-for="role in account.roles"
-                    :key="role"
-                    :tone="role === 'ADMIN' ? 'info' : 'neutral'"
-                  >
-                    {{ accountRoleLabel(role) }}
-                  </UiBadge>
-                  <span v-if="!account.roles.length" class="st-table__muted">Tanpa role</span>
-                </div>
-              </td>
-              <td>
-                <UiBadge :tone="account.is_active ? 'present' : 'absent'">
-                  {{ account.is_active ? 'Aktif' : 'Nonaktif' }}
-                </UiBadge>
-              </td>
-              <td class="st-table__actions">
-                <UiButton
-                  v-if="!account.roles.includes('ADMIN')"
-                  variant="secondary"
-                  type="button"
-                  :data-testid="'manage-' + account.id"
-                  :disabled="managingId === account.id"
-                  @click="selectAccount(account)"
+        <thead>
+          <tr>
+            <th scope="col">Nama</th>
+            <th scope="col">Email</th>
+            <th scope="col">Role</th>
+            <th scope="col">Status</th>
+            <th scope="col" class="st-table__actions">Aksi</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!accounts.length">
+            <td colspan="5" class="st-table__empty">
+              <UiEmptyState
+                :title="
+                  isLoadingAccounts
+                    ? 'Memuat daftar akun…'
+                    : accountsError
+                      ? 'Daftar akun belum dapat dimuat'
+                      : 'Belum ada akun staf terdaftar'
+                "
+              />
+            </td>
+          </tr>
+          <tr v-for="account in accounts" :key="account.id">
+            <td class="st-table__mono">{{ account.full_name }}</td>
+            <td>{{ account.email }}</td>
+            <td>
+              <div class="accounts-view__roles">
+                <UiBadge
+                  v-for="role in account.roles"
+                  :key="role"
+                  :tone="role === 'ADMIN' ? 'info' : 'neutral'"
                 >
-                  {{ managingId === account.id ? 'Membuka…' : 'Kelola' }}
-                </UiButton>
-                <span v-else class="st-table__muted" aria-label="Akun administrator"> — </span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="accounts-view__hint">Belum ada akun staf terdaftar.</p>
+                  {{ accountRoleLabel(role) }}
+                </UiBadge>
+                <span v-if="!account.roles.length" class="st-table__muted">Tanpa role</span>
+              </div>
+            </td>
+            <td>
+              <UiBadge :tone="account.is_active ? 'present' : 'absent'">
+                {{ account.is_active ? 'Aktif' : 'Nonaktif' }}
+              </UiBadge>
+            </td>
+            <td class="st-table__actions">
+              <UiRowAction
+                v-if="!account.roles.includes('ADMIN')"
+                :data-testid="'manage-' + account.id"
+                :disabled="managingId === account.id"
+                title="Kelola akun"
+                icon="edit"
+                @click="selectAccount(account)"
+              >
+                {{ managingId === account.id ? 'Membuka…' : 'Kelola' }}
+              </UiRowAction>
+              <span v-else class="st-table__muted" aria-label="Akun administrator"> — </span>
+            </td>
+          </tr>
+        </tbody>
+      </UiDataTable>
+      <UiPagination
+        :page="accountsPage"
+        :total-pages="accountsTotalPages"
+        :page-size="accountsPageSize"
+        :total="accountsTotal"
+        :disabled="isLoadingAccounts"
+        label="akun staf"
+        @update:page="loadAccounts"
+      />
     </section>
 
     <UiModal v-if="isCreateOpen" title="Tambah Staff" @close="closeCreate">

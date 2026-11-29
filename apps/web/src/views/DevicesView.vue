@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
+import UiSearchInput from '../components/ui/UiSearchInput.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { shouldPausePolling } from '../utils/visibility'
 import { useAuthStore } from '../stores/auth'
@@ -584,8 +588,8 @@ async function loadLaboratories(): Promise<void> {
 
 function submitSearch(): void {
   search.value = searchText.value.trim()
-  page.value = 0
-  void loadDevices()
+  if (page.value === 0) void loadDevices()
+  else page.value = 0
 }
 
 function openCreate(): void {
@@ -988,7 +992,11 @@ function goToPage(nextPage: number): void {
   page.value = nextPage
 }
 
-watch([page, statusFilter, includeInactive], () => void loadDevices())
+watch(page, () => void loadDevices())
+watch([statusFilter, includeInactive], () => {
+  if (page.value === 0) void loadDevices()
+  else page.value = 0
+})
 watch(isEdgeSetupWizard, (isOpen) => {
   if (wizardRefreshTimer) clearInterval(wizardRefreshTimer)
   if (isOpen) {
@@ -1341,13 +1349,11 @@ onBeforeUnmount(() => {
       </template>
     </UiModal>
 
-    <div class="devices-view__toolbar">
+    <div class="devices-view__toolbar st-data-toolbar">
       <form class="master-data__search" role="search" @submit.prevent="submitSearch">
-        <label class="visually-hidden" for="device-search">Cari perangkat atau laboratorium</label>
-        <UiInput
-          id="device-search"
+        <UiSearchInput
           v-model="searchText"
-          type="search"
+          aria-label="Cari perangkat atau laboratorium"
           placeholder="Cari perangkat atau laboratorium…"
         />
         <UiButton variant="secondary" type="submit">Cari</UiButton>
@@ -1445,180 +1451,176 @@ onBeforeUnmount(() => {
       </template>
     </UiModal>
 
-    <div class="st-tablewrap">
-      <table class="devices-view__table st-table">
-        <thead>
-          <tr>
-            <th scope="col">Perangkat</th>
-            <th scope="col">Laboratorium</th>
-            <th scope="col">Deployment</th>
-            <th scope="col">Versi app / model</th>
-            <th scope="col">Kamera &amp; kualitas</th>
-            <th scope="col">Heartbeat</th>
-            <th scope="col">Baca kamera p50 / p95</th>
-            <th scope="col">Status</th>
-            <th v-if="canManage" scope="col">Aksi</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="isLoading">
-            <td :colspan="canManage ? 9 : 8" class="master-data__empty">Memuat perangkat…</td>
-          </tr>
-          <tr v-else-if="devices.length === 0">
-            <td :colspan="canManage ? 9 : 8" class="master-data__empty">
-              Belum ada perangkat yang cocok.
-            </td>
-          </tr>
-          <tr v-for="device in devices" v-else :key="device.device_id">
-            <td data-label="Perangkat">
-              <strong>{{ device.name }}</strong>
-              <small>{{ device.device_id }}</small>
-            </td>
-            <td data-label="Laboratorium">
-              <strong>{{ device.laboratory_code }}</strong>
-              <small>{{ device.laboratory_name }}</small>
-            </td>
-            <td data-label="Deployment">{{ profileLabel(device.deployment_profile) }}</td>
-            <td data-label="Versi app / model">
-              <strong>{{ device.app_version ?? 'Belum dilaporkan' }}</strong>
-              <small>Model: {{ device.model_version ?? '-' }}</small>
-            </td>
-            <td data-label="Kamera & kualitas">
-              <strong>{{ cameraLabel(device) }}</strong>
-              <small v-if="!device.last_seen_at">
-                Menunggu agent terpasang dan kamera tersambung.
-              </small>
-              <small v-else-if="device.camera_enabled">{{ cameraModeLabel(device) }}</small>
-              <small v-else-if="device.camera_status === 'disabled'">
-                Kamera sudah ditutup oleh agent
-              </small>
-              <small v-else>Menunggu agent menghentikan kamera</small>
-              <small>Kualitas: {{ cameraQualityLabel(device) }}</small>
-              <small v-if="cameraQualitySourceLabel(device)">
-                {{ cameraQualitySourceLabel(device) }}
-              </small>
-              <RouterLink
-                v-if="canManage && device.deployment_profile === 'STB_GATEWAY'"
-                class="devices-view__camera-link"
-                to="/app/ai-setup"
-              >
-                Atur kualitas
-              </RouterLink>
-            </td>
-            <td data-label="Heartbeat">
-              {{ formatLastSeen(device.last_seen_at) }}
-              <small>Timeout {{ device.heartbeat_timeout_seconds }} detik</small>
-            </td>
-            <td
-              data-label="Baca kamera p50 / p95"
-              title="Waktu agent membaca frame kamera; p50/p95 dihitung dari 20–512 frame terakhir. Ini bukan latency pengenalan AI."
+    <UiDataTable
+      caption="Daftar perangkat presensi"
+      table-class="devices-view__table"
+      :busy="isLoading"
+    >
+      <thead>
+        <tr>
+          <th scope="col">Perangkat</th>
+          <th scope="col">Laboratorium</th>
+          <th scope="col">Deployment</th>
+          <th scope="col">Versi app / model</th>
+          <th scope="col">Kamera &amp; kualitas</th>
+          <th scope="col">Heartbeat</th>
+          <th scope="col">Baca kamera p50 / p95</th>
+          <th scope="col">Status</th>
+          <th v-if="canManage" scope="col" class="st-table__actions">Aksi</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-if="isLoading">
+          <td :colspan="canManage ? 9 : 8" class="master-data__empty st-table__empty">
+            Memuat perangkat…
+          </td>
+        </tr>
+        <tr v-else-if="devices.length === 0">
+          <td :colspan="canManage ? 9 : 8" class="master-data__empty st-table__empty">
+            Belum ada perangkat yang cocok.
+          </td>
+        </tr>
+        <tr v-for="device in devices" v-else :key="device.device_id">
+          <td data-label="Perangkat">
+            <strong>{{ device.name }}</strong>
+            <small>{{ device.device_id }}</small>
+          </td>
+          <td data-label="Laboratorium">
+            <strong>{{ device.laboratory_code }}</strong>
+            <small>{{ device.laboratory_name }}</small>
+          </td>
+          <td data-label="Deployment">{{ profileLabel(device.deployment_profile) }}</td>
+          <td data-label="Versi app / model">
+            <strong>{{ device.app_version ?? 'Belum dilaporkan' }}</strong>
+            <small>Model: {{ device.model_version ?? '-' }}</small>
+          </td>
+          <td data-label="Kamera & kualitas">
+            <strong>{{ cameraLabel(device) }}</strong>
+            <small v-if="!device.last_seen_at">
+              Menunggu agent terpasang dan kamera tersambung.
+            </small>
+            <small v-else-if="device.camera_enabled">{{ cameraModeLabel(device) }}</small>
+            <small v-else-if="device.camera_status === 'disabled'">
+              Kamera sudah ditutup oleh agent
+            </small>
+            <small v-else>Menunggu agent menghentikan kamera</small>
+            <small>Kualitas: {{ cameraQualityLabel(device) }}</small>
+            <small v-if="cameraQualitySourceLabel(device)">
+              {{ cameraQualitySourceLabel(device) }}
+            </small>
+            <RouterLink
+              v-if="canManage && device.deployment_profile === 'STB_GATEWAY'"
+              class="devices-view__camera-link"
+              to="/app/ai-setup"
             >
-              {{ cameraLatencyLabel(device) }}
-            </td>
-            <td data-label="Status">
-              <span
-                class="status-badge"
-                :class="`status-badge--${device.health_status}`"
-                :aria-label="`Status ${healthLabel(device.health_status)}`"
+              Atur kualitas
+            </RouterLink>
+          </td>
+          <td data-label="Heartbeat">
+            {{ formatLastSeen(device.last_seen_at) }}
+            <small>Timeout {{ device.heartbeat_timeout_seconds }} detik</small>
+          </td>
+          <td
+            data-label="Baca kamera p50 / p95"
+            title="Waktu agent membaca frame kamera; p50/p95 dihitung dari 20–512 frame terakhir. Ini bukan latency pengenalan AI."
+          >
+            {{ cameraLatencyLabel(device) }}
+          </td>
+          <td data-label="Status">
+            <span
+              class="status-badge"
+              :class="`status-badge--${device.health_status}`"
+              :aria-label="`Status ${healthLabel(device.health_status)}`"
+            >
+              {{ healthLabel(device.health_status) }}
+            </span>
+            <small v-if="!device.is_active">Nonaktif di registry.</small>
+            <small v-else-if="!device.last_seen_at">
+              Terdaftar aktif; agent belum mengirim heartbeat. Klik “Siapkan agent” untuk memasang
+              agent kamera.
+            </small>
+            <small v-else-if="device.health_status === 'offline'">
+              Heartbeat melewati batas waktu.
+            </small>
+            <small v-else-if="device.health_status === 'warning'">
+              {{ warningStatusMessage(device) }}
+            </small>
+          </td>
+          <td v-if="canManage" class="st-table__actions" data-label="Aksi">
+            <div class="devices-view__actions">
+              <UiRowAction title="Ubah perangkat" icon="edit" @click="openEdit(device)">
+                Ubah
+              </UiRowAction>
+              <UiRowAction
+                v-if="device.last_seen_at"
+                :disabled="!device.is_active || isCameraControlSaving"
+                :aria-label="device.camera_enabled ? 'Jeda kamera' : 'Aktifkan kamera'"
+                title="Ubah status kamera"
+                icon="toggle"
+                @click="toggleDeviceCamera(device)"
               >
-                {{ healthLabel(device.health_status) }}
-              </span>
-              <small v-if="!device.is_active">Nonaktif di registry.</small>
-              <small v-else-if="!device.last_seen_at">
-                Terdaftar aktif; agent belum mengirim heartbeat. Klik “Siapkan agent” untuk memasang
-                agent kamera.
-              </small>
-              <small v-else-if="device.health_status === 'offline'">
-                Heartbeat melewati batas waktu.
-              </small>
-              <small v-else-if="device.health_status === 'warning'">
-                {{ warningStatusMessage(device) }}
-              </small>
-            </td>
-            <td v-if="canManage" data-label="Aksi">
-              <div class="devices-view__actions">
-                <UiButton variant="text" type="button" @click="openEdit(device)"> Ubah </UiButton>
-                <UiButton
-                  v-if="device.last_seen_at"
-                  variant="secondary"
-                  type="button"
-                  :disabled="!device.is_active || isCameraControlSaving"
-                  :aria-label="device.camera_enabled ? 'Jeda kamera' : 'Aktifkan kamera'"
-                  @click="toggleDeviceCamera(device)"
-                >
-                  {{
-                    isCameraControlSaving
-                      ? 'Menerapkan…'
-                      : device.camera_enabled
-                        ? 'Jeda kamera'
-                        : 'Aktifkan kamera'
-                  }}
-                </UiButton>
-                <UiButton
-                  variant="secondary"
-                  type="button"
-                  :disabled="!device.is_active"
-                  :title="
-                    device.is_active
-                      ? device.last_seen_at
-                        ? 'Token untuk autentikasi AI_EDGE atau STB_GATEWAY ke Core API'
-                        : 'Lanjutkan wizard setup agent di PC kamera'
-                      : 'Aktifkan perangkat lebih dulu'
-                  "
-                  @click="
-                    device.deployment_profile === 'AI_EDGE' && !device.last_seen_at
-                      ? startEdgeSetup(device)
-                      : openCredential(device)
-                  "
-                >
-                  {{
-                    device.last_seen_at
-                      ? 'Kredensial'
-                      : device.deployment_profile === 'AI_EDGE'
-                        ? 'Lanjutkan setup'
-                        : 'Siapkan agent'
-                  }}
-                </UiButton>
-                <UiButton
-                  variant="danger"
-                  type="button"
-                  :aria-label="
-                    device.is_active
-                      ? `Nonaktifkan ${device.name}`
-                      : `Hapus permanen ${device.name}`
-                  "
-                  :title="
-                    device.is_active
-                      ? 'Menonaktifkan perangkat dan mencabut kredensialnya'
-                      : 'Menghapus perangkat nonaktif jika tidak memiliki riwayat atau layar kiosk'
-                  "
-                  @click="requestDeviceDeletion(device)"
-                >
-                  {{ device.is_active ? 'Hapus' : 'Hapus permanen' }}
-                </UiButton>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+                {{
+                  isCameraControlSaving
+                    ? 'Menerapkan…'
+                    : device.camera_enabled
+                      ? 'Jeda kamera'
+                      : 'Aktifkan kamera'
+                }}
+              </UiRowAction>
+              <UiRowAction
+                icon="key"
+                :disabled="!device.is_active"
+                :title="
+                  device.is_active
+                    ? device.last_seen_at
+                      ? 'Token untuk autentikasi AI_EDGE atau STB_GATEWAY ke Core API'
+                      : 'Lanjutkan wizard setup agent di PC kamera'
+                    : 'Aktifkan perangkat lebih dulu'
+                "
+                @click="
+                  device.deployment_profile === 'AI_EDGE' && !device.last_seen_at
+                    ? startEdgeSetup(device)
+                    : openCredential(device)
+                "
+              >
+                {{
+                  device.last_seen_at
+                    ? 'Kredensial'
+                    : device.deployment_profile === 'AI_EDGE'
+                      ? 'Lanjutkan setup'
+                      : 'Siapkan agent'
+                }}
+              </UiRowAction>
+              <UiRowAction
+                :aria-label="
+                  device.is_active ? `Nonaktifkan ${device.name}` : `Hapus permanen ${device.name}`
+                "
+                :title="
+                  device.is_active
+                    ? 'Menonaktifkan perangkat dan mencabut kredensialnya'
+                    : 'Menghapus perangkat nonaktif jika tidak memiliki riwayat atau layar kiosk'
+                "
+                icon="delete"
+                danger
+                @click="requestDeviceDeletion(device)"
+              >
+                {{ device.is_active ? 'Hapus' : 'Hapus permanen' }}
+              </UiRowAction>
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </UiDataTable>
 
-    <footer class="master-data__pagination">
-      <span>{{ total }} perangkat</span>
-      <div>
-        <UiButton variant="secondary" :disabled="page === 0" @click="goToPage(page - 1)">
-          Sebelumnya
-        </UiButton>
-        <span>Halaman {{ page + 1 }} dari {{ totalPages }}</span>
-        <UiButton
-          variant="secondary"
-          :disabled="page + 1 >= totalPages"
-          @click="goToPage(page + 1)"
-        >
-          Berikutnya
-        </UiButton>
-      </div>
-    </footer>
+    <UiPagination
+      :page="page + 1"
+      :total-pages="totalPages"
+      :page-size="pageSize"
+      :total="total"
+      :disabled="isLoading"
+      label="perangkat"
+      @update:page="goToPage($event - 1)"
+    />
 
     <div
       v-if="credentialDevice && !isEdgeSetupMinimized"
@@ -2124,74 +2126,42 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <div
+    <UiModal
       v-if="devicePendingDeletion"
-      class="devices-view__modal-backdrop"
-      role="presentation"
-      @click.self="closeDeviceDeletion"
+      :title="`${devicePendingDeletion.is_active ? 'Nonaktifkan' : 'Hapus permanen'} ${devicePendingDeletion.name}?`"
+      alert
+      aria-describedby="device-delete-description"
+      data-testid="device-delete-dialog"
+      @close="closeDeviceDeletion"
     >
-      <section
-        class="devices-view__credential-modal devices-view__delete-modal"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="device-delete-title"
-        aria-describedby="device-delete-description"
-        data-testid="device-delete-dialog"
-      >
-        <header class="devices-view__credential-heading">
-          <div>
-            <p class="master-data__eyebrow">
-              {{
-                devicePendingDeletion.is_active
-                  ? 'Konfirmasi penonaktifan'
-                  : 'Konfirmasi hapus permanen'
-              }}
-            </p>
-            <h2 id="device-delete-title">
-              {{ devicePendingDeletion.is_active ? 'Nonaktifkan' : 'Hapus permanen' }}
-              {{ devicePendingDeletion.name }}?
-            </h2>
-          </div>
-        </header>
-        <p id="device-delete-description" class="devices-view__credential-warning">
-          <template v-if="devicePendingDeletion.is_active">
-            Perangkat akan dinonaktifkan dan kredensialnya dicabut. Data presensi dan audit lama
-            tetap tersimpan. Anda dapat melihatnya kembali dengan filter perangkat nonaktif.
-          </template>
-          <template v-else>
-            Perangkat dihapus dari daftar hanya jika tidak memiliki riwayat pengenalan atau layar
-            kiosk. Data presensi dan audit tetap tersimpan; perangkat yang masih terhubung ke data
-            tersebut akan ditolak dan tetap nonaktif.
-          </template>
-        </p>
-        <p v-if="deleteError" class="master-data__alert" role="alert">{{ deleteError }}</p>
-        <div class="master-data__form-actions">
-          <UiButton
-            variant="secondary"
-            type="button"
-            :disabled="isDeletingDevice"
-            @click="closeDeviceDeletion"
-          >
-            Batal
-          </UiButton>
-          <UiButton
-            variant="danger"
-            type="button"
-            :disabled="isDeletingDevice"
-            @click="confirmDeviceDeletion"
-          >
-            {{
-              isDeletingDevice
-                ? devicePendingDeletion.is_active
-                  ? 'Menonaktifkan…'
-                  : 'Menghapus…'
-                : devicePendingDeletion.is_active
-                  ? 'Ya, nonaktifkan perangkat'
-                  : 'Ya, hapus permanen'
-            }}
-          </UiButton>
-        </div>
-      </section>
-    </div>
+      <p id="device-delete-description" class="devices-view__credential-warning">
+        <template v-if="devicePendingDeletion.is_active">
+          Perangkat akan dinonaktifkan dan kredensialnya dicabut. Data presensi dan audit lama tetap
+          tersimpan. Anda dapat melihatnya kembali dengan filter perangkat nonaktif.
+        </template>
+        <template v-else>
+          Perangkat dihapus dari daftar hanya jika tidak memiliki riwayat pengenalan atau layar
+          kiosk. Data presensi dan audit tetap tersimpan; perangkat yang masih terhubung ke data
+          tersebut akan ditolak dan tetap nonaktif.
+        </template>
+      </p>
+      <p v-if="deleteError" class="master-data__alert" role="alert">{{ deleteError }}</p>
+      <template #footer>
+        <UiButton variant="secondary" :disabled="isDeletingDevice" @click="closeDeviceDeletion">
+          Batal
+        </UiButton>
+        <UiButton variant="danger" :disabled="isDeletingDevice" @click="confirmDeviceDeletion">
+          {{
+            isDeletingDevice
+              ? devicePendingDeletion.is_active
+                ? 'Menonaktifkan…'
+                : 'Menghapus…'
+              : devicePendingDeletion.is_active
+                ? 'Ya, nonaktifkan perangkat'
+                : 'Ya, hapus permanen'
+          }}
+        </UiButton>
+      </template>
+    </UiModal>
   </div>
 </template>

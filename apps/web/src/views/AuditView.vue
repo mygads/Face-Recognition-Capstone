@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
+import { computed, onMounted, ref } from 'vue'
 import { ApiError, listAccounts, listAuditActivity, type AuditEntry } from '../api/client'
 import { formatDateTimeLocal } from '../utils/dateFormat'
 import UiButton from '../components/ui/UiButton.vue'
@@ -12,6 +15,10 @@ const expandedId = ref<string | null>(null)
 
 const items = ref<AuditEntry[]>([])
 const total = ref(0)
+const pageSize = 20
+const currentPage = ref(1)
+const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const applied = ref({ action: '', entityType: '' })
 const actorNames = ref<Record<string, string>>({})
 
 function actorLabel(id: string | null | undefined): string {
@@ -39,23 +46,36 @@ function formatError(err: unknown): string {
   return 'Audit belum dapat dimuat.'
 }
 
-async function load(): Promise<void> {
+async function load(nextPage = currentPage.value): Promise<void> {
   isLoading.value = true
   error.value = null
   try {
     const page = await listAuditActivity({
-      action: action.value || undefined,
-      entity_type: entityType.value || undefined,
-      limit: 50,
-      offset: 0,
+      action: applied.value.action || undefined,
+      entity_type: applied.value.entityType || undefined,
+      limit: pageSize,
+      offset: (nextPage - 1) * pageSize,
     })
     items.value = page.items
     total.value = page.pagination.total
+    currentPage.value = nextPage
+    expandedId.value = null
   } catch (err) {
     error.value = formatError(err)
   } finally {
     isLoading.value = false
   }
+}
+
+function applyFilters(): void {
+  applied.value = { action: action.value.trim(), entityType: entityType.value.trim() }
+  void load(1)
+}
+
+function resetFilters(): void {
+  action.value = ''
+  entityType.value = ''
+  applyFilters()
 }
 
 onMounted(() => {
@@ -72,12 +92,12 @@ onMounted(() => {
       description="Jejak kepatuhan operasional akademik presensi. Sandi, PIN, token, gambar, dan embedding disembunyikan dari respons."
     >
       <template #actions>
-        <UiButton variant="secondary" type="button" @click="load">Muat ulang</UiButton>
+        <UiButton variant="secondary" type="button" @click="load()">Muat ulang</UiButton>
       </template>
     </UiPageHeader>
-    <UiCard title="Parameter forensik log">
-      <form style="display: grid; gap: 10px" @submit.prevent="load">
-        <div class="st-grid2">
+    <UiCard title="Filter audit">
+      <form aria-label="Filter audit" @submit.prevent="applyFilters">
+        <div class="st-data-filter-grid">
           <label class="st-field"
             ><span>Aksi</span>
             <UiInput
@@ -95,63 +115,91 @@ onMounted(() => {
             />
           </label>
         </div>
-        <div>
-          <UiButton type="submit" variant="primary" data-testid="audit-filter"
-            >Terapkan filter</UiButton
+        <div class="st-data-filter-actions">
+          <UiButton
+            type="submit"
+            variant="primary"
+            data-testid="audit-filter"
+            :disabled="isLoading"
           >
+            Terapkan filter
+          </UiButton>
+          <UiButton type="button" variant="secondary" :disabled="isLoading" @click="resetFilters">
+            Reset filter
+          </UiButton>
         </div>
       </form>
     </UiCard>
     <p v-if="isLoading" class="st-table__muted">Memuat…</p>
     <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
     <p class="st-table__muted" data-testid="audit-total">Total {{ total }} peristiwa</p>
-    <UiCard v-if="items.length" title="Peristiwa">
-      <div class="st-tablewrap">
-        <table class="st-table">
-          <thead>
-            <tr>
-              <th>Waktu & tanggal</th>
-              <th>Aksi</th>
-              <th>Entitas</th>
-              <th>Aktor</th>
-              <th><span class="st-table__actions">Detail</span></th>
+    <UiCard title="Peristiwa">
+      <UiDataTable caption="Peristiwa audit" :busy="isLoading">
+        <thead>
+          <tr>
+            <th scope="col">Waktu & tanggal</th>
+            <th scope="col" class="st-table__actions">Aksi</th>
+            <th scope="col">Entitas</th>
+            <th scope="col">Aktor</th>
+            <th scope="col" class="st-table__actions">Detail</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-if="!items.length">
+            <td colspan="5" class="st-table__empty">
+              <UiEmptyState
+                :title="
+                  isLoading
+                    ? 'Memuat audit…'
+                    : error
+                      ? 'Audit belum dapat dimuat'
+                      : 'Tidak ada peristiwa audit'
+                "
+                :description="!isLoading && !error ? 'Coba ubah atau reset filter.' : undefined"
+              />
+            </td>
+          </tr>
+          <template v-for="a in items" :key="a.id">
+            <tr data-testid="audit-row">
+              <td class="st-table__mono">{{ formatDateTimeLocal(a.created_at) }}</td>
+              <td>{{ a.action }}</td>
+              <td>{{ a.entity_type }}</td>
+              <td>
+                <strong>{{ actorLabel(a.actor_user_id).split(' · ')[0] }}</strong
+                ><br /><span class="st-table__muted st-table__mono">{{
+                  actorLabel(a.actor_user_id).split(' · ')[1] ?? a.actor_user_id ?? '-'
+                }}</span>
+              </td>
+              <td class="st-table__actions">
+                <UiRowAction
+                  v-if="a.before_state || a.after_state"
+                  title="Detail peristiwa audit"
+                  icon="view"
+                  @click="expandedId = expandedId === a.id ? null : a.id"
+                >
+                  {{ expandedId === a.id ? 'Sembunyikan' : 'Lihat' }}
+                </UiRowAction>
+                <span v-else>-</span>
+              </td>
             </tr>
-          </thead>
-          <tbody>
-            <template v-for="a in items" :key="a.id">
-              <tr data-testid="audit-row">
-                <td class="st-table__mono">{{ formatDateTimeLocal(a.created_at) }}</td>
-                <td>{{ a.action }}</td>
-                <td>{{ a.entity_type }}</td>
-                <td>
-                  <strong>{{ actorLabel(a.actor_user_id).split(' · ')[0] }}</strong
-                  ><br /><span class="st-table__muted st-table__mono">{{
-                    actorLabel(a.actor_user_id).split(' · ')[1] ?? a.actor_user_id ?? '-'
-                  }}</span>
-                </td>
-                <td class="st-table__actions">
-                  <button
-                    v-if="a.before_state || a.after_state"
-                    class="st-rowbtn"
-                    type="button"
-                    @click="expandedId = expandedId === a.id ? null : a.id"
-                  >
-                    {{ expandedId === a.id ? 'Sembunyikan' : 'Lihat' }}
-                  </button>
-                  <span v-else>-</span>
-                </td>
-              </tr>
-              <tr v-if="expandedId === a.id">
-                <td colspan="5">
-                  <pre v-if="a.before_state">Sebelum: {{ a.before_state }}</pre>
-                  <pre v-if="a.after_state">Sesudah: {{ a.after_state }}</pre>
-                </td>
-              </tr>
-            </template>
-          </tbody>
-        </table>
-      </div>
+            <tr v-if="expandedId === a.id">
+              <td colspan="5">
+                <pre v-if="a.before_state">Sebelum: {{ a.before_state }}</pre>
+                <pre v-if="a.after_state">Sesudah: {{ a.after_state }}</pre>
+              </td>
+            </tr>
+          </template>
+        </tbody>
+      </UiDataTable>
+      <UiPagination
+        :page="currentPage"
+        :total-pages="totalPages"
+        :page-size="pageSize"
+        :total="total"
+        :disabled="isLoading"
+        label="peristiwa audit"
+        @update:page="load"
+      />
     </UiCard>
-    <UiEmptyState v-else-if="!isLoading" title="Belum ada peristiwa audit" />
   </div>
 </template>

@@ -89,6 +89,7 @@ const pageRoot = ref<HTMLElement | null>(null)
 const previewToken = ref<string | null>(null)
 const devices = ref<Device[]>([])
 const selectedDeviceId = ref('')
+const devicesLoading = ref(true)
 const deviceLoadError = ref<string | null>(null)
 const selectedDevice = computed(
   () => devices.value.find((device) => device.device_id === selectedDeviceId.value) ?? null,
@@ -105,6 +106,8 @@ function syncSelectionToUrl(): void {
 }
 
 async function loadDevices(): Promise<void> {
+  devicesLoading.value = true
+  deviceLoadError.value = null
   try {
     const devicePage = await listDevices({ limit: 100, offset: 0, is_active: true })
     devices.value = devicePage.items
@@ -118,6 +121,8 @@ async function loadDevices(): Promise<void> {
   } catch (err) {
     deviceLoadError.value =
       err instanceof Error ? err.message : 'Daftar perangkat AI_EDGE tidak dapat dimuat.'
+  } finally {
+    devicesLoading.value = false
   }
 }
 
@@ -694,7 +699,15 @@ onBeforeUnmount(() => {
                 : 'Menunggu kamera'
           }}
         </UiBadge>
-        <UiButton variant="secondary" type="button" @click="toggleFullscreen">
+        <UiButton
+          variant="secondary"
+          type="button"
+          :aria-pressed="isFullscreen"
+          @click="toggleFullscreen"
+        >
+          <span class="st-material-icon" aria-hidden="true">{{
+            isFullscreen ? 'fullscreen_exit' : 'fullscreen'
+          }}</span>
           {{ isFullscreen ? 'Keluar layar penuh' : 'Layar penuh' }}
         </UiButton>
       </template>
@@ -704,7 +717,11 @@ onBeforeUnmount(() => {
       title="Perangkat kamera"
       subtitle="Pilih kamera yang akan diperiksa."
     >
-      <label v-if="devices.length > 1" class="st-field">
+      <p v-if="devicesLoading" class="st-table__muted" role="status">Memuat perangkat kamera…</p>
+      <p v-else-if="deviceLoadError" class="st-alert st-alert--error" role="alert">
+        {{ deviceLoadError }}
+      </p>
+      <label v-else-if="devices.length > 1" class="st-field">
         <span>Pilih perangkat kamera</span>
         <UiSelect
           :model-value="selectedDeviceId"
@@ -713,22 +730,30 @@ onBeforeUnmount(() => {
           @change="onDeviceChange"
         >
           <option v-for="device in devices" :key="device.device_id" :value="device.device_id">
-            {{ device.name }} · {{ device.laboratory_name }} ·
-            {{ deviceHealthLabel(device.health_status) }}
+            {{
+              [
+                device.name,
+                device.laboratory_name,
+                device.health_status ? deviceHealthLabel(device.health_status) : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')
+            }}
           </option>
         </UiSelect>
       </label>
       <p v-else-if="selectedDevice" class="st-table__muted" data-testid="preview-single-device">
-        <strong>{{ selectedDevice.name }}</strong> · {{ selectedDevice.laboratory_name }} ·
-        {{ deviceHealthLabel(selectedDevice.health_status) }}
+        <strong>{{ selectedDevice.name }}</strong
+        ><template v-if="selectedDevice.laboratory_name">
+          · {{ selectedDevice.laboratory_name }}</template
+        ><template v-if="selectedDevice.health_status">
+          · {{ deviceHealthLabel(selectedDevice.health_status) }}</template
+        >
       </p>
       <p v-else class="st-alert st-alert--error" role="status">
         Belum ada perangkat aktif.
         <RouterLink to="/app/devices">Daftarkan perangkat AI_EDGE</RouterLink>
         terlebih dahulu.
-      </p>
-      <p v-if="deviceLoadError" class="st-alert st-alert--error" role="alert">
-        {{ deviceLoadError }}
       </p>
     </UiCard>
     <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>

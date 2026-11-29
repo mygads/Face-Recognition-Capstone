@@ -155,6 +155,30 @@ describe('schedule view (Stitch B02-09/10)', () => {
     wrapper.unmount()
   })
 
+  it('menampilkan satu dialog saja saat detail beralih ke ubah atau hapus', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const detailButton = w.get('.st-schedule__actions button')
+    expect(detailButton.get('[aria-hidden="true"]').text()).toBe('visibility')
+    for (const action of ['Ubah Jadwal', 'Hapus Jadwal']) {
+      await detailButton.trigger('click')
+      await w
+        .get('[role="dialog"]')
+        .findAll('button')
+        .find((b) => b.text().includes(action))!
+        .trigger('click')
+      expect(w.findAll('[role="dialog"]')).toHaveLength(1)
+      expect(w.get('[role="dialog"]').text()).toContain(
+        action === 'Ubah Jadwal' ? 'Ubah Jadwal Praktikum' : 'Hapus jadwal?',
+      )
+      await w.get('[role="dialog"] button[aria-label="Tutup"]').trigger('click')
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+    }
+    w.unmount()
+  })
+
   it('menghapus jadwal dari daftar setelah konfirmasi dan menampilkan hasilnya', async () => {
     const r = router()
     r.push('/app/schedules')

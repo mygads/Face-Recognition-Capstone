@@ -289,7 +289,7 @@ function openCreate(): void {
 }
 
 function openEdit(schedule: Schedule): void {
-  selected.value = schedule
+  selected.value = null
   editingId.value = schedule.id
   form.value = {
     class_id: schedule.class_id,
@@ -427,6 +427,24 @@ function changeWeekday(value: string): void {
   void loadRows()
 }
 
+const hasFilters = computed(
+  () =>
+    dayScope.value !== 'week' ||
+    weekdayFilter.value !== '' ||
+    statusFilter.value !== 'active' ||
+    Boolean(searchText.value || search.value),
+)
+
+function resetFilters(): void {
+  dayScope.value = 'week'
+  weekdayFilter.value = ''
+  statusFilter.value = 'active'
+  searchText.value = ''
+  search.value = ''
+  page.value = 0
+  void loadRows()
+}
+
 function changeStatus(value: string): void {
   statusFilter.value = value
   page.value = 0
@@ -434,6 +452,7 @@ function changeStatus(value: string): void {
 }
 
 function requestDelete(schedule: Schedule): void {
+  selected.value = null
   pendingDelete.value = schedule
   deleteError.value = null
 }
@@ -479,7 +498,7 @@ function goToPage(nextPage: number): void {
     >
       <template #actions>
         <UiButton v-if="canManageSchedule" variant="primary" @click="openCreate"
-          >+ Tambah Jadwal</UiButton
+          ><span class="st-material-icon" aria-hidden="true">add</span>Tambah Jadwal</UiButton
         >
         <span v-else class="st-table__muted">Mode baca saja - membutuhkan izin Kelola Jadwal.</span>
       </template>
@@ -490,10 +509,16 @@ function goToPage(nextPage: number): void {
       {{ successMessage }}
     </p>
 
-    <div class="st-toolbar">
+    <form
+      class="st-toolbar schedule-filters"
+      role="search"
+      aria-label="Cari dan saring jadwal"
+      @submit.prevent="submitFilters"
+    >
       <div class="st-scope" role="group" aria-label="Rentang jadwal">
         <button
           type="button"
+          :aria-pressed="dayScope === 'today'"
           :class="{ 'st-scope--active': dayScope === 'today' }"
           @click="setScope('today')"
         >
@@ -501,6 +526,7 @@ function goToPage(nextPage: number): void {
         </button>
         <button
           type="button"
+          :aria-pressed="dayScope === 'week'"
           :class="{ 'st-scope--active': dayScope === 'week' }"
           @click="setScope('week')"
         >
@@ -508,46 +534,65 @@ function goToPage(nextPage: number): void {
         </button>
         <button
           type="button"
+          :aria-pressed="dayScope === 'all'"
           :class="{ 'st-scope--active': dayScope === 'all' }"
           @click="setScope('all')"
         >
           Semua Jadwal
         </button>
       </div>
-      <UiSelect
-        :model-value="weekdayFilter"
-        aria-label="Filter hari"
-        @update:model-value="changeWeekday"
+      <label class="st-field"
+        ><span>Hari</span
+        ><UiSelect
+          :model-value="weekdayFilter"
+          aria-label="Filter hari"
+          @update:model-value="changeWeekday"
+        >
+          <option value="">Semua Hari</option>
+          <option v-for="(day, index) in weekdays" :key="day" :value="index">{{ day }}</option>
+        </UiSelect></label
       >
-        <option value="">Semua Hari</option>
-        <option v-for="(day, index) in weekdays" :key="day" :value="index">{{ day }}</option>
-      </UiSelect>
-      <UiSelect
-        :model-value="statusFilter"
-        aria-label="Filter status"
-        @update:model-value="changeStatus"
-      >
-        <option value="active">Terjadwal</option>
-        <option value="inactive">Nonaktif</option>
-        <option value="all">Semua status</option>
-      </UiSelect>
-    </div>
+      <label class="st-field"
+        ><span>Status</span
+        ><UiSelect
+          :model-value="statusFilter"
+          aria-label="Filter status"
+          @update:model-value="changeStatus"
+        >
+          <option value="active">Terjadwal</option>
+          <option value="inactive">Nonaktif</option>
+          <option value="all">Semua status</option>
+        </UiSelect>
+      </label>
+      <div class="schedule-filters__search">
+        <UiSearchInput
+          v-model="searchText"
+          placeholder="Cari mata pelajaran, kelas, atau lab…"
+          aria-label="Cari jadwal"
+        />
 
-    <form class="st-toolbar" @submit.prevent="submitFilters">
-      <UiSearchInput
-        v-model="searchText"
-        placeholder="Cari mata pelajaran, kelas, atau lab…"
-        aria-label="Cari jadwal"
-      />
-      <span class="st-toolbar__spacer" />
-      <UiButton variant="secondary" type="submit">Cari</UiButton>
+        <UiButton variant="secondary" type="submit"
+          ><span class="st-material-icon" aria-hidden="true">search</span>Cari</UiButton
+        >
+      </div>
+      <UiButton
+        v-if="hasFilters"
+        variant="text"
+        class="schedule-filters__reset"
+        @click="resetFilters"
+        >Reset filter</UiButton
+      >
     </form>
 
     <p v-if="isLoading" class="st-table__muted">Memuat jadwal…</p>
     <UiEmptyState
       v-else-if="!rows.length && !errorMessage"
       title="Belum ada jadwal yang cocok"
-      description="Ubah filter atau tambah jadwal baru."
+      :description="
+        canManageSchedule
+          ? 'Ubah filter atau tambah jadwal baru.'
+          : 'Coba kata kunci, hari, atau status lain.'
+      "
     />
     <div v-else class="st-grid2">
       <article v-for="schedule in rows" :key="schedule.id" class="st-card st-schedule">
@@ -568,32 +613,35 @@ function goToPage(nextPage: number): void {
             {{ schedule.laboratory_name }} · {{ schedule.class_name }} · {{ schedule.teacher_name }}
           </p>
           <div class="st-schedule__actions">
-            <button type="button" class="st-link" @click="selected = schedule">Detail</button>
+            <button type="button" class="st-rowbtn" @click="selected = schedule">
+              <span class="st-material-icon" aria-hidden="true">visibility</span>Detail
+            </button>
             <button
               v-if="canManageSchedule"
               type="button"
-              class="st-link"
+              class="st-rowbtn"
               @click="openEdit(schedule)"
             >
-              Ubah
+              <span class="st-material-icon" aria-hidden="true">edit</span> Ubah
             </button>
             <button
               v-if="canManageSchedule && schedule.is_active"
               type="button"
-              class="st-link"
+              class="st-rowbtn"
               :data-testid="`duplicate-schedule-${schedule.id}`"
               @click="openDuplicate(schedule)"
             >
-              Duplikasi mingguan
+              <span class="st-material-icon" aria-hidden="true">content_copy</span> Duplikasi
+              mingguan
             </button>
             <button
               v-if="canManageSchedule"
               type="button"
-              class="st-link st-link--danger"
+              class="st-rowbtn schedule-action--danger"
               :data-testid="`delete-schedule-${schedule.id}`"
               @click="requestDelete(schedule)"
             >
-              Hapus
+              <span class="st-material-icon" aria-hidden="true">delete</span> Hapus
             </button>
           </div>
         </div>
@@ -664,7 +712,11 @@ function goToPage(nextPage: number): void {
       </template>
     </UiDrawer>
 
-    <UiModal v-if="pendingDelete" title="Hapus jadwal?" @close="pendingDelete = null">
+    <UiModal
+      v-if="pendingDelete"
+      title="Hapus jadwal?"
+      @close="!isDeleting && (pendingDelete = null)"
+    >
       <p>
         Jadwal <strong>{{ pendingDelete.subject }}</strong> akan diperiksa keterkaitannya. Jika
         sudah memiliki riwayat sesi, jadwal diarsipkan agar presensi tetap tersimpan. Jika belum
@@ -802,7 +854,7 @@ function goToPage(nextPage: number): void {
       v-if="isFormOpen"
       :title="editingId ? 'Ubah Jadwal Praktikum' : 'Tambah Jadwal Praktikum'"
       subtitle="Atur pertemuan praktikum rutin mingguan untuk kelas penugasan."
-      @close="isFormOpen = false"
+      @close="!isSaving && (isFormOpen = false)"
     >
       <p v-if="formError && !isConflictError" class="st-alert st-alert--error" role="alert">
         {{ formError }}
@@ -904,3 +956,57 @@ function goToPage(nextPage: number): void {
     </UiDrawer>
   </div>
 </template>
+
+<style scoped>
+.schedule-filters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: end;
+}
+.schedule-filters__reset {
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+.schedule-filters .st-scope {
+  grid-column: 1 / -1;
+  justify-self: start;
+  max-width: 100%;
+}
+.schedule-filters__search {
+  display: flex;
+  gap: var(--st-space-sm);
+  grid-column: 1 / -1;
+  align-items: center;
+}
+.schedule-filters__search > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+.st-schedule__actions .st-rowbtn {
+  min-height: 36px;
+}
+.schedule-action--danger,
+.schedule-action--danger:hover {
+  color: var(--st-danger);
+}
+@media (min-width: 1040px) {
+  .schedule-filters {
+    grid-template-columns: minmax(200px, 1fr) repeat(2, minmax(120px, 180px));
+  }
+  .schedule-filters__search {
+    grid-row: 2;
+    grid-column: 1;
+  }
+}
+@media (max-width: 600px) {
+  .st-schedule {
+    grid-template-columns: 1fr;
+  }
+  .st-schedule__time {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 8px;
+  }
+}
+</style>

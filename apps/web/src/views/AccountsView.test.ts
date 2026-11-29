@@ -90,6 +90,34 @@ async function openDrawer(
 }
 
 describe('drawer kelola staf per role', () => {
+  it('membuka halaman akun berikutnya dari API dan tetap menampilkan tabel', async () => {
+    const wrapper = await openDrawer(['TEACHER'], false)
+    try {
+      api.listAccounts.mockResolvedValueOnce({
+        items: [account('akun-21', ['LABORANT'])],
+        pagination: { total: 21, limit: 20, offset: 0 },
+      })
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Muat ulang')!
+        .trigger('click')
+      await flushPromises()
+      expect(wrapper.get('table').text()).toContain('Nama akun-21')
+
+      api.listAccounts.mockResolvedValueOnce({
+        items: [account('akun-22', ['LABORANT'])],
+        pagination: { total: 21, limit: 20, offset: 20 },
+      })
+      await wrapper.get('button[aria-label="Halaman 2"]').trigger('click')
+      await flushPromises()
+      expect(api.listAccounts).toHaveBeenLastCalledWith({ limit: 20, offset: 20 })
+      expect(wrapper.get('table').text()).toContain('Nama akun-22')
+      expect(wrapper.get('[aria-current="page"]').text()).toBe('2')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('guru: hanya seksi guru + mode sesi, tanpa seksi laboran', async () => {
     const wrapper = await openDrawer(['TEACHER'], true, {
       base_permissions: ['session_view', 'reports_read'],

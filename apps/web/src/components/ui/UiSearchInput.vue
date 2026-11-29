@@ -31,8 +31,13 @@ defineOptions({ inheritAttrs: false })
   border-radius: var(--st-radius-sm);
   padding: 0 12px;
   min-height: 44px;
-  min-width: 220px;
+  min-inline-size: 0;
+  inline-size: min(100%, 22rem);
   font-family: var(--st-font);
+}
+.st-search:focus-within {
+  outline: 2px solid var(--st-primary-container);
+  outline-offset: 2px;
 }
 .st-search__icon {
   color: var(--st-text-muted);

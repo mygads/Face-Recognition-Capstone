@@ -130,12 +130,8 @@ body {
   color: var(--st-text-main);
 }
 .app-shell__main {
-  padding: 24px;
-}
-@media (max-width: 900px) {
-  .app-shell__main {
-    padding: 16px;
-  }
+  min-width: 0;
+  padding: var(--st-workspace-gutter) var(--st-workspace-gutter) var(--st-space-lg);
 }
 .app-shell__footer {
   color: var(--st-text-muted);
@@ -145,23 +141,25 @@ body {
 /* Page header ala Stitch */
 .page-header__eyebrow {
   color: var(--st-text-muted);
-  font-size: 0.7rem;
+  font-size: var(--st-font-eyebrow);
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   margin: 0 0 4px;
 }
 .page-header__title {
-  font-size: 1.35rem;
-  letter-spacing: -0.02em;
+  font-size: var(--st-font-page-title);
+  line-height: var(--st-leading-title);
+  letter-spacing: -0.01em;
   margin: 0;
   color: var(--st-text-main);
   font-family: var(--st-font);
 }
 .page-header__description {
   color: var(--st-text-muted);
-  font-size: 0.86rem;
-  margin: 6px 0 0;
+  font-size: var(--st-font-body);
+  line-height: var(--st-leading-body);
+  margin: var(--st-space-sm) 0 0;
 }
 
 /* Kartu, tombol, tabel generik agar seluruh halaman mengikuti Stitch */
@@ -221,13 +219,6 @@ textarea:focus {
 .kiosk,
 .display-view {
   font-family: var(--st-font);
-}
-
-/* Responsive: tablet + desktop sesuai aturan UI */
-@media (max-width: 1100px) {
-  .app-shell__main {
-    padding: 16px;
-  }
 }
 
 .app-topbar__user {
@@ -453,8 +444,20 @@ textarea:focus {
   cursor: pointer;
 }
 .app-sidebar__group-caret {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-size: 20px;
+  transition: transform 120ms ease;
+}
+.app-sidebar__group-toggle[aria-expanded='true'] .app-sidebar__group-caret {
+  transform: rotate(180deg);
+}
+.app-sidebar--collapsed .app-sidebar__group-caret {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-sidebar__group-caret {
+    transition: none;
+  }
 }
 .app-sidebar__group-children {
   display: flex;
@@ -475,6 +478,11 @@ textarea:focus {
 .app-sidebar__link .st-material-icon {
   font-size: 20px;
 }
+.app-sidebar__link:focus-visible,
+.app-sidebar__brand:focus-visible {
+  outline: 2px solid var(--st-gold);
+  outline-offset: -2px;
+}
 .app-sidebar__link--active {
   background: var(--st-secondary);
   color: #ffffff;
@@ -485,26 +493,34 @@ textarea:focus {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 20px;
-  gap: 12px;
+  padding: 0 var(--st-workspace-gutter);
+  gap: var(--st-space-md);
 }
 .app-topbar__left {
   display: flex;
+  flex: 1 1 0;
   align-items: center;
-  gap: 12px;
+  gap: var(--st-space-sm);
   min-width: 0;
 }
 .app-topbar__breadcrumb {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.86rem;
+  min-width: 0;
+  font-size: var(--st-font-body);
   font-weight: 600;
   white-space: nowrap;
+}
+.app-topbar__breadcrumb-item {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .app-topbar__breadcrumb-home {
   color: var(--st-text-muted);
   display: inline-flex;
+  flex: 0 0 auto;
   text-decoration: none;
 }
 .app-topbar__breadcrumb-home .st-material-icon {
@@ -520,21 +536,10 @@ textarea:focus {
 .app-topbar__right {
   display: flex;
   align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: var(--st-space-sm);
   justify-content: flex-end;
   min-width: 0;
-}
-@media (max-width: 640px) {
-  .app-topbar {
-    padding: 8px 12px;
-  }
-  .app-topbar__scope {
-    max-width: 38vw;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+  max-width: 58%;
 }
 .app-topbar__scope {
   display: inline-flex;
@@ -1183,9 +1188,6 @@ button.st-btn,
 }
 
 /* ---- UAD1-4 rhythm: aksi tidak nempel, judul-tabel berjarak, ukuran friendly ---- */
-.st-pagehead__actions {
-  gap: 8px 12px;
-}
 .st-btn {
   white-space: nowrap;
   flex-shrink: 0;
@@ -1297,10 +1299,7 @@ form.accounts-view__pin-form {
   width: 100%;
 }
 
-/* Skala teks mengikuti frame Stitch (judul halaman 20px, kartu 16px, isi 15px) */
-.st-pagehead__title {
-  font-size: 1.25rem;
-}
+/* Skala teks isi mengikuti frame Stitch. */
 .st-table {
   font-size: 0.9375rem;
 }
@@ -1308,14 +1307,12 @@ form.accounts-view__pin-form {
   font-size: 0.9375rem;
 }
 .st-card__subtitle,
-.pageheader__description,
-.st-pagehead__desc {
+.pageheader__description {
   font-size: 0.875rem;
 }
 .st-stat__value {
   font-size: 1.75rem;
 }
-.st-pagehead__eyebrow,
 .st-kpi small,
 .st-table thead th {
   font-size: 0.6875rem;
@@ -1728,18 +1725,6 @@ form.accounts-view__pin-form {
   text-align: right;
 }
 
-/* ---- UAD1-5 mobile topbar: tinggi otomatis agar tidak menumpuk konten ---- */
-@media (max-width: 640px) {
-  .app-topbar {
-    height: auto;
-    min-height: 60px;
-    row-gap: 8px;
-  }
-  .app-topbar__right {
-    justify-content: flex-start;
-  }
-}
-
 /* ---- UAD1-6 Mobile topbar + actions polish ---- */
 .app-topbar__icon-button {
   width: 40px;
@@ -1770,6 +1755,7 @@ form.accounts-view__pin-form {
 .app-topbar__logout {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
   min-height: 40px;
   padding: 0 6px;
@@ -1798,9 +1784,7 @@ form.accounts-view__pin-form {
   }
   .app-topbar__right {
     flex: 1 1 auto;
-    gap: 8px;
-    flex-wrap: nowrap;
-    min-width: 0;
+    max-width: none;
   }
   .app-topbar__scope {
     flex: 1 1 auto;
@@ -1816,7 +1800,8 @@ form.accounts-view__pin-form {
     display: none;
   }
   .app-topbar__logout {
-    padding: 0 2px;
+    min-width: 40px;
+    padding: 0;
   }
   /* Segmen filter/tab: geser horizontal bila sempit, label tidak terpotong */
   .st-scope {

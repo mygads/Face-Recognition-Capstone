@@ -1057,7 +1057,7 @@ onBeforeUnmount(() => {
         <ol class="kiosk__steps">
           <li>Pilih laboratorium penempatan layar ini.</li>
           <li>Pilih kamera yang diizinkan untuk lab tersebut.</li>
-          <li>Masukkan PIN petugas 6 digit, lalu mulai layar.</li>
+          <li>Masukkan PIN untuk lab atau kiosk yang dipilih, lalu mulai layar.</li>
         </ol>
         <p class="kiosk__note">
           Layar ini berjalan mandiri tanpa login staf. PIN hanya dimasukkan saat aktivasi awal atau
@@ -1083,7 +1083,11 @@ onBeforeUnmount(() => {
                 >
               </label>
             </div>
-            <p v-if="isLoadingLabs" class="kiosk__muted">Memuat laboratorium…</p>
+            <p v-if="isLoadingLabs" class="kiosk__muted" role="status">Memuat laboratorium…</p>
+            <p v-else-if="!labs.length && !error" class="kiosk__muted" role="status">
+              Belum ada laboratorium yang tersedia. Minta admin menambahkan laboratorium sebelum
+              mengaktifkan layar ini.
+            </p>
           </fieldset>
           <fieldset class="kiosk__field">
             <legend>Kamera yang Diizinkan <span aria-hidden="true">*</span></legend>
@@ -1101,21 +1105,26 @@ onBeforeUnmount(() => {
                 <input v-model="deviceId" type="radio" :value="k.device_id" name="kiosk-cam" />
                 <span
                   ><strong>{{ k.display_name }}</strong
-                  ><small>{{ k.camera_label ?? 'Pintu Masuk 01' }}</small></span
+                  ><small>{{ k.camera_label || 'Kamera kiosk' }}</small></span
                 >
               </label>
             </div>
             <p v-if="deviceId" class="kiosk__muted" role="note">
-              Kamera kiosk dipilih otomatis - gunakan PIN kiosk layar ini, bukan PIN lab.
+              Gunakan PIN kiosk layar ini, bukan PIN lab.
             </p>
           </fieldset>
           <label class="kiosk__field kiosk__pin">
-            <span>PIN Petugas (6 Digit) <span aria-hidden="true">*</span></span>
-            <small class="kiosk__muted">Otorisasi Laboran/Admin</small>
+            <span>PIN Petugas <span aria-hidden="true">*</span></span>
+            <small class="kiosk__muted">{{
+              deviceId
+                ? 'Gunakan PIN kiosk yang dipilih.'
+                : 'Gunakan PIN laboratorium yang dipilih.'
+            }}</small>
             <UiInput
               v-model="pin"
               type="password"
               inputmode="numeric"
+              pattern="[0-9]{4,32}"
               minlength="4"
               maxlength="32"
               placeholder="••••••"
@@ -1128,7 +1137,12 @@ onBeforeUnmount(() => {
           <p v-if="fullscreenError" class="kiosk__error" role="alert">
             {{ fullscreenError }}
           </p>
-          <UiButton variant="primary" type="submit" :disabled="isLoadingDisplay" class="kiosk__cta">
+          <UiButton
+            variant="primary"
+            type="submit"
+            :disabled="isLoadingDisplay || !labId"
+            class="kiosk__cta"
+          >
             {{ isLoadingDisplay ? 'Memuat…' : 'Mulai Layar Presensi' }}
           </UiButton>
           <UiButton

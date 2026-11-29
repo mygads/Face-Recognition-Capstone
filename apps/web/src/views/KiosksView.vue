@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
+import UiRowAction from '../components/ui/UiRowAction.vue'
 import { computed, onMounted, ref } from 'vue'
 import {
   ApiError,
@@ -19,6 +21,7 @@ import { useAuthStore } from '../stores/auth'
 import UiBadge from '../components/ui/UiBadge.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
+import UiEmptyState from '../components/ui/UiEmptyState.vue'
 import UiInput from '../components/ui/UiInput.vue'
 import UiModal from '../components/ui/UiModal.vue'
 import UiPageHeader from '../components/ui/UiPageHeader.vue'
@@ -51,6 +54,9 @@ const deletingDisplayPinLab = computed(
   () => labs.value.find((lab) => lab.id === deletingDisplayPinLabId.value) ?? null,
 )
 const isDeletingDisplayPin = ref(false)
+const kioskPendingRevoke = ref<Kiosk | null>(null)
+const isRevoking = ref(false)
+const revokeError = ref<string | null>(null)
 const isLoading = ref(false)
 const error = ref<string | null>(null)
 const message = ref<string | null>(null)
@@ -192,13 +198,28 @@ async function toggle(k: Kiosk): Promise<void> {
   }
 }
 
-async function revoke(k: Kiosk): Promise<void> {
+function requestRevoke(kiosk: Kiosk): void {
+  revokeError.value = null
+  kioskPendingRevoke.value = kiosk
+}
+
+function closeRevoke(): void {
+  if (!isRevoking.value) kioskPendingRevoke.value = null
+}
+
+async function confirmRevoke(): Promise<void> {
+  const kiosk = kioskPendingRevoke.value
+  if (!kiosk || isRevoking.value) return
+  isRevoking.value = true
   try {
-    await revokeKiosk(k.id)
-    message.value = `Akses layar "${k.display_name}" dicabut.`
+    await revokeKiosk(kiosk.id)
+    message.value = `Akses layar "${kiosk.display_name}" dicabut.`
+    kioskPendingRevoke.value = null
     await load()
   } catch (err) {
-    error.value = formatError(err)
+    revokeError.value = formatError(err)
+  } finally {
+    isRevoking.value = false
   }
 }
 
@@ -280,7 +301,11 @@ onMounted(() => void load())
     <UiPageHeader
       eyebrow="Infrastruktur · kiosk siswa"
       title="Layar Presensi"
-      description="Kelola layar kiosk, PIN, dan masa sesi akses."
+      :description="
+        isAdmin
+          ? 'Kelola layar kiosk, PIN, dan masa sesi akses.'
+          : 'Pantau status layar kiosk di laboratorium penugasan Anda.'
+      "
     >
       <template #actions>
         <UiButton
@@ -323,131 +348,147 @@ onMounted(() => void load())
       <p v-if="displayPinMessage" class="st-alert st-alert--success" role="status">
         {{ displayPinMessage }}
       </p>
-      <div class="st-tablewrap">
-        <table class="st-table" data-testid="laboratory-display-pin-table">
-          <thead>
-            <tr>
-              <th scope="col">Laboratorium</th>
-              <th scope="col">Status PIN</th>
-              <th scope="col"><span class="st-table__actions">Aksi</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="lab in labs" :key="lab.id">
-              <td>
-                <div class="kiosks-view__lab-cell">
-                  <strong>{{ lab.name }}</strong>
-                  <small>{{ lab.code }}</small>
-                </div>
-              </td>
-              <td>
-                <UiBadge :tone="lab.has_display_pin ? 'present' : 'neutral'">
-                  {{ lab.has_display_pin ? 'Sudah diatur' : 'Belum diatur' }}
-                </UiBadge>
-              </td>
-              <td class="st-table__actions">
-                <UiButton
-                  variant="outlined"
-                  type="button"
-                  :aria-label="`${lab.has_display_pin ? 'Ubah' : 'Atur'} PIN untuk ${lab.name}`"
-                  :data-testid="`edit-public-pin-${lab.id}`"
-                  @click="editDisplayPin(lab.id)"
-                >
-                  <span class="st-material-icon" aria-hidden="true">{{
-                    lab.has_display_pin ? 'edit' : 'add'
-                  }}</span>
-                  {{ lab.has_display_pin ? 'Ubah PIN' : 'Atur PIN' }}
-                </UiButton>
-                <UiButton
-                  v-if="lab.has_display_pin"
-                  variant="danger-soft"
-                  type="button"
-                  :aria-label="`Hapus PIN untuk ${lab.name}`"
-                  :data-testid="`delete-public-pin-${lab.id}`"
-                  @click="deletingDisplayPinLabId = lab.id"
-                >
-                  <span class="st-material-icon" aria-hidden="true">delete</span>
-                  Hapus
-                </UiButton>
-              </td>
-            </tr>
-            <tr v-if="!labs.length">
-              <td colspan="3" class="master-data__empty">Belum ada laboratorium.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <UiDataTable
+        caption="PIN layar menurut laboratorium"
+        table-test-id="laboratory-display-pin-table"
+      >
+        <thead>
+          <tr>
+            <th scope="col">Laboratorium</th>
+            <th scope="col">Status PIN</th>
+            <th scope="col" class="st-table__actions">Aksi</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="lab in labs" :key="lab.id">
+            <td>
+              <div class="kiosks-view__lab-cell">
+                <strong>{{ lab.name }}</strong>
+                <small>{{ lab.code }}</small>
+              </div>
+            </td>
+            <td>
+              <UiBadge :tone="lab.has_display_pin ? 'present' : 'neutral'">
+                {{ lab.has_display_pin ? 'Sudah diatur' : 'Belum diatur' }}
+              </UiBadge>
+            </td>
+            <td class="st-table__actions">
+              <UiRowAction
+                :aria-label="`${lab.has_display_pin ? 'Ubah' : 'Atur'} PIN untuk ${lab.name}`"
+                :data-testid="`edit-public-pin-${lab.id}`"
+                title="Atur PIN laboratorium"
+                icon="edit"
+                @click="editDisplayPin(lab.id)"
+              >
+                {{ lab.has_display_pin ? 'Ubah PIN' : 'Atur PIN' }}
+              </UiRowAction>
+              <UiRowAction
+                v-if="lab.has_display_pin"
+                :aria-label="`Hapus PIN untuk ${lab.name}`"
+                :data-testid="`delete-public-pin-${lab.id}`"
+                title="Hapus PIN laboratorium"
+                icon="delete"
+                danger
+                @click="deletingDisplayPinLabId = lab.id"
+              >
+                Hapus
+              </UiRowAction>
+            </td>
+          </tr>
+          <tr v-if="!labs.length">
+            <td colspan="3" class="master-data__empty st-table__empty">Belum ada laboratorium.</td>
+          </tr>
+        </tbody>
+      </UiDataTable>
     </UiCard>
     <UiCard v-if="kiosks.length" title="Layar terdaftar" :subtitle="`${kiosks.length} layar`">
-      <div class="st-tablewrap">
-        <table class="st-table kiosks-view__registered-table">
-          <thead>
-            <tr>
-              <th>Layar</th>
-              <th>Perangkat & laboratorium</th>
-              <th>Kamera</th>
-              <th>PIN kiosk</th>
-              <th>Masa berlaku token</th>
-              <th>Status</th>
-              <th><span class="st-table__actions">Aksi</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="k in kiosks" :key="k.id" data-testid="kiosk-row">
-              <td>
-                <strong>{{ k.display_name }}</strong>
-              </td>
-              <td>
-                <div class="kiosks-view__lab-cell">
-                  <strong>{{ kioskDeviceName(k) }}</strong>
-                  <small>
-                    {{ kioskLaboratory(k)?.code ?? 'Laboratorium' }} ·
-                    {{ kioskLaboratory(k)?.name ?? 'tidak tersedia' }}
-                  </small>
-                </div>
-              </td>
-              <td>{{ k.camera_label ?? '-' }}</td>
-              <td>
-                <UiBadge :tone="k.has_pin ? 'present' : 'neutral'">{{
-                  k.has_pin ? 'Terpasang' : 'Belum'
-                }}</UiBadge>
-              </td>
-              <td>
-                {{ k.token_ttl_hours == null ? 'Default server' : `${k.token_ttl_hours} jam` }}
-              </td>
-              <td>
-                <UiBadge :tone="k.is_active ? 'present' : 'neutral'">{{
-                  k.is_active ? 'Aktif' : 'Nonaktif'
-                }}</UiBadge>
-              </td>
-              <td v-if="isAdmin" class="st-table__actions">
-                <button
-                  class="st-rowbtn"
-                  type="button"
-                  :data-testid="`edit-kiosk-${k.id}`"
-                  @click="openKioskEdit(k)"
-                >
-                  Ubah
-                </button>
-                <button
-                  class="st-rowbtn"
-                  type="button"
-                  :data-testid="`kiosk-pin-action-${k.id}`"
-                  @click="makePin(k)"
-                >
-                  {{ k.has_pin ? 'Reset PIN' : 'Buat PIN' }}
-                </button>
-                <button class="st-rowbtn" type="button" @click="toggle(k)">
-                  {{ k.is_active ? 'Nonaktifkan' : 'Aktifkan' }}
-                </button>
-                <button class="st-rowbtn st-link--danger" type="button" @click="revoke(k)">
-                  Cabut
-                </button>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+      <UiDataTable
+        caption="Daftar layar presensi terdaftar"
+        table-class="kiosks-view__registered-table"
+        style="--st-data-table-min: 48rem"
+      >
+        <thead>
+          <tr>
+            <th scope="col">Layar</th>
+            <th scope="col">Perangkat & laboratorium</th>
+            <th scope="col">Kamera</th>
+            <th scope="col">PIN kiosk</th>
+            <th scope="col">Masa berlaku token</th>
+            <th scope="col">Status</th>
+            <th v-if="isAdmin" scope="col" class="st-table__actions">Aksi</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="k in kiosks" :key="k.id" data-testid="kiosk-row">
+            <td>
+              <strong>{{ k.display_name }}</strong>
+            </td>
+            <td>
+              <div class="kiosks-view__lab-cell">
+                <strong>{{ kioskDeviceName(k) }}</strong>
+                <small>
+                  {{ kioskLaboratory(k)?.code ?? 'Laboratorium' }} ·
+                  {{ kioskLaboratory(k)?.name ?? 'tidak tersedia' }}
+                </small>
+              </div>
+            </td>
+            <td>{{ k.camera_label ?? '-' }}</td>
+            <td>
+              <UiBadge :tone="k.has_pin ? 'present' : 'neutral'">{{
+                k.has_pin ? 'Terpasang' : 'Belum'
+              }}</UiBadge>
+            </td>
+            <td>
+              {{ k.token_ttl_hours == null ? 'Default server' : `${k.token_ttl_hours} jam` }}
+            </td>
+            <td>
+              <UiBadge :tone="k.is_active ? 'present' : 'neutral'">{{
+                k.is_active ? 'Aktif' : 'Nonaktif'
+              }}</UiBadge>
+            </td>
+            <td v-if="isAdmin" class="st-table__actions">
+              <UiRowAction
+                :data-testid="`edit-kiosk-${k.id}`"
+                title="Ubah layar kiosk"
+                icon="edit"
+                @click="openKioskEdit(k)"
+              >
+                Ubah
+              </UiRowAction>
+              <UiRowAction
+                :data-testid="`kiosk-pin-action-${k.id}`"
+                title="Buat atau reset PIN kiosk"
+                icon="key"
+                @click="makePin(k)"
+              >
+                {{ k.has_pin ? 'Reset PIN' : 'Buat PIN' }}
+              </UiRowAction>
+              <UiRowAction title="Ubah status layar kiosk" icon="toggle" @click="toggle(k)">
+                {{ k.is_active ? 'Nonaktifkan' : 'Aktifkan' }}
+              </UiRowAction>
+              <UiRowAction
+                :data-testid="`revoke-kiosk-${k.id}`"
+                title="Cabut akses layar kiosk"
+                icon="remove"
+                danger
+                @click="requestRevoke(k)"
+              >
+                Cabut
+              </UiRowAction>
+            </td>
+          </tr>
+        </tbody>
+      </UiDataTable>
+    </UiCard>
+    <UiCard v-else-if="!isLoading && !error">
+      <UiEmptyState
+        title="Belum ada layar terdaftar"
+        :description="
+          isAdmin
+            ? 'Gunakan Daftarkan layar untuk menambahkan layar dari perangkat yang sudah terdaftar.'
+            : 'Belum ada layar di laboratorium penugasan Anda. Hubungi admin jika layar perlu ditambahkan.'
+        "
+      />
     </UiCard>
 
     <UiModal
@@ -626,7 +667,33 @@ onMounted(() => void load())
     </UiModal>
 
     <UiModal
+      v-if="kioskPendingRevoke"
+      :title="`Cabut akses ${kioskPendingRevoke.display_name}?`"
+      alert
+      aria-describedby="kiosk-revoke-description"
+      data-testid="kiosk-revoke-dialog"
+      @close="closeRevoke"
+    >
+      <p id="kiosk-revoke-description">
+        Kredensial layar dicabut dan sesi layar yang sedang aktif berhenti.
+      </p>
+      <p v-if="revokeError" class="st-alert st-alert--error" role="alert">{{ revokeError }}</p>
+      <template #footer>
+        <UiButton variant="secondary" :disabled="isRevoking" @click="closeRevoke">Batal</UiButton>
+        <UiButton
+          variant="danger"
+          :disabled="isRevoking"
+          data-testid="confirm-revoke-kiosk"
+          @click="confirmRevoke"
+        >
+          {{ isRevoking ? 'Mencabut…' : 'Cabut akses' }}
+        </UiButton>
+      </template>
+    </UiModal>
+
+    <UiModal
       v-if="deletingDisplayPinLab"
+      alert
       :title="`Hapus PIN publik · ${deletingDisplayPinLab.name}`"
       data-testid="delete-public-pin-dialog"
       @close="closeDeleteDisplayPin"
@@ -695,14 +762,6 @@ onMounted(() => void load())
 .kiosks-view__lab-cell small {
   color: var(--text-muted);
   font-size: 0.78rem;
-}
-
-.kiosks-view__registered-table {
-  min-width: 900px;
-}
-
-.kiosks-view__registered-table .st-table__actions {
-  white-space: nowrap;
 }
 
 .kiosks-view__pin-form {

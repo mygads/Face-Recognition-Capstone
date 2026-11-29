@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import Sidebar from './Sidebar.vue'
 import Topbar from './Topbar.vue'
 
@@ -8,6 +8,7 @@ type Theme = 'light' | 'dark'
 const themeStorageKey = 'presensi.theme'
 const sidebarCollapsed = ref(false)
 const mobileDrawerOpen = ref(false)
+const shell = ref<HTMLElement | null>(null)
 const mobileViewportQuery = window.matchMedia?.('(max-width: 900px)')
 const isMobileViewport = ref(mobileViewportQuery?.matches ?? window.innerWidth <= 900)
 
@@ -50,9 +51,15 @@ const sidebarExpanded = computed(() => {
   return isMobileViewport.value ? mobileDrawerOpen.value : !sidebarCollapsed.value
 })
 
-function toggleSidebar() {
+async function toggleSidebar() {
   if (isMobileViewport.value) {
-    mobileDrawerOpen.value = !mobileDrawerOpen.value
+    if (mobileDrawerOpen.value) {
+      dismissMobileDrawer()
+    } else {
+      mobileDrawerOpen.value = true
+      await nextTick()
+      shell.value?.querySelector<HTMLElement>('#app-sidebar .app-sidebar__brand')?.focus()
+    }
     return
   }
 
@@ -63,6 +70,12 @@ function closeMobileDrawer() {
   mobileDrawerOpen.value = false
 }
 
+function dismissMobileDrawer() {
+  if (!mobileDrawerOpen.value) return
+  closeMobileDrawer()
+  shell.value?.querySelector<HTMLElement>('.app-topbar__icon-button')?.focus()
+}
+
 function toggleTheme() {
   theme.value = theme.value === 'light' ? 'dark' : 'light'
 }
@@ -70,16 +83,20 @@ function toggleTheme() {
 
 <template>
   <div
+    ref="shell"
     class="app-shell"
     :class="{
       'app-shell--sidebar-collapsed': sidebarCollapsed,
       'app-shell--drawer-open': mobileDrawerOpen,
     }"
     data-testid="app-shell"
+    @keydown.esc="dismissMobileDrawer"
   >
     <Sidebar
-      :collapsed="sidebarCollapsed"
+      :collapsed="sidebarCollapsed && !isMobileViewport"
       :mobile-open="mobileDrawerOpen"
+      :inert="isMobileViewport && !mobileDrawerOpen"
+      @expand="sidebarCollapsed = false"
       @navigate="closeMobileDrawer"
     />
 
@@ -88,7 +105,7 @@ function toggleTheme() {
       class="app-shell__backdrop"
       type="button"
       aria-label="Tutup navigasi"
-      @click="closeMobileDrawer"
+      @click="dismissMobileDrawer"
     />
 
     <div class="app-shell__workspace">

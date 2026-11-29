@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import UiDataTable from '../components/ui/UiDataTable.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
@@ -32,6 +33,11 @@ interface ClassAssignment {
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const canReadLabMappings = computed(
+  () =>
+    auth.account?.roles.includes('ADMIN') ||
+    (auth.account?.permissions ?? []).includes('manage_accounts'),
+)
 const classes = ref<SchoolClass[]>([])
 const counts = ref<Record<string, number | null>>({})
 const assignments = ref<Record<string, ClassAssignment>>({})
@@ -194,8 +200,14 @@ async function loadClasses(): Promise<void> {
     }
     try {
       const [pairs, labs, schedules] = await Promise.all([
-        listClassLaboratories().catch(() => ({ items: [] })),
-        listLaboratories({ limit: 50, offset: 0 }).catch(() => ({ items: [] })),
+        // Teachers get laboratory names from their scoped schedules. The
+        // class-to-lab mapping endpoint is restricted to account management.
+        canReadLabMappings.value
+          ? listClassLaboratories().catch(() => ({ items: [] }))
+          : { items: [] },
+        canReadLabMappings.value
+          ? listLaboratories({ limit: 50, offset: 0 }).catch(() => ({ items: [] }))
+          : { items: [] },
         listSchedules({ limit: 100, offset: 0, is_active: true }).catch(() => ({ items: [] })),
       ])
       const labNames = new Map((labs.items ?? []).map((lab) => [lab.id, lab.name]))
@@ -424,7 +436,7 @@ onMounted(() => void loadClasses())
       </div>
 
       <div v-if="detail" class="st-card">
-        <form class="st-toolbar" @submit.prevent>
+        <form class="st-toolbar st-data-toolbar" role="search" @submit.prevent>
           <UiSearchInput
             v-model="searchText"
             placeholder="Cari nomor siswa atau nama siswa…"
@@ -436,45 +448,43 @@ onMounted(() => void loadClasses())
             <option value="inactive">Nonaktif</option>
           </UiSelect>
         </form>
-        <div class="st-tablewrap">
-          <table class="st-table">
-            <thead>
-              <tr>
-                <th scope="col">No</th>
-                <th scope="col">Nomor Siswa</th>
-                <th scope="col">Nama Siswa</th>
-                <th scope="col">Kelas</th>
-                <th scope="col">Status Keanggotaan</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="(s, idx) in filteredStudents" :key="s.id">
-                <td>{{ idx + 1 }}</td>
-                <td class="st-table__mono">{{ s.student_number }}</td>
-                <td>
-                  <span class="st-identity">
-                    <UiAvatar :name="s.full_name" />
-                    <span>{{ s.full_name }}</span>
-                  </span>
-                </td>
-                <td>{{ detail.code }}</td>
-                <td>
-                  <UiBadge :tone="s.is_active ? 'present' : 'neutral'">{{
-                    s.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
-                  }}</UiBadge>
-                </td>
-              </tr>
-              <tr v-if="!filteredStudents.length">
-                <td colspan="5">
-                  <UiEmptyState
-                    title="Tidak ada siswa cocok"
-                    description="Ubah kata kunci atau filter status."
-                  />
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+        <UiDataTable caption="Daftar siswa di kelas">
+          <thead>
+            <tr>
+              <th scope="col" class="st-table__numeric">No.</th>
+              <th scope="col">Nomor Siswa</th>
+              <th scope="col">Nama Siswa</th>
+              <th scope="col">Kelas</th>
+              <th scope="col">Status Keanggotaan</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="(s, idx) in filteredStudents" :key="s.id">
+              <td>{{ idx + 1 }}</td>
+              <td class="st-table__mono">{{ s.student_number }}</td>
+              <td>
+                <span class="st-identity">
+                  <UiAvatar :name="s.full_name" />
+                  <span>{{ s.full_name }}</span>
+                </span>
+              </td>
+              <td>{{ detail.code }}</td>
+              <td>
+                <UiBadge :tone="s.is_active ? 'present' : 'neutral'">{{
+                  s.is_active ? 'Terdaftar Aktif' : 'Nonaktif'
+                }}</UiBadge>
+              </td>
+            </tr>
+            <tr v-if="!filteredStudents.length">
+              <td colspan="5" class="st-table__empty">
+                <UiEmptyState
+                  title="Tidak ada siswa cocok"
+                  description="Ubah kata kunci atau filter status."
+                />
+              </td>
+            </tr>
+          </tbody>
+        </UiDataTable>
       </div>
     </section>
   </div>

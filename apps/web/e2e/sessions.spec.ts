@@ -147,6 +147,25 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await expect(page.getByRole('cell', { name: /Praktikum Biologi/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: /grace 15 mnt/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: 'Ditutup' })).toBeVisible()
+
+  // The populated history table must scroll inside its own region rather than
+  // expanding the session grid beyond a tablet or a narrow handset.
+  const historyTable = page.getByRole('region', { name: 'Riwayat sesi presensi' })
+  for (const width of [768, 390]) {
+    await page.setViewportSize({ width, height: 900 })
+    const region = await historyTable.evaluate((element) => {
+      const rect = element.getBoundingClientRect()
+      const history = element.closest('section')!.getBoundingClientRect()
+      return {
+        right: rect.right,
+        sectionRight: history.right,
+        localOverflow: element.scrollWidth - element.clientWidth,
+      }
+    })
+    expect(region.right).toBeLessThanOrEqual(width)
+    expect(region.sectionRight).toBeLessThanOrEqual(width)
+    if (width === 390) expect(region.localOverflow).toBeGreaterThan(0)
+  }
 })
 
 test('admin can configure the automatic opening window', async ({ page }) => {

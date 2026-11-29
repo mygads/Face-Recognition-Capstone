@@ -77,7 +77,7 @@ beforeEach(() => {
   })
 })
 
-function adminPinia() {
+function staffPinia(roles = ['ADMIN'], permissions: string[] = []) {
   const pinia = createPinia()
   useAuthStore(pinia).$patch({
     accessToken: 'unit-test-token',
@@ -86,9 +86,9 @@ function adminPinia() {
       id: 'admin-1',
       email: 'admin@example.test',
       full_name: 'Admin Uji',
-      roles: ['ADMIN'],
+      roles,
       must_change_password: false,
-      permissions: [],
+      permissions,
     },
   })
   return pinia
@@ -96,7 +96,7 @@ function adminPinia() {
 
 describe('reports view teacher notes', () => {
   it('shows the manual-mark note in the recap table', async () => {
-    const wrapper = mount(ReportsView, { global: { plugins: [adminPinia()] } })
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
     await flushPromises()
     const table = wrapper.find('table.reports__table')
     expect(table.exists()).toBe(true)
@@ -104,5 +104,67 @@ describe('reports view teacher notes', () => {
     expect(headers).toContain('Catatan')
     expect(table.text()).toContain('Surat dokter dari TU')
     expect(table.text()).toContain('-')
+  })
+})
+
+describe('report filter permissions', () => {
+  it('loads the report without querying other endpoints for reports-only laboran', async () => {
+    const wrapper = mount(ReportsView, {
+      global: { plugins: [staffPinia(['LABORANT'], ['reports_read'])] },
+    })
+    await flushPromises()
+    expect(api.listSchedules).not.toHaveBeenCalled()
+    expect(api.listAttendanceSessions).not.toHaveBeenCalled()
+    expect(api.listAttendanceReportRows).toHaveBeenCalled()
+    expect(wrapper.get('table').text()).toContain('Siswa Satu')
+    expect(wrapper.get('[aria-label="Filter laporan"]').text()).not.toContain('Sesi Praktikum')
+    expect(wrapper.text()).toContain('Pilihan filter mengikuti izin jadwal dan sesi')
+    wrapper.unmount()
+  })
+
+  it('keeps dates, rows and successful schedule options when session options fail', async () => {
+    api.listSchedules.mockResolvedValueOnce({
+      items: [
+        {
+          class_id: 'class-1',
+          class_name: 'Kelas yang tersedia',
+          laboratory_id: 'lab-1',
+          laboratory_name: 'Lab yang tersedia',
+        },
+      ],
+    })
+    api.listAttendanceSessions.mockRejectedValueOnce(new Error('Sesi tidak tersedia'))
+    const wrapper = mount(ReportsView, {
+      global: {
+        plugins: [staffPinia(['LABORANT'], ['reports_read', 'schedule_read', 'session_view'])],
+      },
+    })
+    await flushPromises()
+    expect(wrapper.get('table').text()).toContain('Siswa Satu')
+    expect(wrapper.get('[aria-label="Filter laporan"]').text()).toContain('Kelas yang tersedia')
+    expect(wrapper.text()).toContain('Pilihan sesi belum dapat dimuat')
+    expect(wrapper.text()).not.toContain('Permintaan tidak dapat diproses')
+    wrapper.unmount()
+  })
+
+  it('loads session options without requesting schedules when only session access is granted', async () => {
+    const wrapper = mount(ReportsView, {
+      global: { plugins: [staffPinia(['LABORANT'], ['reports_read', 'session_view'])] },
+    })
+    await flushPromises()
+    expect(api.listAttendanceSessions).toHaveBeenCalled()
+    expect(api.listSchedules).not.toHaveBeenCalled()
+    expect(wrapper.get('[aria-label="Filter laporan"]').text()).toContain('Sesi Praktikum')
+    expect(wrapper.get('[aria-label="Filter laporan"]').text()).not.toContain('Semua kelas')
+    wrapper.unmount()
+  })
+
+  it('distinguishes report data failures from an actual empty result', async () => {
+    api.listAttendanceReportRows.mockRejectedValueOnce(new Error('Gagal memuat data'))
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    await flushPromises()
+    expect(wrapper.get('table').text()).toContain('Laporan belum dapat dimuat')
+    expect(wrapper.get('table').text()).not.toContain('Tidak ada data untuk filter ini')
+    wrapper.unmount()
   })
 })

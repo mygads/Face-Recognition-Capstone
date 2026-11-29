@@ -248,9 +248,7 @@ describe('device installation setup', () => {
       .find((button) => button.text().trim() === 'Siapkan kamera')
     expect(addButton).toBeDefined()
     await addButton!.trigger('click')
-    expect(wrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe(
-      'Siapkan PC kamera',
-    )
+    expect(wrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Siapkan PC kamera')
     await wrapper.get('[data-testid="register-device-name"]').setValue('Camera PC 2')
     await wrapper.get('[data-testid="register-device-lab"]').setValue('lab-1')
     await wrapper.get('[data-testid="submit-device-registration"]').trigger('click')
@@ -277,9 +275,7 @@ describe('device installation setup', () => {
       .find((button) => button.text().trim() === 'Ubah')
     expect(editButton).toBeDefined()
     await editButton!.trigger('click')
-    expect(editWrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe(
-      'Ubah perangkat',
-    )
+    expect(editWrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Ubah perangkat')
     expect(editWrapper.get('[data-testid="submit-device-registration"]').text()).toContain(
       'Simpan perubahan',
     )
@@ -357,7 +353,7 @@ describe('device installation setup', () => {
     const editButton = wrapper.findAll('button').find((button) => button.text().trim() === 'Ubah')
     expect(editButton?.attributes('disabled')).toBeUndefined()
     await editButton!.trigger('click')
-    expect(wrapper.get('.st-modal[role="dialog"]').attributes('aria-label')).toBe('Ubah perangkat')
+    expect(wrapper.get('.st-modal[role="dialog"] h2').text()).toBe('Ubah perangkat')
     await wrapper.get('.st-modal__foot button').trigger('click')
     await flushPromises()
 

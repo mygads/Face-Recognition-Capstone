@@ -74,6 +74,16 @@ const breadcrumbs = computed<string[]>(() => {
       return [isTeacher.value ? 'Profil & Preferensi' : 'Profil']
     case 'master-data':
       return ['Data Master']
+    case 'master-data-students':
+      return ['Data Master', 'Siswa']
+    case 'master-data-classes':
+      return ['Data Master', 'Kelas']
+    case 'master-data-class-detail':
+      return ['Data Master', 'Kelas', 'Detail Kelas']
+    case 'master-data-laboratories':
+      return ['Data Master', 'Laboratorium']
+    case 'master-data-laboratory-detail':
+      return ['Data Master', 'Laboratorium', 'Detail Laboratorium']
     case 'my-classes':
       return ['Kelas Saya']
     case 'my-class-detail':
@@ -131,7 +141,7 @@ async function logout(): Promise<void> {
       >
         <span class="st-material-icon" aria-hidden="true">menu</span>
       </button>
-      <nav class="app-topbar__breadcrumb" aria-label="Breadcrumb">
+      <nav class="app-topbar__breadcrumb" aria-label="Jejak halaman">
         <RouterLink to="/app/dashboard" class="app-topbar__breadcrumb-home" aria-label="Beranda">
           <span class="st-material-icon" aria-hidden="true">home</span>
         </RouterLink>
@@ -140,6 +150,8 @@ async function logout(): Promise<void> {
           <span
             class="app-topbar__breadcrumb-item"
             :class="{ 'app-topbar__breadcrumb-item--current': index === breadcrumbs.length - 1 }"
+            :aria-current="index === breadcrumbs.length - 1 ? 'page' : undefined"
+            :title="crumb"
             >{{ crumb }}</span
           >
         </template>
