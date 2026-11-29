@@ -210,7 +210,7 @@ onMounted(() => void load())
                 type="number"
                 required
                 min="1"
-                max="365"
+                max="180"
               />
             </label>
             <label class="st-field"
@@ -231,11 +231,16 @@ onMounted(() => void load())
                 v-model.number="ewsForm.late_count_threshold"
                 type="number"
                 required
-                min="1"
-                max="100"
+                min="0"
+                max="30"
                 data-testid="policy-ews-late"
+                aria-describedby="policy-ews-late-hint"
               />
             </label>
+            <p id="policy-ews-late-hint" class="st-table__muted">
+              Jika diisi 0, semua siswa yang memiliki sesi dalam jendela analisis masuk daftar
+              pantauan, meski belum pernah terlambat.
+            </p>
             <UiButton
               type="submit"
               variant="primary"

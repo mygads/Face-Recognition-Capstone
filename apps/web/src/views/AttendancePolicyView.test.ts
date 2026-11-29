@@ -56,4 +56,35 @@ describe('Kebijakan presensi: draf per panel', () => {
     expect(w.find('form').exists()).toBe(false)
     w.unmount()
   })
+
+  it('matches EWS API limits and explains what a zero lateness threshold does', async () => {
+    const w = mount(AttendancePolicyView)
+    try {
+      await flushPromises()
+      const riskForm = w.findAll('form')[1]
+      const windowDays = riskForm.get<HTMLInputElement>('input[min="1"]')
+      const lateCount = riskForm.get<HTMLInputElement>('[data-testid="policy-ews-late"]')
+      expect(windowDays.attributes('max')).toBe('180')
+      expect(lateCount.attributes('min')).toBe('0')
+      expect(lateCount.attributes('max')).toBe('30')
+      expect(lateCount.attributes('aria-describedby')).toBe('policy-ews-late-hint')
+      expect(w.get('#policy-ews-late-hint').text()).toContain('semua siswa yang memiliki sesi')
+
+      await windowDays.setValue('181')
+      await lateCount.setValue('31')
+      expect(windowDays.element.validity.rangeOverflow).toBe(true)
+      expect(lateCount.element.validity.rangeOverflow).toBe(true)
+      await windowDays.setValue('180')
+      await lateCount.setValue('0')
+      expect(riskForm.element.checkValidity()).toBe(true)
+      await riskForm.trigger('submit')
+      expect(api.updateAtRiskPolicy).toHaveBeenCalledWith({
+        ...risk,
+        window_days: 180,
+        late_count_threshold: 0,
+      })
+    } finally {
+      w.unmount()
+    }
+  })
 })
