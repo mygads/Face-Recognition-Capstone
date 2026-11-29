@@ -25,7 +25,14 @@ export function cleanDetailMessage(message: string): string {
   return message
     .replace(/^Value error, /, '')
     .replace(/^Input should be a valid UUID.*$/, 'Wajib dipilih.')
-    .replace(/^String should have at least 1 character.*$/, 'Wajib diisi.')
+    .replace(/^String should have at least 1 character\.?$/, 'Wajib diisi.')
+    .replace(/^String should have at least (\d+) characters?$/, 'Isi minimal $1 karakter.')
+    .replace(/^String should have at most (\d+) characters?$/, 'Isi maksimal $1 karakter.')
+    .replace(/^Field required\.?$/, 'Wajib diisi.')
+    .replace(/^Input should be a valid integer(?:, .*)?$/, 'Masukkan bilangan bulat.')
+    .replace(/^Input should be a valid number(?:, .*)?$/, 'Masukkan angka.')
+    .replace(/^Input should be greater than or equal to (-?\d+(?:\.\d+)?)$/, 'Nilai minimal $1.')
+    .replace(/^Input should be less than or equal to (-?\d+(?:\.\d+)?)$/, 'Nilai maksimal $1.')
     .replace(/^Request validation failed\.?$/, 'Data belum valid.')
 }
 
