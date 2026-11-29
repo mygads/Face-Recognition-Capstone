@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -137,7 +137,7 @@ def auto_open_due_sessions(
     policy: dict[str, object],
     now: datetime | None = None,
 ) -> int:
-    """Open due schedules for teachers in automatic mode.
+    """Open due schedules for teachers in automatic mode once per local date.
 
     The global ``mode`` policy value is no longer enforced here; each teacher's
     own ``users.opening_mode`` decides whether their schedules auto-open. The
@@ -195,20 +195,21 @@ def auto_open_due_sessions(
         try:
             timezone = ZoneInfo(schedule.timezone_name)
             local_now = current_time.astimezone(timezone)
+            occurrence_date = local_now.date()
             if (
                 local_now.weekday() != schedule.weekday
-                or local_now.date() < schedule.effective_from
+                or occurrence_date < schedule.effective_from
                 or (
                     schedule.effective_through is not None
-                    and local_now.date() > schedule.effective_through
+                    and occurrence_date > schedule.effective_through
                 )
             ):
                 continue
             scheduled_start = datetime.combine(
-                local_now.date(), schedule.start_time, tzinfo=timezone
+                occurrence_date, schedule.start_time, tzinfo=timezone
             ).astimezone(UTC)
             schedule_end = datetime.combine(
-                local_now.date(), schedule.end_time, tzinfo=timezone
+                occurrence_date, schedule.end_time, tzinfo=timezone
             ).astimezone(UTC)
         except (ZoneInfoNotFoundError, ValueError, TypeError):
             continue
@@ -218,6 +219,26 @@ def auto_open_due_sessions(
             <= scheduled_start + timedelta(minutes=after)
             and current_time < schedule_end
         ):
+            continue
+        # Ending a session is terminal for the worker, even when the automatic
+        # window is still open. Do not let a session from a prior week suppress
+        # this occurrence, and leave explicit/manual reopening to its own path.
+        day_start = datetime.combine(
+            occurrence_date, time.min, tzinfo=timezone
+        ).astimezone(UTC)
+        day_end = datetime.combine(
+            occurrence_date + timedelta(days=1), time.min, tzinfo=timezone
+        ).astimezone(UTC)
+        prior_session_id = session.scalar(
+            select(AttendanceSession.id)
+            .where(
+                AttendanceSession.practicum_schedule_id == schedule.id,
+                AttendanceSession.opened_at >= day_start,
+                AttendanceSession.opened_at < day_end,
+            )
+            .limit(1)
+        )
+        if prior_session_id is not None:
             continue
         roster = session.execute(
             select(Student.id, Student.student_number, Student.full_name)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, datetime, time, timedelta, tzinfo
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -319,6 +319,72 @@ def test_session_opening_policy_is_admin_managed_and_auto_opens_once(
             )
             == 0
         )
+
+
+def test_closed_session_stays_closed_until_next_scheduled_occurrence(
+    api_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    timezone = ZoneInfo("Asia/Jakarta")
+    opened_at = datetime(2026, 10, 5, 6, 56, tzinfo=timezone)
+    closed_at = opened_at + timedelta(minutes=2)
+    next_tick = opened_at + timedelta(minutes=5)
+    # The retry crosses UTC midnight, but is still the same Monday in Jakarta.
+    assert closed_at.astimezone(UTC).date() != next_tick.astimezone(UTC).date()
+    policy: dict[str, object] = {
+        "auto_open_minutes_before": 0,
+        "auto_open_minutes_after": 15,
+    }
+    with api_database.begin() as session:
+        teacher = session.get(User, UUID(int=43))
+        assert teacher is not None
+        teacher.opening_mode = "automatic"
+        schedule = session.scalars(select(PracticumSchedule)).one()
+        schedule.weekday = opened_at.weekday()
+        schedule.start_time = time(6, 55)
+        schedule.end_time = time(9)
+        schedule.effective_from = opened_at.date()
+        schedule.effective_through = None
+
+    with api_database() as session:
+        assert (
+            auto_open_due_sessions(
+                session, policy=policy, now=opened_at.astimezone(UTC)
+            )
+            == 1
+        )
+        session_id = session.scalars(select(AttendanceSession)).one().id
+
+    class CloseTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return closed_at.astimezone(tz) if tz else closed_at.replace(tzinfo=None)
+
+    monkeypatch.setattr("presensi_api.api.v1.routers.sessions.datetime", CloseTime)
+    closed = request("POST", f"/api/v1/sessions/{session_id}/close")
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["status"] == "closed"
+
+    with api_database() as session:
+        assert (
+            auto_open_due_sessions(
+                session, policy=policy, now=next_tick.astimezone(UTC)
+            )
+            == 0
+        )
+        rows = session.scalars(select(AttendanceSession)).all()
+        assert [(row.id, row.status) for row in rows] == [(session_id, "closed")]
+        assert (
+            auto_open_due_sessions(
+                session,
+                policy=policy,
+                now=(opened_at + timedelta(weeks=1)).astimezone(UTC),
+            )
+            == 1
+        )
+        running = session.scalars(
+            select(AttendanceSession).where(AttendanceSession.status == "active")
+        ).one()
+        assert running.id != session_id
 
 
 def test_session_auto_closes_at_local_schedule_end(
