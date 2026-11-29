@@ -555,8 +555,14 @@ export async function deleteClass(classId: string): Promise<DeleteResult> {
   return unwrap(result)
 }
 
-export async function listScheduleTeachers(): Promise<ScheduleTeacher[]> {
-  const result = await apiClient.GET('/api/v1/schedules/teachers')
+export async function listScheduleTeachers(query?: {
+  class_id: string
+  laboratory_id: string
+  effective_on: string
+}): Promise<ScheduleTeacher[]> {
+  const result = await apiClient.GET('/api/v1/schedules/teachers', {
+    params: { query },
+  })
   return unwrap(result)
 }
 

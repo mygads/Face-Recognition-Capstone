@@ -281,6 +281,32 @@ def test_laboratory_detail_scoped_for_laboran(
     assert resp.status_code == 404, resp.text
 
 
+def _configure_delegated_schedule_class(
+    gap_database: sessionmaker[Session], laboratory_id: str
+) -> str:
+    from sqlalchemy import select
+
+    with gap_database() as session:
+        class_id = str(session.scalars(select(SchoolClass)).one().id)
+    assert (
+        request(
+            "POST",
+            "/api/v1/accounts/class-laboratories",
+            {"class_id": class_id, "laboratory_id": laboratory_id},
+        ).status_code
+        == 201
+    )
+    assert (
+        request(
+            "POST",
+            f"/api/v1/accounts/{TEACHER_ID}/teacher-assignments",
+            {"class_id": class_id},
+        ).status_code
+        == 201
+    )
+    return class_id
+
+
 def test_laboran_schedule_manage_grantable_and_enforced(
     gap_database: sessionmaker[Session],
 ) -> None:
@@ -290,10 +316,7 @@ def test_laboran_schedule_manage_grantable_and_enforced(
 
     assert Permission.SCHEDULE_MANAGE in LABORANT_GRANTABLE_PERMISSIONS
     lab_a, lab_b = _lab_ids(gap_database)
-    with gap_database() as session:
-        from sqlalchemy import select
-
-        class_id = str(session.scalars(select(SchoolClass)).one().id)
+    class_id = _configure_delegated_schedule_class(gap_database, lab_a)
     # Default fixture = admin: grant tanpa prasyarat harus ditolak.
     alone = request(
         "POST",
@@ -351,14 +374,11 @@ def test_laboran_schedule_manage_scoped_to_assigned_labs(
     gap_database: sessionmaker[Session],
 ) -> None:
     lab_a, lab_b = _lab_ids(gap_database)
-    with gap_database() as session:
-        from sqlalchemy import select
-
-        class_id = str(session.scalars(select(SchoolClass)).one().id)
+    class_id = _configure_delegated_schedule_class(gap_database, lab_a)
     _set_principal(
         LABORAN_ID,
         frozenset({RoleCode.LABORANT}),
-        frozenset({Permission.SCHEDULE_MANAGE}),
+        frozenset({Permission.SCHEDULE_READ, Permission.SCHEDULE_MANAGE}),
     )
     ok_payload = {
         "class_id": class_id,

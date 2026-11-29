@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { todayLocalISO } from '../utils/dateFormat'
 import {
   createSchedule,
@@ -46,11 +46,27 @@ type ScheduleForm = {
 
 const weekdays = ['Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu', 'Minggu']
 const auth = useAuthStore()
-const canAssignTeacher = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
+const isAdministrator = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
+const isDelegatedScheduler = computed(
+  () =>
+    !isAdministrator.value &&
+    (auth.account?.roles.includes('LABORANT') ?? false) &&
+    !(auth.account?.roles.includes('TEACHER') ?? false) &&
+    (auth.account?.permissions.includes('schedule_read') ?? false) &&
+    (auth.account?.permissions.includes('schedule_manage') ?? false),
+)
+const canAssignTeacher = computed(() => isAdministrator.value || isDelegatedScheduler.value)
 const rows = ref<Schedule[]>([])
 const classes = ref<SchoolClass[]>([])
 const laboratories = ref<Laboratory[]>([])
 const teachers = ref<ScheduleTeacher[]>([])
+const scopedTeachers = ref<ScheduleTeacher[]>([])
+const scopedTeachersLoading = ref(false)
+const scopedTeachersError = ref(false)
+const originalSchedule = ref<Schedule | null>(null)
+let teachersRequest = 0
+const optionsState = ref<'loading' | 'ready' | 'error'>('loading')
+const optionsError = ref<string | null>(null)
 const total = ref(0)
 const page = ref(0)
 const pageSize = 10
@@ -66,6 +82,85 @@ const isFormOpen = ref(false)
 const editingId = ref<string | null>(null)
 const selected = ref<Schedule | null>(null)
 const form = ref<ScheduleForm>(emptyForm())
+const legacyTeacher = computed<ScheduleTeacher | null>(() => {
+  const original = originalSchedule.value
+  if (!original) return null
+  if (
+    original.class_id !== form.value.class_id ||
+    original.laboratory_id !== form.value.laboratory_id ||
+    original.effective_from !== form.value.effective_from ||
+    (original.effective_through ?? '') !== form.value.effective_through
+  )
+    return null
+  return { id: original.teacher_user_id, full_name: original.teacher_name }
+})
+const availableTeachers = computed(() => {
+  if (!isDelegatedScheduler.value) return teachers.value
+  const choices = scopedTeachers.value
+  const legacy = legacyTeacher.value
+  return legacy && !choices.some(({ id }) => id === legacy.id) ? [...choices, legacy] : choices
+})
+const scopedTeacherHint = computed(() => {
+  if (!isDelegatedScheduler.value) return undefined
+  if (!form.value.class_id || !form.value.laboratory_id || !form.value.effective_from) {
+    return 'Pilih kelas, laboratorium, dan tanggal berlaku terlebih dahulu.'
+  }
+  if (scopedTeachersLoading.value) return 'Memuat daftar guru yang ditugaskan…'
+  if (scopedTeachersError.value) return 'Daftar guru belum dapat dimuat. Pilih ulang data jadwal.'
+  if (!availableTeachers.value.length) {
+    return 'Belum ada guru yang dapat dipilih. Minta admin menghubungkan kelas ke lab dan menugaskan guru pada tanggal jadwal.'
+  }
+  return 'Hanya guru aktif dengan penugasan kelas pada tanggal ini yang ditampilkan.'
+})
+
+async function loadScopedTeachers(): Promise<void> {
+  const request = ++teachersRequest
+  scopedTeachers.value = []
+  scopedTeachersError.value = false
+  const { class_id, laboratory_id, effective_from } = form.value
+  if (
+    !isFormOpen.value ||
+    !isDelegatedScheduler.value ||
+    !class_id ||
+    !laboratory_id ||
+    !effective_from
+  ) {
+    scopedTeachersLoading.value = false
+    if (isDelegatedScheduler.value && isFormOpen.value) form.value.teacher_user_id = ''
+    return
+  }
+  scopedTeachersLoading.value = true
+  try {
+    const choices = await listScheduleTeachers({
+      class_id,
+      laboratory_id,
+      effective_on: effective_from,
+    })
+    if (request !== teachersRequest) return
+    scopedTeachers.value = choices
+    if (!availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id)) {
+      form.value.teacher_user_id =
+        availableTeachers.value.length === 1 ? (availableTeachers.value[0]?.id ?? '') : ''
+    }
+  } catch {
+    if (request === teachersRequest) {
+      scopedTeachersError.value = true
+      form.value.teacher_user_id = legacyTeacher.value?.id ?? ''
+    }
+  } finally {
+    if (request === teachersRequest) scopedTeachersLoading.value = false
+  }
+}
+watch(
+  () => [
+    isFormOpen.value,
+    form.value.class_id,
+    form.value.laboratory_id,
+    form.value.effective_from,
+  ],
+  () => void loadScopedTeachers(),
+)
+
 const duplicateTarget = ref<Schedule | null>(null)
 const isDuplicateOpen = ref(false)
 const isDuplicating = ref(false)
@@ -254,17 +349,21 @@ async function loadRows(): Promise<void> {
 }
 
 async function loadOptions(): Promise<void> {
+  optionsState.value = 'loading'
+  optionsError.value = null
   try {
     const [classPage, labPage, teacherOptions] = await Promise.all([
       listClasses({ limit: 100, offset: 0, is_active: true }),
       listLaboratories({ limit: 100, offset: 0, is_active: true }),
-      listScheduleTeachers(),
+      isDelegatedScheduler.value ? Promise.resolve([]) : listScheduleTeachers(),
     ])
     classes.value = classPage.items
     laboratories.value = labPage.items
     teachers.value = teacherOptions
+    optionsState.value = 'ready'
   } catch (error) {
-    errorMessage.value = formatError(error)
+    optionsError.value = formatError(error)
+    optionsState.value = 'error'
   }
 }
 
@@ -279,7 +378,9 @@ function submitFilters(): void {
 }
 
 function openCreate(): void {
+  if (optionsState.value !== 'ready') return
   editingId.value = null
+  originalSchedule.value = null
   selected.value = null
   form.value = emptyForm()
   const ownTeacher = teachers.value.find((teacher) => teacher.id === auth.account?.id)
@@ -290,6 +391,7 @@ function openCreate(): void {
 
 function openEdit(schedule: Schedule): void {
   selected.value = null
+  originalSchedule.value = schedule
   editingId.value = schedule.id
   form.value = {
     class_id: schedule.class_id,
@@ -358,6 +460,17 @@ async function submitForm(): Promise<void> {
   if (!form.value.laboratory_id) missing.push('Laboratorium')
   if (!form.value.teacher_user_id) missing.push('Guru')
   if (!form.value.subject.trim()) missing.push('Nama pertemuan')
+  if (
+    isDelegatedScheduler.value &&
+    (scopedTeachersLoading.value ||
+      !availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id))
+  ) {
+    formError.value =
+      scopedTeachersLoading.value || scopedTeachersError.value || !availableTeachers.value.length
+        ? (scopedTeacherHint.value ?? 'Pilih guru yang ditugaskan ke kelas ini.')
+        : 'Pilih guru yang ditugaskan ke kelas ini.'
+    return
+  }
   if (missing.length) {
     formError.value = 'Lengkapi dulu: ' + missing.join(', ') + '.'
     return
@@ -395,6 +508,12 @@ const isTeacher = computed(
   () =>
     (auth.account?.roles.includes('TEACHER') ?? false) &&
     !(auth.account?.roles.includes('ADMIN') ?? false),
+)
+const isLaborant = computed(
+  () =>
+    (auth.account?.roles.includes('LABORANT') ?? false) &&
+    !(auth.account?.roles.includes('ADMIN') ?? false) &&
+    !isTeacher.value,
 )
 const canManageSchedule = computed(() => {
   const roles = auth.account?.roles ?? []
@@ -489,21 +608,35 @@ function goToPage(nextPage: number): void {
 <template>
   <div class="st-page">
     <UiPageHeader
-      :title="isTeacher ? 'Jadwal Saya' : 'Jadwal Praktikum'"
+      :title="isTeacher ? 'Jadwal Saya' : isLaborant ? 'Jadwal Laboratorium' : 'Jadwal Praktikum'"
       :description="
         isTeacher
           ? 'Jadwal praktikum untuk kelas penugasan Anda.'
-          : 'Agenda praktikum semua kelas, lab, dan guru.'
+          : isLaborant
+            ? 'Jadwal praktikum di laboratorium penugasan Anda.'
+            : 'Agenda praktikum semua kelas, lab, dan guru.'
       "
     >
       <template #actions>
-        <UiButton v-if="canManageSchedule" variant="primary" @click="openCreate"
+        <UiButton
+          v-if="canManageSchedule"
+          variant="primary"
+          :disabled="optionsState !== 'ready'"
+          :aria-busy="optionsState === 'loading' ? 'true' : undefined"
+          @click="openCreate"
           ><span class="st-material-icon" aria-hidden="true">add</span>Tambah Jadwal</UiButton
         >
         <span v-else class="st-table__muted">Mode baca saja - membutuhkan izin Kelola Jadwal.</span>
       </template>
     </UiPageHeader>
 
+    <p v-if="canManageSchedule && optionsState === 'loading'" class="st-table__muted" role="status">
+      Memuat pilihan kelas, laboratorium, dan guru…
+    </p>
+    <div v-else-if="canManageSchedule && optionsError" class="st-alert st-alert--error">
+      <p role="alert">Pilihan jadwal belum dapat dimuat. {{ optionsError }}</p>
+      <UiButton variant="secondary" size="sm" @click="loadOptions">Muat ulang pilihan</UiButton>
+    </div>
     <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>
     <p v-if="successMessage" class="st-alert st-alert--success" role="status">
       {{ successMessage }}
@@ -913,15 +1046,24 @@ function goToPage(nextPage: number): void {
             </option>
           </UiSelect>
         </UiField>
-        <UiField label="Guru" required>
-          <UiSelect v-model="form.teacher_user_id" required :disabled="!canAssignTeacher">
+        <UiField label="Guru" required :hint="scopedTeacherHint">
+          <UiSelect
+            v-model="form.teacher_user_id"
+            required
+            :disabled="
+              !canAssignTeacher ||
+              (isDelegatedScheduler && (scopedTeachersLoading || !availableTeachers.length))
+            "
+          >
             <option value="" disabled>Pilih guru</option>
-            <option v-for="teacher in teachers" :key="teacher.id" :value="teacher.id">
-              {{ teacher.full_name }} -
-              {{
+            <option v-for="teacher in availableTeachers" :key="teacher.id" :value="teacher.id">
+              {{ teacher.full_name
+              }}{{
                 teacher.opening_mode === 'automatic'
-                  ? 'otomatis sesuai jadwal'
-                  : 'membuka sesi sendiri'
+                  ? ' · otomatis sesuai jadwal'
+                  : teacher.opening_mode === 'manual'
+                    ? ' · membuka sesi sendiri'
+                    : ''
               }}
             </option>
           </UiSelect>
@@ -997,6 +1139,11 @@ function goToPage(nextPage: number): void {
   .schedule-filters__search {
     grid-row: 2;
     grid-column: 1;
+  }
+}
+@media (max-width: 820px) {
+  .st-schedule__actions .st-rowbtn {
+    min-height: 44px;
   }
 }
 @media (max-width: 600px) {

@@ -201,6 +201,52 @@ describe('schedule view (Stitch B02-09/10)', () => {
     wrapper.unmount()
   })
 
+  it('menunggu pilihan guru sebelum membuka form dan menetapkan guru akun yang terkunci', async () => {
+    const teachers = [{ id: 'teacher-1', full_name: 'Dewi Lestari', opening_mode: 'automatic' }]
+    let complete!: (value: typeof teachers) => void
+    api.listScheduleTeachers.mockReturnValueOnce(
+      new Promise<typeof teachers>((resolve) => (complete = resolve)),
+    )
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const add = wrapper.findAll('button').find((button) => button.text().includes('Tambah Jadwal'))!
+    expect(add.attributes('disabled')).toBeDefined()
+    expect(add.attributes('aria-busy')).toBe('true')
+    await add.trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    complete(teachers)
+    await flushPromises()
+    expect(add.attributes('disabled')).toBeUndefined()
+    await add.trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    const teacher = dialog.findAll('select').at(3)!
+    expect(teacher.attributes('disabled')).toBeDefined()
+    expect(teacher.element.value).toBe('teacher-1')
+    wrapper.unmount()
+  })
+
+  it('menawarkan muat ulang jika data pilihan belum tersedia', async () => {
+    api.listScheduleTeachers.mockRejectedValueOnce(new Error('Network'))
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    await flushPromises()
+    const add = wrapper.findAll('button').find((button) => button.text().includes('Tambah Jadwal'))!
+    expect(add.attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[role="alert"]').text()).toContain('Pilihan jadwal belum dapat dimuat')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Muat ulang pilihan')!
+      .trigger('click')
+    await flushPromises()
+    expect(add.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('menampilkan saran lab alternatif saat jadwal bertabrakan', async () => {
     const { ApiError } = await import('../api/client')
     api.createSchedule.mockRejectedValueOnce(

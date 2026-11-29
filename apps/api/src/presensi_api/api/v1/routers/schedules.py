@@ -12,7 +12,12 @@ from sqlalchemy.orm import Session
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.dependencies import require_permissions
 from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
-from presensi_api.api.security.scope import ensure_schedule_operate, laborant_lab_ids
+from presensi_api.api.security.scope import (
+    delegated_schedule_management,
+    ensure_schedule_manage,
+    laborant_lab_ids,
+    teacher_class_ids,
+)
 from presensi_api.api.v1.schemas.common import DeleteResult, PageResponse, Pagination
 from presensi_api.api.v1.schemas.schedules import (
     ScheduleCreateRequest,
@@ -25,10 +30,12 @@ from presensi_api.api.v1.schemas.schedules import (
 from presensi_api.db.models import (
     AttendanceSession,
     AuditLog,
+    ClassLaboratory,
     Laboratory,
     PracticumSchedule,
     Role,
     SchoolClass,
+    TeacherClassAssignment,
     User,
     UserRole,
 )
@@ -127,6 +134,8 @@ def _validate_references(
     laboratory_id: UUID,
     teacher_user_id: UUID,
     principal: AuthenticatedUser,
+    effective_on: date | None = None,
+    preserve_existing_assignment: bool = False,
 ) -> None:
     school_class = session.get(SchoolClass, class_id)
     if school_class is None or not school_class.is_active:
@@ -156,20 +165,35 @@ def _validate_references(
             422, "invalid_schedule_teacher", "Pilih guru dengan akun aktif."
         )
 
-    if RoleCode.ADMIN not in principal.roles and teacher_user_id != principal.id:
-        # Laboran dengan grant kelola jadwal boleh mengatur jadwal guru lain
-        # selama lab-nya termasuk penugasannya (bukan akunnya sendiri).
-        is_laboran_manager = (
-            RoleCode.TEACHER not in principal.roles
-            and Permission.SCHEDULE_MANAGE in principal.permissions
-            and laboratory_id in laborant_lab_ids(session, principal.id)
-        )
-        if not is_laboran_manager:
+    if delegated_schedule_management(principal):
+        if laboratory_id not in laborant_lab_ids(session, principal.id):
             raise ApiProblem(
                 403,
-                "schedule_teacher_scope",
-                "Guru hanya dapat mengelola jadwalnya sendiri.",
+                "schedule_laboratory_scope",
+                "Laboratorium belum ditugaskan ke akun ini.",
             )
+        if not preserve_existing_assignment:
+            if session.get(ClassLaboratory, (class_id, laboratory_id)) is None:
+                raise ApiProblem(
+                    422,
+                    "schedule_class_laboratory",
+                    "Hubungkan kelas ke laboratorium ini sebelum membuat jadwal.",
+                )
+            if class_id not in teacher_class_ids(
+                session, teacher_user_id, effective_on
+            ):
+                raise ApiProblem(
+                    422,
+                    "schedule_teacher_assignment",
+                    "Tugaskan guru aktif ke kelas ini pada tanggal jadwal "
+                    "terlebih dahulu.",
+                )
+    elif RoleCode.ADMIN not in principal.roles and teacher_user_id != principal.id:
+        raise ApiProblem(
+            403,
+            "schedule_teacher_scope",
+            "Guru hanya dapat mengelola jadwalnya sendiri.",
+        )
     if RoleCode.TEACHER in principal.roles and RoleCode.ADMIN not in principal.roles:
         from presensi_api.api.security.scope import teacher_class_ids as _vrtc
 
@@ -246,8 +270,11 @@ def list_schedule_teachers(
         AuthenticatedUser, Depends(require_permissions(Permission.SCHEDULE_READ))
     ],
     session: Annotated[Session, Depends(get_db_session)],
+    class_id: UUID | None = None,
+    laboratory_id: UUID | None = None,
+    effective_on: date | None = None,
 ) -> list[ScheduleTeacherResponse]:
-    if RoleCode.ADMIN not in principal.roles:
+    if RoleCode.ADMIN not in principal.roles and RoleCode.TEACHER in principal.roles:
         me = session.get(User, principal.id)
         return [
             ScheduleTeacherResponse(
@@ -259,17 +286,51 @@ def list_schedule_teachers(
     teacher_role_id = _teacher_role_id(session)
     if teacher_role_id is None:
         return []
-    teachers = session.scalars(
+    query = (
         select(User)
         .join(UserRole, UserRole.user_id == User.id)
         .where(UserRole.role_id == teacher_role_id, User.is_active.is_(True))
-        .order_by(User.full_name, User.id)
-    ).all()
+    )
+    if RoleCode.ADMIN not in principal.roles:
+        if (
+            not delegated_schedule_management(principal)
+            or class_id is None
+            or laboratory_id is None
+            or laboratory_id not in laborant_lab_ids(session, principal.id)
+            or session.get(ClassLaboratory, (class_id, laboratory_id)) is None
+        ):
+            return []
+        school_class = session.get(SchoolClass, class_id)
+        laboratory = session.get(Laboratory, laboratory_id)
+        if (
+            not school_class
+            or not school_class.is_active
+            or not laboratory
+            or not laboratory.is_active
+        ):
+            return []
+        active_on = effective_on or datetime.now(ZoneInfo("Asia/Jakarta")).date()
+        query = query.join(
+            TeacherClassAssignment, TeacherClassAssignment.user_id == User.id
+        ).where(
+            TeacherClassAssignment.class_id == class_id,
+            or_(
+                TeacherClassAssignment.starts_on.is_(None),
+                TeacherClassAssignment.starts_on <= active_on,
+            ),
+            or_(
+                TeacherClassAssignment.ends_on.is_(None),
+                TeacherClassAssignment.ends_on >= active_on,
+            ),
+        )
+    teachers = session.scalars(query.order_by(User.full_name, User.id)).all()
     return [
         ScheduleTeacherResponse(
-            id=user.id, full_name=user.full_name, opening_mode=user.opening_mode
+            id=teacher.id,
+            full_name=teacher.full_name,
+            opening_mode=teacher.opening_mode,
         )
-        for user in teachers
+        for teacher in teachers
     ]
 
 
@@ -411,6 +472,7 @@ def create_schedule(
         laboratory_id=request.laboratory_id,
         teacher_user_id=request.teacher_user_id,
         principal=principal,
+        effective_on=request.effective_from,
     )
     _check_conflict(
         session,
@@ -450,7 +512,7 @@ def duplicate_schedule_weekly(
     schedule = session.get(PracticumSchedule, schedule_id)
     if schedule is None:
         raise ApiProblem(404, "schedule_not_found", "Jadwal tidak ditemukan.")
-    ensure_schedule_operate(session, principal, schedule)
+    ensure_schedule_manage(session, principal, schedule)
     if not schedule.is_active:
         raise ApiProblem(
             422,
@@ -514,7 +576,17 @@ def duplicate_schedule_weekly(
         laboratory_id=schedule.laboratory_id,
         teacher_user_id=schedule.teacher_user_id,
         principal=principal,
+        effective_on=duplicate_dates[0],
     )
+    if delegated_schedule_management(principal) and len(duplicate_dates) > 1:
+        if schedule.class_id not in teacher_class_ids(
+            session, schedule.teacher_user_id, duplicate_dates[-1]
+        ):
+            raise ApiProblem(
+                422,
+                "schedule_teacher_assignment",
+                "Periode penugasan guru harus mencakup seluruh tanggal duplikasi.",
+            )
     for index, meeting_date in enumerate(duplicate_dates):
         try:
             _check_conflict(
@@ -591,7 +663,7 @@ def update_schedule(
     schedule = session.get(PracticumSchedule, schedule_id)
     if schedule is None:
         raise ApiProblem(404, "schedule_not_found", "Jadwal tidak ditemukan.")
-    ensure_schedule_operate(session, principal, schedule)
+    ensure_schedule_manage(session, principal, schedule)
     changes = request.model_dump(exclude_unset=True)
     candidate = {
         field: getattr(schedule, field) for field in ScheduleCreateRequest.model_fields
@@ -618,6 +690,17 @@ def update_schedule(
         laboratory_id=candidate["laboratory_id"],
         teacher_user_id=candidate["teacher_user_id"],
         principal=principal,
+        effective_on=candidate["effective_from"],
+        preserve_existing_assignment=all(
+            candidate[field] == getattr(schedule, field)
+            for field in (
+                "class_id",
+                "laboratory_id",
+                "teacher_user_id",
+                "effective_from",
+                "effective_through",
+            )
+        ),
     )
     _check_conflict(
         session,
@@ -662,7 +745,7 @@ def delete_schedule(
     )
     if schedule is None:
         raise ApiProblem(404, "schedule_not_found", "Jadwal tidak ditemukan.")
-    ensure_schedule_operate(session, principal, schedule)
+    ensure_schedule_manage(session, principal, schedule)
 
     sessions = session.scalars(
         select(AttendanceSession).where(

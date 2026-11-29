@@ -14721,7 +14721,11 @@ export interface operations {
     };
     list_schedule_teachers_api_v1_schedules_teachers_get: {
         parameters: {
-            query?: never;
+            query?: {
+                class_id?: string | null;
+                laboratory_id?: string | null;
+                effective_on?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
