@@ -40,10 +40,13 @@
   --st-icon-font: 'Material Symbols Outlined';
   --st-font-small: 0.75rem;
   --st-font-body: 0.875rem;
+  --st-font-section-title: 1rem;
+  --st-font-section-subtitle: 0.8125rem;
   --st-font-page-title: clamp(1.375rem, 1.2rem + 0.42vw, 1.625rem);
   --st-font-eyebrow: 0.6875rem;
   --st-leading-body: 1.5;
   --st-leading-title: 1.2;
+  --st-leading-section-title: 1.4;
   --st-workspace-gutter: clamp(16px, 2.25vw, 28px);
 
   --st-primary: #0b2036;

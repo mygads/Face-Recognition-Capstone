@@ -77,19 +77,26 @@ useDialogFocus(drawer, panel, () => emit('close'))
   padding: 18px 20px 12px;
   border-bottom: 1px solid var(--st-border);
 }
+.st-drawer__head > :first-child {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
 .st-drawer__title {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: var(--st-font-section-title);
+  line-height: var(--st-leading-section-title);
+  letter-spacing: -0.01em;
   font-weight: 700;
   color: var(--st-text-main);
 }
 .st-drawer__subtitle {
   margin: 4px 0 0;
-  font-size: 0.8rem;
+  font-size: var(--st-font-section-subtitle);
   color: var(--st-text-muted);
 }
 .st-drawer__close {
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   min-width: 2.75rem;
@@ -102,6 +109,8 @@ useDialogFocus(drawer, panel, () => emit('close'))
 }
 .st-drawer__body {
   flex: 1;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
   overflow: auto;
   padding: 16px 20px;
 }

@@ -80,13 +80,18 @@ useDialogFocus(modal, box, () => emit('close'))
   margin-bottom: 12px;
 }
 .st-modal__title {
+  min-inline-size: 0;
   margin: 0;
-  font-size: 1.05rem;
+  font-size: var(--st-font-section-title);
+  line-height: var(--st-leading-section-title);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
   font-weight: 700;
   color: var(--st-text-main);
 }
 .st-modal__close {
   display: inline-flex;
+  flex: none;
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -95,6 +100,10 @@ useDialogFocus(modal, box, () => emit('close'))
   min-height: 2.75rem;
   align-items: center;
   justify-content: center;
+}
+.st-modal__body {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 .st-modal__foot {
   display: flex;

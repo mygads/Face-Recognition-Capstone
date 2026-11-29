@@ -747,7 +747,8 @@ button.st-btn,
 }
 .st-card__title {
   margin: 0 0 4px;
-  font-size: 1rem;
+  font-size: var(--st-font-section-title);
+  line-height: var(--st-leading-section-title);
   font-weight: 700;
   color: var(--st-text-main);
 }

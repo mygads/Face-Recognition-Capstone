@@ -1126,6 +1126,10 @@ function goToPage(nextPage: number): void {
   flex: 1;
   min-width: 0;
 }
+.st-schedule__main {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
 .st-schedule__actions .st-rowbtn {
   min-height: 36px;
 }
