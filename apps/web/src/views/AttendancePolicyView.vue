@@ -24,7 +24,7 @@ const form = ref({
 })
 const ewsForm = ref({ window_days: 30, absence_pct_threshold: 20, late_count_threshold: 3 })
 // Contoh waktu lokal (Asia/Jakarta) agar dampak angka mudah dibaca.
-// Jadwal contoh 13.00: jendela buka, batas terlambat, dan tutup otomatis di akhir jadwal.
+// Jadwal contoh 13.00–14.00 untuk sesi yang dibuka otomatis oleh sistem.
 const exampleOpen = computed(() => {
   const before = form.value.auto_open_minutes_before
   const after = form.value.auto_open_minutes_after
@@ -34,10 +34,13 @@ const exampleOpen = computed(() => {
     `${pad(Math.floor(m / 60) % 24)}.${pad(m % 60)}${m >= 1440 ? ' hari berikutnya' : ''}`
   const late = start + form.value.default_grace_period_minutes
   return (
-    `Contoh jadwal 13.00: sesi boleh dibuka ${fmt(start - before)}-${fmt(start + after)}; ` +
-    `terlambat setelah ${fmt(late)}; sesi ditutup otomatis pada jam akhir jadwal.`
+    `Contoh jadwal 13.00–14.00: jendela buka otomatis ${fmt(start - before)}–${fmt(start + after)}. ` +
+    `Untuk sesi otomatis, batas tepat waktu ${fmt(late)}. Sesi tetap ditutup pukul 14.00.`
   )
 })
+const zeroOpeningWindow = computed(
+  () => form.value.auto_open_minutes_before === 0 && form.value.auto_open_minutes_after === 0,
+)
 const error = ref<string | null>(null)
 const message = ref<string | null>(null)
 const savingSection = ref<'session' | 'ews' | null>(null)
@@ -105,7 +108,7 @@ onMounted(() => void load())
     <UiPageHeader
       eyebrow="Administrasi"
       title="Kebijakan Presensi Laboratorium"
-      description="Atur kapan sesi boleh dibuka, toleransi keterlambatan, dan kapan peringatan dini ditampilkan."
+      description="Atur jendela pembukaan otomatis, toleransi keterlambatan, dan ambang peringatan dini."
     >
       <template #actions>
         <UiButton
@@ -130,13 +133,13 @@ onMounted(() => void load())
       <UiStat
         label="Batas tepat waktu"
         :value="`+${policy.default_grace_period_minutes} menit`"
-        caption="Toleransi sejak awal jadwal"
+        caption="Sejak jadwal mulai (otomatis) atau sesi dibuka (manual)"
         tone="success"
       />
       <UiStat
-        label="Jendela buka"
+        label="Jendela otomatis"
         :value="`+${policy.auto_open_minutes_after} menit`"
-        caption="Sesi boleh dibuka sesudah jadwal"
+        caption="Sesudah jadwal mulai"
       />
       <UiStat
         label="Ambang EWS"
@@ -149,7 +152,7 @@ onMounted(() => void load())
     <div v-if="policy && atRisk" class="st-grid2">
       <UiCard
         title="Waktu dan toleransi sesi"
-        subtitle="Atur waktu pembukaan dan batas tepat waktu untuk sesi baru."
+        subtitle="Waktu buka otomatis dan toleransi untuk sesi baru tidak mengubah jam tutup."
       >
         <form class="st-form" @submit.prevent="save('session')">
           <fieldset class="policy-fields" :disabled="!!savingSection || isLoading">
@@ -188,6 +191,25 @@ onMounted(() => void load())
               />
             </label>
             <p class="st-table__muted" data-testid="policy-example">{{ exampleOpen }}</p>
+            <p class="st-table__muted">
+              Jendela otomatis berlaku untuk guru yang memilih mode otomatis. Petugas berizin masih
+              bisa membuka sesi manual pada hari jadwal sebelum jam berakhir. Jika dibuka di luar
+              jendela otomatis, sesi berstatus Override manual.
+            </p>
+            <p class="st-table__muted">
+              Toleransi menentukan batas tepat waktu, bukan jam tutup. Untuk sesi otomatis,
+              toleransi dihitung sejak jadwal mulai; untuk sesi manual, sejak sesi dibuka. Jam tutup
+              tetap mengikuti akhir jadwal.
+            </p>
+            <p
+              v-if="zeroOpeningWindow"
+              class="st-alert"
+              role="status"
+              data-testid="policy-zero-window"
+            >
+              Jika kedua nilai 0, sistem hanya dapat membuka otomatis tepat pada jam mulai.
+              Pemeriksaan berkala bisa melewatkan saat itu. Sesi tetap dapat dibuka manual.
+            </p>
             <UiButton
               type="submit"
               variant="primary"

@@ -87,4 +87,34 @@ describe('Kebijakan presensi: draf per panel', () => {
       w.unmount()
     }
   })
+
+  it('separates automatic opening, manual opening and grace; warns without blocking 0/0', async () => {
+    const w = mount(AttendancePolicyView)
+    try {
+      await flushPromises()
+      const example = w.get('[data-testid="policy-example"]')
+      expect(example.text()).toContain('jendela buka otomatis 12.58–13.08')
+      expect(example.text()).toContain('batas tepat waktu 13.04')
+      expect(example.text()).toContain('ditutup pukul 14.00')
+      expect(w.text()).toContain('untuk sesi manual, sejak sesi dibuka')
+      expect(w.text()).toContain('sesi berstatus Override manual')
+      expect(w.find('[data-testid="policy-zero-window"]').exists()).toBe(false)
+
+      await w.get('[data-testid="policy-before"]').setValue('0')
+      expect(w.find('[data-testid="policy-zero-window"]').exists()).toBe(false)
+      await w.get('[data-testid="policy-after"]').setValue('0')
+      expect(w.get('[data-testid="policy-zero-window"]').text()).toContain(
+        'Pemeriksaan berkala bisa melewatkan saat itu',
+      )
+      expect(w.findAll('form')[0].element.checkValidity()).toBe(true)
+      await w.findAll('form')[0].trigger('submit')
+      expect(api.saveSessionOpeningPolicy).toHaveBeenCalledWith({
+        ...session,
+        auto_open_minutes_before: 0,
+        auto_open_minutes_after: 0,
+      })
+    } finally {
+      w.unmount()
+    }
+  })
 })
