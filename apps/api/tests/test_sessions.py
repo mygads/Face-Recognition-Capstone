@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from datetime import UTC, datetime, time, timedelta, tzinfo
+from typing import Self
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -356,8 +357,8 @@ def test_closed_session_stays_closed_until_next_scheduled_occurrence(
 
     class CloseTime(datetime):
         @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
-            return closed_at.astimezone(tz) if tz else closed_at.replace(tzinfo=None)
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(closed_at.timestamp(), tz)
 
     monkeypatch.setattr("presensi_api.api.v1.routers.sessions.datetime", CloseTime)
     closed = request("POST", f"/api/v1/sessions/{session_id}/close")
