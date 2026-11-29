@@ -53,6 +53,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
     updated_at: null,
   }
   let session: Record<string, unknown> | null = null
+  let submittedGrace: number | undefined
   // Fallback generik DULU agar tidak menutupi stub spesifik di bawah:
   // request yang belum di-stub tidak boleh jatuh ke API dev lokal (401 -> logout).
   await page.route('**/api/v1/**', (route) =>
@@ -87,6 +88,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
     }
     if (request.method() === 'POST' && url.pathname === '/api/v1/sessions') {
       const body = request.postDataJSON() as { grace_period_minutes: number }
+      submittedGrace = body.grace_period_minutes
       session = {
         id: 'session-1',
         practicum_schedule_id: 'schedule-1',
@@ -134,9 +136,10 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await page.getByTestId('sessions-link').click()
   await expect(page.getByRole('heading', { name: 'Sesi presensi' })).toBeVisible()
   await page.getByTestId('open-session-schedule-1').click()
-  await expect(page.getByRole('dialog')).toContainText('grace 15 mnt')
+  await expect(page.getByRole('dialog')).toContainText('toleransi 15 menit')
   await page.getByTestId('confirm-open-session').click()
   await expect(page.locator('p.st-alert--success')).toContainText('2 siswa di roster')
+  expect(submittedGrace).toBe(15)
   // Sesi aktif tampil di kartu "Sedang Berlangsung", bukan di tabel riwayat.
   await expect(page.getByTestId('close-session-session-1')).toBeVisible()
 
