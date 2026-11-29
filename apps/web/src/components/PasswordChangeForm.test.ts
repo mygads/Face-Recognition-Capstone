@@ -26,7 +26,9 @@ describe('PasswordChangeForm', () => {
     await wrapper.get('#profile-confirm-password').setValue('different-password')
     await wrapper.get('form').trigger('submit')
 
-    expect(wrapper.get('[role="alert"]').text()).toContain('belum sama')
+    expect(wrapper.get('[role="alert"]').text()).toBe(
+      'Ulangi kata sandi baru dengan isian yang sama.',
+    )
     expect(changePassword).not.toHaveBeenCalled()
   })
 
