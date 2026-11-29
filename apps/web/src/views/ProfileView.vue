@@ -18,6 +18,7 @@ import {
 const auth = useAuthStore()
 const router = useRouter()
 const isTeacher = computed(() => auth.account?.roles.includes('TEACHER') ?? false)
+const roleLabels: Record<string, string> = { ADMIN: 'Admin', TEACHER: 'Guru', LABORANT: 'Laboran' }
 const openingMode = ref<'manual' | 'automatic'>('manual')
 const prefMessage = ref<string | null>(null)
 const prefReady = ref(false)
@@ -27,7 +28,7 @@ const assignedClasses = ref<SchoolClass[]>([])
 
 function formatError(err: unknown): string {
   if (err instanceof ApiError) return err.message
-  return 'Preferensi belum dapat dimuat.'
+  return 'Data preferensi atau penugasan belum dapat dimuat. Muat ulang halaman untuk mencoba lagi.'
 }
 
 async function load(): Promise<void> {
@@ -52,7 +53,8 @@ async function save(): Promise<void> {
     await saveOpeningPreference({ opening_mode: openingMode.value })
     prefMessage.value = 'Preferensi tersimpan. Berlaku untuk sesi berikutnya.'
   } catch (err) {
-    prefError.value = formatError(err)
+    prefError.value =
+      err instanceof ApiError ? err.message : 'Preferensi belum tersimpan. Coba lagi.'
   } finally {
     isSaving.value = false
   }
@@ -81,23 +83,29 @@ onMounted(() => void load())
         </div>
         <div>
           <dt>Peran</dt>
-          <dd>{{ auth.account?.roles.join(', ') }}</dd>
+          <dd>{{ auth.account?.roles.map((role) => roleLabels[role] ?? role).join(', ') }}</dd>
         </div>
         <div>
-          <dt>Izin efektif</dt>
+          <dt>Hak akses saat ini</dt>
           <dd>
             <ul class="st-chips">
               <li v-for="perm in auth.account?.permissions ?? []" :key="perm" class="st-chip">
                 {{ permissionLabel(perm) }}
               </li>
             </ul>
-            <span v-if="!(auth.account?.permissions ?? []).length">-</span>
+            <span v-if="!(auth.account?.permissions ?? []).length"
+              >Belum ada hak akses yang ditampilkan.</span
+            >
           </dd>
         </div>
       </dl>
     </UiCard>
 
-    <UiCard v-if="isTeacher" title="Cara sesi saya dibuka" subtitle="Preferensi pembukaan sesi">
+    <UiCard
+      v-if="isTeacher"
+      title="Cara sesi saya dibuka"
+      subtitle="Berlaku untuk jadwal praktikum Anda sendiri."
+    >
       <form @submit.prevent="save">
         <div class="st-radio-cards" role="group" aria-label="Cara sesi dibuka">
           <label

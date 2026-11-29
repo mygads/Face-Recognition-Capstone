@@ -41,7 +41,7 @@ async function submitLogin(): Promise<void> {
     <UiPageHeader
       eyebrow="Akses staf"
       title="Portal Khusus Staf"
-      description="Masuk dengan akun sekolah untuk mengelola sesi praktikum dan memantau presensi."
+      description="Masuk dengan akun staf yang diberikan sekolah."
     />
     <p v-if="route.query.passwordChanged === '1'" class="st-login__success" role="status">
       Kata sandi berhasil diperbarui. Silakan masuk kembali.
@@ -73,7 +73,7 @@ async function submitLogin(): Promise<void> {
         />
       </UiField>
       <UiButton type="submit" variant="primary" :disabled="auth.isLoading">
-        {{ auth.isLoading ? 'Memverifikasi…' : 'Masuk' }}
+        {{ auth.isLoading ? 'Sedang masuk…' : 'Masuk' }}
       </UiButton>
     </form>
   </UiCard>

@@ -31,17 +31,19 @@ async function loadScope(): Promise<void> {
   scopeLabel.value = ''
   try {
     if (isAdmin.value) {
-      scopeLabel.value = 'Cakupan: Semua Laboratorium'
+      scopeLabel.value = 'Cakupan: Semua laboratorium'
     } else if (isTeacher.value) {
       const page = await listMyClasses({ limit: 5 })
       const names = (page.items ?? []).map((c) => c.name).filter(Boolean)
       scopeLabel.value = names.length
         ? `Penugasan: ${names.slice(0, 2).join(', ')}`
-        : 'Penugasan: -'
+        : 'Belum ada penugasan kelas'
     } else if (isLaborant.value && auth.account?.id) {
       const res = await listLaborantAssignments(auth.account.id)
       const labs = (res.items ?? []).map((a) => a.name ?? a.code ?? '').filter(Boolean)
-      scopeLabel.value = labs.length ? labs.slice(0, 2).join(', ') : 'Belum ada penugasan'
+      scopeLabel.value = labs.length
+        ? `Penugasan: ${labs.slice(0, 2).join(', ')}`
+        : 'Belum ada penugasan laboratorium'
     }
   } catch {
     scopeLabel.value = ''

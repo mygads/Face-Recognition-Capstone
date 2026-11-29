@@ -155,7 +155,7 @@ async function updateGrants(permissions: string[], enabled: boolean): Promise<vo
       if (!(await refreshPermissionGrants(accountId))) return
     }
     if (selectedDetail.value?.id === accountId) {
-      manageMessage.value = 'Hak akses opsional diperbarui.'
+      manageMessage.value = 'Hak akses tambahan diperbarui.'
     }
   } catch (error) {
     if (selectedDetail.value?.id === accountId) {
@@ -356,12 +356,7 @@ async function saveAccount(): Promise<void> {
       await loadAccountAccess(updated.id, role)
     }
     if (selectedDetail.value?.id !== accountId) return
-    manageMessage.value =
-      role === 'TEACHER'
-        ? 'Akun guru diperbarui: aktif/nonaktif, nama, penugasan kelas, dan mode pembukaan sesi.'
-        : role === 'LABORANT'
-          ? 'Akun laboran diperbarui: aktif/nonaktif, nama, penugasan lab, dan izin tambahan.'
-          : 'Akun admin diperbarui: aktif/nonaktif dan nama.'
+    manageMessage.value = 'Pengaturan akun disimpan.'
     void loadAccounts()
   } catch (error) {
     if (selectedDetail.value?.id === accountId) detailError.value = formatError(error)
@@ -520,7 +515,7 @@ function closeCreate(): void {
       description="Kelola akses guru dan laboran."
     >
       <template #actions>
-        <UiButton variant="primary" type="button" @click="openCreate">Tambah Staff</UiButton>
+        <UiButton variant="primary" type="button" @click="openCreate">Tambah Staf</UiButton>
       </template>
     </UiPageHeader>
 
@@ -553,7 +548,7 @@ function closeCreate(): void {
           <tr>
             <th scope="col">Nama</th>
             <th scope="col">Email</th>
-            <th scope="col">Role</th>
+            <th scope="col">Peran</th>
             <th scope="col">Status</th>
             <th scope="col" class="st-table__actions">Aksi</th>
           </tr>
@@ -584,7 +579,7 @@ function closeCreate(): void {
                 >
                   {{ accountRoleLabel(role) }}
                 </UiBadge>
-                <span v-if="!account.roles.length" class="st-table__muted">Tanpa role</span>
+                <span v-if="!account.roles.length" class="st-table__muted">Tanpa peran</span>
               </div>
             </td>
             <td>
@@ -619,9 +614,9 @@ function closeCreate(): void {
       />
     </section>
 
-    <UiModal v-if="isCreateOpen" title="Tambah Staff" @close="closeCreate">
+    <UiModal v-if="isCreateOpen" title="Tambah Staf" @close="closeCreate">
       <p class="accounts-view__hint">
-        Isi identitas, role, dan kata sandi yang akan digunakan staf untuk login.
+        Isi identitas dan pilih peran staf. Kata sandi ini digunakan untuk masuk.
       </p>
       <p v-if="createError" class="st-alert st-alert--error" role="alert">{{ createError }}</p>
       <form id="create-staff-form" class="master-data__form" @submit.prevent="submitForm">
@@ -636,7 +631,7 @@ function closeCreate(): void {
           />
         </label>
         <label>
-          Email login
+          Email untuk masuk
           <UiInput
             v-model="form.email"
             type="email"
@@ -646,7 +641,7 @@ function closeCreate(): void {
           />
         </label>
         <label>
-          Role
+          Peran
           <UiSelect v-model="form.role" required>
             <option value="TEACHER">Guru</option>
             <option value="LABORANT">Laboran</option>
@@ -724,7 +719,7 @@ function closeCreate(): void {
               </select>
             </label>
             <label v-if="requiresDeactivationReason">
-              Alasan penonaktifan (wajib dicatat audit)
+              Alasan penonaktifan (wajib, dicatat dalam audit)
               <UiInput
                 v-model="editDeactivationReason"
                 required
@@ -733,15 +728,15 @@ function closeCreate(): void {
               />
             </label>
             <label v-if="!isAdminAccount(selectedDetail)">
-              Role akun
+              Peran akun
               <UiSelect v-model="editRole" data-testid="edit-role">
                 <option value="TEACHER">Guru</option>
                 <option value="LABORANT">Laboran</option>
               </UiSelect>
             </label>
             <p v-if="!isAdminAccount(selectedDetail)" class="accounts-view__hint">
-              Perubahan role melepas penugasan dan izin yang tidak sesuai; perubahan dicatat pada
-              audit.
+              Jika peran berubah, penugasan dan izin yang tidak sesuai akan dilepas. Perubahan ini
+              dicatat dalam audit.
             </p>
             <label v-if="isTeacherAccount(selectedDetail)">
               Mode pembukaan sesi (guru)
@@ -769,7 +764,9 @@ function closeCreate(): void {
           <div class="accounts-view__section-heading">
             <div>
               <h3 id="account-password-heading">Kata sandi</h3>
-              <p class="accounts-view__hint">Sesi aktif staf dicabut setelah sandi diganti.</p>
+              <p class="accounts-view__hint">
+                Staf perlu masuk kembali setelah kata sandi diganti.
+              </p>
             </div>
             <UiButton
               v-if="!showPasswordForm"
@@ -921,7 +918,7 @@ function closeCreate(): void {
             <div class="accounts-view__permission-extra">
               <h4>Hak akses tambahan</h4>
               <p class="accounts-view__hint">
-                Tambahkan izin di luar akses bawaan role bila diperlukan.
+                Tambahkan izin di luar akses bawaan peran bila diperlukan.
               </p>
             </div>
             <div class="accounts-view__permission-groups">
@@ -967,7 +964,7 @@ function closeCreate(): void {
                           <span
                             v-if="grants.base_permissions.includes(PERMISSION_META[perm].needs)"
                           >
-                            Tersedia dari akses bawaan role.
+                            Termasuk dalam akses bawaan peran.
                           </span>
                         </span>
                       </small>

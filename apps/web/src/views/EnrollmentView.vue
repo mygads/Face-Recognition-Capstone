@@ -895,7 +895,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
       </template>
       <UiSearchInput
         v-model="rosterSearch"
-        placeholder="Cari NIS atau Nama Siswa…"
+        placeholder="Cari NIS atau nama siswa…"
         aria-label="Cari siswa"
       />
       <UiDataTable caption="Daftar siswa untuk pendaftaran wajah" :busy="isLoading">
@@ -920,7 +920,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           </tr>
           <tr v-else-if="filteredStudents.length === 0">
             <td colspan="4" class="st-table__empty">
-              <UiEmptyState title="Tidak ada siswa yang cocok." />
+              <UiEmptyState
+                :title="
+                  rosterSearch.trim()
+                    ? 'Tidak ada siswa yang cocok.'
+                    : 'Belum ada siswa dalam kelas ini.'
+                "
+              />
             </td>
           </tr>
           <tr
@@ -1165,7 +1171,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             class="enrollment-view__instruction"
             aria-live="polite"
           >
-            Siap-siap… capture dimulai dalam {{ countdownValue }} detik.
+            Bersiap. Pengambilan gambar dimulai dalam {{ countdownValue }} detik.
           </p>
           <p
             v-else-if="capturePhase === 'capturing'"
@@ -1193,16 +1199,16 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           >
             <span class="enrollment-view__processing-spinner" aria-hidden="true" />
             <div>
-              <strong>Mengirim dan memeriksa 4 frame</strong>
+              <strong>Mengirim dan memeriksa 4 gambar</strong>
               <p>
-                Core API sedang memeriksa wajah dan kualitas gambar, lalu menyiapkan acuan. Tunggu
-                sebentar; hasil akan muncul di sini setelah proses selesai.
+                Sistem memeriksa wajah dan kualitas gambar sebelum menyimpan acuan wajah. Hasilnya
+                akan tampil di sini.
               </p>
             </div>
           </div>
           <template v-else-if="capturePhase === 'confirming' && captureResult">
             <p class="enrollment-view__instruction" role="status">
-              {{ captureResult.accepted_frames }} dari 4 frame diterima,
+              {{ captureResult.accepted_frames }} dari 4 gambar diterima,
               {{ captureResult.rejected_frames }} tidak digunakan.
               {{ captureResult.template_count }} acuan wajah berhasil disimpan untuk siswa ini.
             </p>
@@ -1249,7 +1255,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             />
           </div>
           <p v-if="capturePhase === 'capturing'" class="st-table__muted">
-            {{ captureIndex }} / 4 capture
+            {{ captureIndex }} dari 4 gambar
           </p>
           <p
             v-if="capturePhase === 'confirming' && captureResult"
@@ -1263,7 +1269,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             class="enrollment-view__revoke"
           >
             <p class="st-table__muted">
-              Template aktif: {{ isLoadingTemplates ? 'memuat…' : activeTemplates.length }}
+              Acuan wajah aktif: {{ isLoadingTemplates ? 'memuat…' : activeTemplates.length }}
             </p>
             <UiButton
               variant="secondary"
@@ -1272,7 +1278,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               :disabled="isLoadingTemplates || isRevoking || activeTemplates.length === 0"
               @click="openRevokeConfirm"
             >
-              {{ isRevoking ? 'Mencabut…' : 'Cabut semua template untuk daftar ulang' }}
+              {{ isRevoking ? 'Mencabut…' : 'Cabut acuan wajah untuk daftar ulang' }}
             </UiButton>
             <UiModal
               v-if="showRevokeConfirm"
@@ -1293,8 +1299,8 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               </p>
               <p class="st-alert st-alert--error" role="note">
                 <strong>Peringatan dampak:</strong>
-                Pencabutan menghapus acuan wajah aktif siswa ini. Siswa tidak dapat melakukan
-                presensi mandiri sampai acuan wajah didaftarkan kembali.
+                Setelah pencabutan, acuan wajah siswa ini tidak lagi dipakai untuk presensi.
+                Daftarkan ulang acuan wajah sebelum siswa kembali memakai kamera.
               </p>
               <div class="st-fieldhead">
                 <label for="revoke-reason">Alasan pencabutan *</label>
@@ -1308,7 +1314,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
                 data-testid="revoke-reason-input"
                 maxlength="120"
                 rows="3"
-                placeholder="Contoh: Perubahan bentuk fisik signifikan / kualitas tangkapan lama menyebabkan galat pengenalan berulang…"
+                placeholder="Contoh: Acuan lama sering gagal dicocokkan."
                 :invalid="revokeReasonLength > 0 && !revokeReasonValid"
               />
               <p class="st-table__muted">Alasan wajib diisi (minimal 10 karakter).</p>

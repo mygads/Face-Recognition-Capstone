@@ -286,12 +286,12 @@ describe('device installation setup', () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Terdaftar aktif; agent belum mengirim heartbeat.')
+    expect(wrapper.text()).toContain('Perangkat terdaftar, tetapi agent belum melaporkan status.')
     expect(
       wrapper.findAll('button').some((button) => button.text().trim() === 'Lanjutkan setup'),
     ).toBe(true)
     expect(wrapper.find('button[aria-label="Jeda kamera"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Timeout 60 detik')
+    expect(wrapper.text()).toContain('Batas waktu 60 detik')
     wrapper.unmount()
   })
 
@@ -311,7 +311,7 @@ describe('device installation setup', () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
 
-    expect(wrapper.get('[data-label="Status"]').text()).toContain('Kamera dijeda admin.')
+    expect(wrapper.get('[data-label="Status"]').text()).toContain('Kamera dijeda oleh admin.')
     wrapper.unmount()
   })
 
@@ -331,7 +331,7 @@ describe('device installation setup', () => {
     await flushPromises()
 
     expect(api.deleteDevice).toHaveBeenCalledWith(device.device_id, { permanent: false })
-    expect(wrapper.text()).toContain('Belum ada perangkat yang cocok.')
+    expect(wrapper.text()).toContain('Belum ada perangkat dalam daftar ini.')
     expect(
       wrapper.findAll('button').some((button) => button.text().trim() === 'Siapkan kamera'),
     ).toBe(true)

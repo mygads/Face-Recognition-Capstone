@@ -149,7 +149,7 @@ function displayDateTime(value: string, timezone: string): string {
 
 function sessionStatusLabel(status: AttendanceSession['status']): string {
   if (status === 'active') return 'Aktif'
-  if (status === 'manual_override') return 'Override manual'
+  if (status === 'manual_override') return 'Manual di luar batas otomatis'
   if (status === 'cancelled') return 'Dibatalkan'
   return 'Ditutup'
 }
@@ -606,14 +606,14 @@ async function openSession(schedule: OpenableSchedule, grace: number): Promise<v
       created.status === 'manual_override'
         ? 'Sesi ' +
           created.subject +
-          ' dibuka sebagai override manual dengan ' +
+          ' dibuka di luar batas otomatis dengan ' +
           created.student_count +
-          ' siswa di roster.'
+          ' siswa dalam daftar peserta.'
         : 'Sesi ' +
           created.subject +
           ' dibuka dengan ' +
           created.student_count +
-          ' siswa di roster.'
+          ' siswa dalam daftar peserta.'
     await reload()
   } catch (error) {
     if (error instanceof ApiError && error.code === 'session_already_active') {
@@ -834,7 +834,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       <div class="st-sectionrow">
         <h2 id="openable-title" class="st-section">Jadwal siap dibuka</h2>
         <p class="st-table__muted">
-          Toleransi mengikuti Kebijakan Presensi<span v-if="isAdmin">
+          Batas tepat waktu mengikuti Kebijakan Presensi<span v-if="isAdmin">
             · <RouterLink to="/app/attendance-policy">Atur</RouterLink></span
           >
         </p>
@@ -876,7 +876,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             <p v-else class="st-table__muted">
               Membutuhkan izin Operasikan Sesi untuk membuka pertemuan ini.
             </p>
-            <p class="st-table__muted">Aktivasi pemindaian wajah &amp; log kehadiran otomatis.</p>
+            <p class="st-table__muted">
+              Setelah sesi dibuka, siswa bisa melakukan presensi lewat pemindaian wajah.
+            </p>
           </div>
         </article>
       </div>
@@ -932,7 +934,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                 <span>
                   <small>Kelas</small>
                   <strong>{{ item.class_name }}</strong>
-                  <small>{{ item.student_count }} siswa dalam roster</small>
+                  <small>{{ item.student_count }} peserta</small>
                 </span>
               </div>
               <div class="st-session-live__tile">
@@ -1040,8 +1042,8 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             <tr>
               <th scope="col">Tanggal &amp; Waktu</th>
               <th scope="col">Judul Praktikum</th>
-              <th scope="col">Ruang Lab</th>
-              <th scope="col">Statistik Siswa</th>
+              <th scope="col">Laboratorium</th>
+              <th scope="col">Peserta dan toleransi</th>
               <th scope="col">Status Sesi</th>
               <th scope="col" class="st-table__actions">Aksi</th>
             </tr>
@@ -1070,7 +1072,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                 <span class="st-table__muted">{{ item.class_name }}</span>
               </td>
               <td>{{ item.laboratory_name }}</td>
-              <td>{{ item.student_count }} siswa · grace {{ item.grace_period_minutes }} mnt</td>
+              <td>
+                {{ item.student_count }} siswa · toleransi {{ item.grace_period_minutes }} menit
+              </td>
               <td>
                 <span
                   class="status-badge"
@@ -1131,9 +1135,14 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             sebagai riwayat dan tidak dapat diubah.
           </template>
           <template v-else>
-            Anda memiliki izin memantau data kehadiran waktu nyata sesi
-            {{ selected.laboratory_name }}. Tindakan buka sesi, tutup sesi, dan ubah kehadiran
-            merupakan wewenang Guru Pengampu ({{ selected.teacher_name }}).
+            Anda dapat memantau kehadiran sesi di {{ selected.laboratory_name }}, tetapi tidak dapat
+            membuka atau menutup sesi.
+            <template v-if="canManualMark">
+              Anda juga dapat mencatat atau mengubah kehadiran.
+            </template>
+            <template v-else>
+              Untuk mencatat atau mengubah kehadiran, diperlukan izin yang sesuai.
+            </template>
           </template>
         </p>
         <span class="st-monitorbanner__chip">
@@ -1143,9 +1152,11 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
               ? 'Akses koreksi terbatas'
               : isClosedSelected || isCancelledSelected
                 ? 'Akses baca riwayat'
-                : isLaborant
-                  ? 'Akses Pantau Saja (Delegasi Laboran)'
-                  : 'Akses baca saja'
+                : canManualMark
+                  ? 'Akses pantau dan catat'
+                  : isLaborant
+                    ? 'Akses pantau saja'
+                    : 'Akses baca saja'
           }}
         </span>
       </div>
@@ -1399,8 +1410,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     <!-- Modal tutup sesi (B03-05) -->
     <UiModal v-if="confirmOpenSchedule" title="Buka sesi presensi?" @close="cancelOpenSession">
       <p class="st-table__muted">
-        Periksa kembali pertemuan sebelum pemindaian wajah diaktifkan. Roster dikunci saat sesi
-        dibuka.
+        Periksa kembali detail pertemuan. Daftar peserta disalin dari kelas saat sesi dibuka.
       </p>
       <dl class="st-def">
         <div>
@@ -1449,26 +1459,23 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       @close="confirmCloseId = null"
     >
       <p>
-        Sesi praktikum ini akan <strong>ditutup dan tidak diaktifkan kembali</strong>. Pemindaian
-        wajah untuk sesi ini akan berhenti.
+        Penutupan menghentikan pemindaian wajah untuk sesi ini. Sistem tidak akan membuka sesi ini
+        kembali secara otomatis.
       </p>
       <p v-if="closeRosterLoading" class="st-table__muted" role="status" aria-live="polite">
-        Memuat roster untuk menghitung rekap akhir…
+        Memuat daftar peserta untuk menghitung rekap akhir…
       </p>
       <div v-else-if="closeRosterError" class="st-alert st-alert--error" role="alert">
         <p>{{ closeRosterError }}</p>
         <UiButton variant="secondary" data-testid="retry-close-roster" @click="retryCloseRoster">
-          Coba muat roster lagi
+          Muat ulang daftar peserta
         </UiButton>
       </div>
       <template v-else-if="closeRoster">
         <div class="st-alert st-alert--error" role="alert">
-          Terdapat {{ closeUnmarked }} siswa belum tercatat akan menjadi absen. Semua siswa yang
-          Belum Tercatat akan otomatis ditetapkan berstatus Absen (Alpha) tanpa rekaman kehadiran.
+          {{ closeUnmarked }} siswa yang belum tercatat akan dihitung absen dalam rekap.
         </div>
-        <h3 class="st-section">
-          Proyeksi Rekapitulasi Akhir · Total: {{ closeRoster.length }} Siswa
-        </h3>
+        <h3 class="st-section">Perkiraan rekap akhir · {{ closeRoster.length }} siswa</h3>
         <div class="st-grid3">
           <UiCard title="Hadir"
             ><p class="st-kpi">{{ closePresent }}<small> Siswa</small></p></UiCard
@@ -1476,7 +1483,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           <UiCard title="Terlambat"
             ><p class="st-kpi">{{ closeLate }}<small> Siswa</small></p></UiCard
           >
-          <UiCard title="Absen (Alpha)"
+          <UiCard title="Absen"
             ><p class="st-kpi">{{ closeAbsent }}<small> Siswa</small></p></UiCard
           >
           <UiCard title="Izin"
@@ -1486,8 +1493,8 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       </template>
       <p class="st-table__muted">
         Setelah sesi ditutup, petugas dengan izin Koreksi Sesi Tertutup dapat langsung memperbaiki
-        status kehadiran. Alasan wajib diisi dan akan dicatat di audit; tidak diperlukan persetujuan
-        admin.
+        status kehadiran. Alasan wajib diisi dan disimpan dalam riwayat audit. Tidak perlu
+        persetujuan admin.
       </p>
       <template #footer>
         <UiButton variant="secondary" @click="confirmCloseId = null">Batal</UiButton>

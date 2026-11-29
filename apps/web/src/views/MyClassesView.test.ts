@@ -108,7 +108,7 @@ describe('my classes view (Stitch B02-07/08)', () => {
     })
     await flushPromises()
     expect(wrapper.text()).toContain('Kelas Saya')
-    expect(wrapper.text()).toContain('Buka Roster Siswa')
+    expect(wrapper.text()).toContain('Buka Daftar Siswa')
     expect(wrapper.text()).toContain('Aktif sampai 2027-06-30')
     expect(api.listMyClasses).toHaveBeenCalled()
     expect(api.listClassLaboratories).not.toHaveBeenCalled()
@@ -123,7 +123,7 @@ describe('my classes view (Stitch B02-07/08)', () => {
     })
     await flushPromises()
     expect(api.getMyClass).toHaveBeenCalledWith('class-1')
-    expect(wrapper.text()).toContain('Roster Siswa')
+    expect(wrapper.text()).toContain('Daftar Siswa')
     expect(wrapper.text()).toContain('Raka Pratama')
     expect(wrapper.text()).toContain('Terdaftar Aktif')
     expect(wrapper.text()).toContain('Mode Baca')
@@ -140,5 +140,25 @@ describe('my classes view (Stitch B02-07/08)', () => {
     await status.setValue('active')
     expect(wrapper.text()).not.toContain('Sinta Aulia')
     wrapper.unmount()
+  })
+  it('distinguishes an empty class from a search with no matches', async () => {
+    api.getMyClass.mockResolvedValue({ ...detail, students: [] })
+    const empty = mount(MyClassesView, {
+      global: { plugins: [piniaTeacher(), await readyRouter('/app/my-classes/class-1')] },
+    })
+    await flushPromises()
+    expect(empty.text()).toContain('Belum ada siswa terdaftar')
+    expect(empty.text()).not.toContain('Ubah kata kunci atau filter status.')
+    empty.unmount()
+
+    api.getMyClass.mockResolvedValue(detail)
+    const populated = mount(MyClassesView, {
+      global: { plugins: [piniaTeacher(), await readyRouter('/app/my-classes/class-1')] },
+    })
+    await flushPromises()
+    await populated.get('input[type="search"]').setValue('Tidak ditemukan')
+    expect(populated.text()).toContain('Tidak ada siswa yang cocok')
+    expect(populated.text()).toContain('Ubah kata kunci atau filter status.')
+    populated.unmount()
   })
 })

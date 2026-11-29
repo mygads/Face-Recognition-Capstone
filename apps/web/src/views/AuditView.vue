@@ -87,9 +87,9 @@ onMounted(() => {
 <template>
   <div class="st-page" aria-label="Audit aktivitas">
     <UiPageHeader
-      eyebrow="Administrasi · jejak teraudit"
+      eyebrow="Administrasi"
       title="Audit Aktivitas & Integritas Sistem"
-      description="Jejak kepatuhan operasional akademik presensi. Sandi, PIN, token, gambar, dan embedding disembunyikan dari respons."
+      description="Riwayat perubahan data dan tindakan terkait presensi. Informasi sensitif disamarkan."
     >
       <template #actions>
         <UiButton variant="secondary" type="button" @click="load()">Muat ulang</UiButton>
@@ -103,15 +103,15 @@ onMounted(() => {
             <UiInput
               v-model="action"
               data-testid="audit-action"
-              placeholder="cth. attendance.manual_updated"
+              placeholder="Contoh: attendance.manual_updated"
             />
           </label>
           <label class="st-field"
-            ><span>Tipe entitas</span>
+            ><span>Jenis entitas</span>
             <UiInput
               v-model="entityType"
               data-testid="audit-entity"
-              placeholder="cth. attendance"
+              placeholder="Contoh: attendance"
             />
           </label>
         </div>
@@ -137,10 +137,10 @@ onMounted(() => {
       <UiDataTable caption="Peristiwa audit" :busy="isLoading">
         <thead>
           <tr>
-            <th scope="col">Waktu & tanggal</th>
+            <th scope="col">Tanggal dan waktu</th>
             <th scope="col" class="st-table__actions">Aksi</th>
             <th scope="col">Entitas</th>
-            <th scope="col">Aktor</th>
+            <th scope="col">Dilakukan oleh</th>
             <th scope="col" class="st-table__actions">Detail</th>
           </tr>
         </thead>
@@ -155,7 +155,9 @@ onMounted(() => {
                       ? 'Audit belum dapat dimuat'
                       : 'Tidak ada peristiwa audit'
                 "
-                :description="!isLoading && !error ? 'Coba ubah atau reset filter.' : undefined"
+                :description="
+                  !isLoading && !error ? 'Ubah filter atau klik Reset filter.' : undefined
+                "
               />
             </td>
           </tr>

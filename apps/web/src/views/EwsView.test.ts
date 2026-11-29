@@ -103,7 +103,23 @@ describe('EWS detail isolation', () => {
     expect(api.listAttendanceReportRows).not.toHaveBeenCalled()
     expect(detail.text()).toContain('Rincian sesi membutuhkan izin Lihat Laporan.')
     expect(detail.text()).toContain('Catatan Alfa')
-    expect(detail.text()).not.toContain('Tidak ada sesi absen/terlambat')
+    expect(detail.text()).not.toContain('Tidak ada catatan absen atau terlambat')
+    wrapper.unmount()
+  })
+
+  it('uses Indonesian labels for stored follow-up status codes', async () => {
+    api.listEwsFollowUps.mockResolvedValueOnce([
+      note('a1', 'Catatan terbuka'),
+      { ...note('a2', 'Catatan lama'), status: 'done' },
+    ])
+    const wrapper = mountFor(['ews_read'])
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    const notes = wrapper.findAll('[data-testid="ews-note"]')
+    expect(notes[0].text()).toContain('Terbuka')
+    expect(notes[1].text()).toContain('Selesai')
+    expect(notes[1].text()).not.toContain('done')
     wrapper.unmount()
   })
 
@@ -133,7 +149,7 @@ describe('EWS detail isolation', () => {
     betaSessions.resolve({ items: [] })
     await flushPromises()
     expect(detail.text()).toContain('Riwayat tindak lanjut belum dapat dimuat.')
-    expect(detail.text()).toContain('Tidak ada sesi absen/terlambat')
+    expect(detail.text()).toContain('Tidak ada catatan absen atau terlambat')
     expect(detail.text()).not.toContain('Belum ada catatan tindak lanjut.')
     wrapper.unmount()
   })

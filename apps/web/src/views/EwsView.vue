@@ -244,7 +244,7 @@ onMounted(() => void load())
     <UiPageHeader
       eyebrow="Pemantauan"
       title="Sistem Peringatan Dini (Early Warning System)"
-      description="Pemantauan otomatis indikator ketidakhadiran dan keterlambatan praktikum siswa berdasarkan ambang batas akademik definitif."
+      description="Pantau ketidakhadiran dan keterlambatan praktikum berdasarkan ambang dan periode yang ditetapkan."
     >
       <template #actions>
         <UiButton
@@ -252,16 +252,16 @@ onMounted(() => void load())
           variant="primary"
           type="button"
           @click="page && openStudent(page.items[0].student_id)"
-          >Form Bimbingan Baru</UiButton
+          >Buka detail siswa pertama</UiButton
         >
       </template>
     </UiPageHeader>
     <p v-if="page" class="st-table__muted" data-testid="ews-thresholds">
-      Jendela {{ page.effective_window_days }} hari · ambang absen
+      Periode pantau: {{ page.effective_window_days }} hari · ambang absen
       {{ page.effective_absence_pct_threshold }}% · ambang terlambat
-      {{ page.effective_late_count_threshold }}x
+      {{ page.effective_late_count_threshold }} kali
     </p>
-    <p v-if="isLoading" class="st-table__muted">Memuat watchlist…</p>
+    <p v-if="isLoading" class="st-table__muted">Memuat daftar pantauan…</p>
     <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
 
     <div v-if="page" class="st-kpi">
@@ -278,7 +278,7 @@ onMounted(() => void load())
         tone="danger"
       />
       <UiStat
-        label="Total terpantau watchlist"
+        label="Siswa dalam pantauan"
         :value="`${page.pagination.total} siswa`"
         :caption="`${page.items.length} siswa pada halaman ini`"
         tone="info"
@@ -286,8 +286,8 @@ onMounted(() => void load())
     </div>
 
     <UiCard
-      title="Watchlist siswa terpantau EWS"
-      subtitle="Daftar siswa yang mencapai ambang batas anomali presensi pada periode semester berjalan."
+      title="Daftar pantauan siswa"
+      subtitle="Siswa yang mencapai ambang ketidakhadiran atau keterlambatan dalam periode pantau."
     >
       <UiDataTable caption="Siswa yang perlu perhatian" :busy="isLoading">
         <thead>
@@ -342,7 +342,7 @@ onMounted(() => void load())
               </UiBadge>
             </td>
             <td class="st-table__mono">
-              {{ st.absence_pct }}% absen · {{ st.late_count }}x terlambat
+              {{ st.absence_pct }}% absen · {{ st.late_count }} kali terlambat
             </td>
             <td>
               <UiBadge
@@ -413,8 +413,8 @@ onMounted(() => void load())
             <UiBadge :tone="riskTone">{{ riskLabel }}</UiBadge>
           </div>
           <p v-if="selectedRow" class="st-table__muted">
-            {{ selectedRow.absent_count }}x absen · {{ selectedRow.late_count }}x terlambat dari
-            {{ selectedRow.total_sessions }} sesi terpantau.
+            {{ selectedRow.absent_count }} kali absen · {{ selectedRow.late_count }} kali terlambat
+            dari {{ selectedRow.total_sessions }} sesi terpantau.
           </p>
         </div>
         <div class="st-ewssec">
@@ -452,11 +452,13 @@ onMounted(() => void load())
               }}</UiBadge>
             </li>
           </ol>
-          <p v-else class="st-table__muted">Tidak ada sesi absen/terlambat pada jendela pantau.</p>
+          <p v-else class="st-table__muted">
+            Tidak ada catatan absen atau terlambat dalam periode pantau.
+          </p>
         </div>
         <div class="st-ewssec">
           <div class="st-ewssec__head">
-            <h3>Riwayat tindak lanjut guru</h3>
+            <h3>Riwayat tindak lanjut</h3>
             <span v-if="!notesLoading && !notesError" class="st-table__muted"
               >{{ openNotesCount }} catatan aktif</span
             >
@@ -472,7 +474,8 @@ onMounted(() => void load())
             <div>
               <p class="st-listrow__title">{{ n.author_name ?? 'Petugas' }}</p>
               <p class="st-listrow__desc">
-                {{ n.status }} · {{ formatDateTimeLocal(n.created_at) }}
+                {{ n.status === 'done' ? 'Selesai' : 'Terbuka' }} ·
+                {{ formatDateTimeLocal(n.created_at) }}
               </p>
               <p>{{ n.note }}</p>
             </div>

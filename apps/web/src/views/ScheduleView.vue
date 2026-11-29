@@ -614,7 +614,7 @@ function goToPage(nextPage: number): void {
           ? 'Jadwal praktikum untuk kelas penugasan Anda.'
           : isLaborant
             ? 'Jadwal praktikum di laboratorium penugasan Anda.'
-            : 'Agenda praktikum semua kelas, lab, dan guru.'
+            : 'Jadwal praktikum untuk semua kelas, laboratorium, dan guru.'
       "
     >
       <template #actions>
@@ -626,7 +626,9 @@ function goToPage(nextPage: number): void {
           @click="openCreate"
           ><span class="st-material-icon" aria-hidden="true">add</span>Tambah Jadwal</UiButton
         >
-        <span v-else class="st-table__muted">Mode baca saja - membutuhkan izin Kelola Jadwal.</span>
+        <span v-else class="st-table__muted"
+          >Akses baca saja. Untuk mengubah jadwal, diperlukan izin Kelola Jadwal.</span
+        >
       </template>
     </UiPageHeader>
 
@@ -851,9 +853,8 @@ function goToPage(nextPage: number): void {
       @close="!isDeleting && (pendingDelete = null)"
     >
       <p>
-        Jadwal <strong>{{ pendingDelete.subject }}</strong> akan diperiksa keterkaitannya. Jika
-        sudah memiliki riwayat sesi, jadwal diarsipkan agar presensi tetap tersimpan. Jika belum
-        pernah dipakai, jadwal dihapus permanen.
+        Jika <strong>{{ pendingDelete.subject }}</strong> memiliki riwayat sesi, jadwal akan
+        diarsipkan dan riwayat presensi tetap tersimpan. Jika tidak, jadwal dihapus permanen.
       </p>
       <p class="st-table__muted">Tutup sesi yang masih berlangsung sebelum menghapus jadwal.</p>
       <p v-if="deleteError" class="st-alert st-alert--error" role="alert">{{ deleteError }}</p>
@@ -874,12 +875,12 @@ function goToPage(nextPage: number): void {
 
     <UiModal
       v-if="isDuplicateOpen && duplicateTarget"
-      title="Duplikasi jadwal mingguan"
+      title="Salin jadwal mingguan"
       @close="closeDuplicate"
     >
       <p class="st-table__muted">
-        Buat pertemuan baru pada hari, jam, kelas, laboratorium, dan guru yang sama. Nama pertemuan
-        dibuat berurutan, misalnya “Pertemuan 2 - {{ duplicateTarget.subject }}”.
+        Salinan mengikuti hari, jam, kelas, laboratorium, dan guru pada jadwal sumber. Nomor
+        pertemuan dilanjutkan otomatis.
       </p>
       <p class="st-alert st-alert--warning" role="note">
         {{
@@ -986,7 +987,7 @@ function goToPage(nextPage: number): void {
     <UiDrawer
       v-if="isFormOpen"
       :title="editingId ? 'Ubah Jadwal Praktikum' : 'Tambah Jadwal Praktikum'"
-      subtitle="Atur pertemuan praktikum rutin mingguan untuk kelas penugasan."
+      subtitle="Atur jadwal praktikum mingguan dan masa berlakunya."
       @close="!isSaving && (isFormOpen = false)"
     >
       <p v-if="formError && !isConflictError" class="st-alert st-alert--error" role="alert">
@@ -995,7 +996,7 @@ function goToPage(nextPage: number): void {
       <div v-if="isConflictError" class="st-alert st-alert--error" role="alert">
         <strong>Jadwal bertabrakan</strong><br />
         {{ formError }}<br />
-        Pilih waktu lain jika kelas atau guru sudah memiliki jadwal.
+        Jika waktunya bentrok, pilih jam lain untuk kelas, laboratorium, atau guru tersebut.
         <span v-if="conflictAlternatives.length">
           Jika hanya laboratorium yang bentrok, coba pilih lab lain:
           <button
@@ -1018,7 +1019,7 @@ function goToPage(nextPage: number): void {
             </option>
           </UiSelect>
         </UiField>
-        <UiField label="Nama Pertemuan / Praktikum" required>
+        <UiField label="Nama pertemuan" required>
           <UiInput v-model="form.subject" required name="subject" />
         </UiField>
         <UiField label="Hari" required>

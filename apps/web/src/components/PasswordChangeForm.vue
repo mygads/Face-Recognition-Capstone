@@ -26,7 +26,7 @@ const isSaving = ref(false)
 async function submit(): Promise<void> {
   errorMessage.value = null
   if (newPassword.value !== confirmPassword.value) {
-    errorMessage.value = 'Konfirmasi kata sandi baru belum sama.'
+    errorMessage.value = 'Ulangi kata sandi baru dengan isian yang sama.'
     return
   }
   if (newPassword.value.length < 12) {
@@ -95,8 +95,6 @@ async function submit(): Promise<void> {
     <UiButton type="submit" :disabled="isSaving">
       {{ isSaving ? 'Menyimpan…' : 'Simpan kata sandi baru' }}
     </UiButton>
-    <p class="profile-view__hint">
-      Minimal 12 karakter. Anda akan diminta masuk kembali setelah perubahan.
-    </p>
+    <p class="profile-view__hint">Setelah menyimpan, masuk kembali dengan kata sandi baru.</p>
   </form>
 </template>

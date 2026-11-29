@@ -67,7 +67,7 @@ const scopeLabel = computed(() => {
   const roles = auth.account?.roles ?? []
   if (roles.includes('ADMIN')) return 'Cakupan: seluruh sekolah'
   if (roles.includes('TEACHER')) return 'Cakupan: kelas yang ditugaskan kepada Anda'
-  return 'Cakupan: lab/kelas sesuai izin delegasi Anda'
+  return 'Cakupan: laboratorium dan kelas sesuai izin Anda'
 })
 function minutesLate(row: AttendanceReportRow): number | null {
   // Durasi dihitung dari waktu kedatangan terverifikasi (occurred_at).
@@ -312,7 +312,7 @@ onMounted(async () => {
     <UiPageHeader
       eyebrow="Arsip & Rekapitulasi"
       title="Laporan Kehadiran"
-      description="Rekapitulasi presensi praktikum laboratorium terintegrasi."
+      description="Lihat rekap kehadiran praktikum laboratorium."
     >
       <template #actions>
         <UiButton
@@ -343,7 +343,7 @@ onMounted(async () => {
       Ekspor membutuhkan izin “Ekspor Laporan”. Minta admin mengaktifkan delegasi bila perlu.
     </p>
 
-    <UiCard title="Filter Parameter Laporan">
+    <UiCard title="Filter laporan">
       <template #header>
         <UiButton variant="secondary" type="button" :disabled="isLoading" @click="resetFilters">
           Reset filter
@@ -360,7 +360,7 @@ onMounted(async () => {
           /></label>
           <label class="st-field"
             ><span>Siswa · NIS/NISN</span
-            ><UiInput v-model="filters.student_number" type="text" placeholder="cth. 2401"
+            ><UiInput v-model="filters.student_number" type="text" placeholder="Contoh: 2401"
           /></label>
           <label v-if="canLoadScheduleOptions" class="st-field"
             ><span>Laboratorium</span>
@@ -426,14 +426,14 @@ onMounted(async () => {
 
     <div v-if="summary" class="st-kpi" aria-label="Ringkasan kehadiran">
       <UiStat
-        label="Total terdaftar"
+        label="Total baris laporan"
         :value="summary.total_rows"
         :caption="`${total} baris untuk filter ini`"
         icon="groups"
         :progress="100"
       />
       <UiStat
-        label="Hadir tepat"
+        label="Hadir tepat waktu"
         :value="summary.present_count"
         :caption="`${pct(summary.present_count, summary.total_rows)} dari total`"
         tone="success"
@@ -443,7 +443,7 @@ onMounted(async () => {
       <UiStat
         label="Terlambat"
         :value="summary.late_count"
-        :caption="`${pct(summary.late_count, summary.total_rows)} terdata terlambat`"
+        :caption="`${pct(summary.late_count, summary.total_rows)} dari total`"
         tone="warning"
         icon="schedule"
         :progress="(summary.late_count / Math.max(1, summary.total_rows)) * 100"
@@ -451,7 +451,7 @@ onMounted(async () => {
       <UiStat
         label="Absen"
         :value="summary.absent_count"
-        :caption="`${pct(summary.absent_count, summary.total_rows)} belum verifikasi`"
+        :caption="`${pct(summary.absent_count, summary.total_rows)} dari total`"
         tone="danger"
         icon="cancel"
         :progress="(summary.absent_count / Math.max(1, summary.total_rows)) * 100"
@@ -461,10 +461,10 @@ onMounted(async () => {
     <div v-if="summary && summary.absent_count > 0" class="st-notice st-notice--info" role="note">
       <span class="st-material-icon st-notice__icon" aria-hidden="true">info</span>
       <div class="st-notice__text">
-        <strong>Status Rekonsiliasi Kehadiran Praktikum</strong>
+        <strong>Catatan kehadiran berstatus absen</strong>
         <p>
-          {{ summary.absent_count }} siswa berstatus absen dan dapat diperbarui langsung oleh
-          guru/aslab.
+          {{ summary.absent_count }} catatan berstatus absen. Petugas yang memiliki izin dapat
+          memperbaruinya melalui Sesi Presensi.
         </p>
       </div>
       <RouterLink v-if="canUpdateAttendance" class="st-btnlink" to="/app/sessions"
@@ -597,7 +597,7 @@ onMounted(async () => {
     <UiCard
       v-if="canViewEws"
       title="Siswa perlu perhatian"
-      subtitle="Watchlist dan catatan tindak lanjut dikelola di halaman Peringatan Dini."
+      subtitle="Daftar pantauan dan catatan tindak lanjut tersedia di halaman Peringatan Dini."
       data-testid="ews-panel"
     >
       <template #header>

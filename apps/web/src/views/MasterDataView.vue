@@ -969,7 +969,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
                     search || activeFilterCount ? 'Tidak ada siswa yang cocok' : 'Belum ada siswa'
                   "
                   :description="
-                    search || activeFilterCount ? 'Ubah pencarian atau reset filter.' : undefined
+                    search || activeFilterCount ? 'Ubah kata kunci atau klik Reset.' : undefined
                   "
                 />
               </td>
@@ -1071,8 +1071,12 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             <tr v-if="!isLoading && rows.length === 0">
               <td colspan="5" class="st-table__empty">
                 <UiEmptyState
-                  title="Belum ada kelas"
-                  description="Tambah kelas baru untuk tahun ajaran aktif."
+                  :title="search ? 'Tidak ada kelas yang cocok' : 'Belum ada kelas'"
+                  :description="
+                    search
+                      ? 'Ubah kata kunci atau klik Reset.'
+                      : 'Tambahkan kelas untuk tahun ajaran yang sesuai.'
+                  "
                 />
               </td>
             </tr>
@@ -1114,14 +1118,13 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             {{ classDetail.is_active ? 'Kelas Aktif' : 'Kelas Nonaktif' }}
           </p>
         </UiCard>
-        <UiCard title="Periode Aktif">
+        <UiCard title="Tahun ajaran">
           <p class="st-kpi">{{ classDetail.academic_year }}</p>
-          <p class="st-table__muted">Tahun ajaran berjalan</p>
         </UiCard>
-        <UiCard title="Total Roster">
-          <p class="st-kpi">{{ classDetail.students.length }} <small>Siswa Terdaftar</small></p>
+        <UiCard title="Jumlah siswa">
+          <p class="st-kpi">{{ classDetail.students.length }} <small>siswa terdaftar</small></p>
           <p class="st-table__muted">
-            {{ classDetail.students.filter((s) => s.is_active).length }} Aktif Mengikuti
+            {{ classDetail.students.filter((s) => s.is_active).length }} siswa aktif
           </p>
         </UiCard>
       </div>
@@ -1200,7 +1203,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               </div>
             </li>
             <li v-if="classTeachers.length === 0" class="st-list__item st-table__muted">
-              Belum ada guru penugasan pada kelas ini.
+              Belum ada guru yang ditugaskan ke kelas ini.
             </li>
           </ul>
         </div>
@@ -1308,7 +1311,8 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             </ul>
             <h3 class="st-section">3. Kelas yang Dilayani</h3>
             <p class="st-table__muted">
-              Laboran hanya melihat enrollment kelas yang dilayani lab penugasannya.
+              Laboran hanya dapat melihat pendaftaran wajah siswa dari kelas yang dilayani
+              laboratorium penugasannya.
             </p>
             <p v-if="labMappingMessage" class="st-alert st-alert--success" role="status">
               {{ labMappingMessage }}
@@ -1416,7 +1420,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               ? 'Tambah Kelas'
               : 'Tambah Laboratorium'
       "
-      subtitle="Formulir master - isi identitas lalu simpan ke data master."
+      subtitle="Isi data yang diperlukan, lalu simpan."
       @close="isFormOpen = false"
     >
       <p v-if="formError" class="st-alert st-alert--error" role="alert">{{ formError }}</p>
@@ -1443,9 +1447,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               required
               @update:model-value="form.student_number = $event"
             />
-            <p class="st-field__hintbox">
-              Nomor siswa harus unik dan belum terdaftar di tahun ajaran aktif.
-            </p>
+            <p class="st-field__hintbox">Gunakan nomor siswa yang belum terdaftar di sistem.</p>
           </UiField>
           <UiField label="Nama Lengkap Siswa" required>
             <UiInput
@@ -1454,7 +1456,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               required
               @update:model-value="form.full_name = $event"
             />
-            <p class="st-table__muted">Nama ini akan tercantum pada display presensi lab.</p>
+            <p class="st-table__muted">Nama ini akan ditampilkan di layar presensi laboratorium.</p>
           </UiField>
           <UiField label="Rombongan Belajar (Kelas)">
             <UiSelect
@@ -1476,11 +1478,11 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             <div class="st-radio-cards">
               <label class="st-radio-card" :class="{ 'st-radio-card--active': form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="true" name="is_active" />
-                <span><strong>Aktif</strong><small>Akses penuh modul &amp; lab</small></span>
+                <span><strong>Aktif</strong><small>Tercatat sebagai siswa aktif</small></span>
               </label>
               <label class="st-radio-card" :class="{ 'st-radio-card--active': !form.is_active }">
                 <input v-model="form.is_active" type="radio" :value="false" name="is_active" />
-                <span><strong>Nonaktif</strong><small>Skorsing / penundaan</small></span>
+                <span><strong>Nonaktif</strong><small>Tercatat sebagai siswa nonaktif</small></span>
               </label>
             </div>
           </UiField>

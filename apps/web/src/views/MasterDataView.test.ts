@@ -270,6 +270,20 @@ describe('master data view (Stitch B02)', () => {
     wrapper.unmount()
   })
 
+  it('shows a search-specific empty message when matching classes are absent', async () => {
+    const { wrapper } = await mountAt('/app/master-data/classes')
+    api.listClasses.mockResolvedValueOnce({
+      items: [],
+      pagination: { total: 0, limit: 10, offset: 0 },
+    })
+    await wrapper.get('input[aria-label="Cari kelas"]').setValue('Tidak ditemukan')
+    await wrapper.get('form[role="search"]').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Tidak ada kelas yang cocok')
+    expect(wrapper.text()).toContain('Ubah kata kunci atau klik Reset.')
+    wrapper.unmount()
+  })
+
   it('menampilkan tingkat tersimpan dan mengirim perubahan tingkat kelas', async () => {
     const { wrapper } = await mountAt('/app/master-data/classes')
     await wrapper

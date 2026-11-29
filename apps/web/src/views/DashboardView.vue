@@ -461,7 +461,7 @@ onMounted(load)
         </div>
 
         <div class="st-grid2">
-          <UiCard title="Aksi Cepat Operasional">
+          <UiCard title="Aksi cepat">
             <template #header
               ><UiButton variant="primary" @click="go('/app/sessions')"
                 >Buka Sesi Presensi</UiButton
@@ -472,8 +472,8 @@ onMounted(load)
                 <div>
                   <p class="st-listrow__title">Perbarui kehadiran langsung</p>
                   <p class="st-listrow__desc">
-                    Guru dan aslab mengubah status hadir, terlambat, izin, atau absen langsung di
-                    halaman sesi tanpa antrean persetujuan.
+                    Guru dan laboran yang berizin dapat mengubah status hadir, terlambat, izin, atau
+                    absen langsung dari detail sesi.
                   </p>
                 </div>
                 <UiButton variant="text" @click="go('/app/sessions')">Ke Sesi</UiButton>
@@ -482,15 +482,14 @@ onMounted(load)
                 <div>
                   <p class="st-listrow__title">Daftarkan wajah siswa</p>
                   <p class="st-listrow__desc">
-                    Pendaftaran wajah memakai kamera perangkat yang sama dengan pengenalan agar
-                    tidak berebut akses.
+                    Tambahkan atau perbarui acuan wajah siswa untuk pemindaian saat presensi.
                   </p>
                 </div>
                 <UiButton variant="text" @click="go('/app/enrollment')">Ke Pendaftaran</UiButton>
               </div>
             </div>
           </UiCard>
-          <UiCard title="Ringkasan EWS & Aktivitas Administrasi">
+          <UiCard title="Peringatan dini dan aktivitas staf">
             <template #header
               ><UiButton variant="outlined" @click="go('/app/accounts')"
                 >Kelola Staf</UiButton
@@ -591,8 +590,8 @@ onMounted(load)
               </div>
               <UiEmptyState
                 v-if="!atRisk.length"
-                title="Semua aman"
-                description="Tidak ada siswa terpantau."
+                title="Tidak ada peringatan yang ditampilkan"
+                description="Daftar ini menampilkan siswa yang melewati ambang peringatan dini."
               />
             </div>
           </UiCard>
@@ -660,7 +659,7 @@ onMounted(load)
             <UiCard
               v-if="canViewReports"
               title="Laporan Kehadiran"
-              subtitle="Rekapitulasi riwayat presensi kelas-kelas pada lab penugasan (akses lihat saja)."
+              subtitle="Rekap kehadiran kelas di laboratorium penugasan."
             >
               <UiButton variant="primary" @click="go('/app/reports')">Lihat laporan</UiButton>
             </UiCard>
@@ -684,14 +683,15 @@ onMounted(load)
               </UiBadge>
             </p>
             <p class="st-listrow__desc">
-              Data dari {{ queue.reported }} dari {{ devices.length }} perangkat penugasan.
+              {{ queue.reported }} dari {{ devices.length }} perangkat penugasan mengirim laporan
+              antrean.
             </p>
           </template>
         </UiCard>
         <UiCard
           v-if="canEnrollFaces"
           title="Pendaftaran Wajah"
-          subtitle="Template wajah aktif siswa lab penugasan"
+          subtitle="Kelola acuan wajah siswa di laboratorium penugasan."
         >
           <UiButton variant="primary" @click="go('/app/enrollment')">Pendaftaran Wajah</UiButton>
         </UiCard>

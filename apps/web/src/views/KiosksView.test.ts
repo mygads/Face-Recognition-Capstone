@@ -83,7 +83,7 @@ describe('kiosks view ttl', () => {
   it('menampilkan masa sesi default dan mengubahnya lewat modal edit layar', async () => {
     const wrapper = mount(KiosksView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
-    expect(wrapper.find('[data-testid="kiosk-row"]').text()).toContain('Default server')
+    expect(wrapper.find('[data-testid="kiosk-row"]').text()).toContain('Pengaturan server')
     await wrapper.get('[data-testid="edit-kiosk-kiosk-1"]').trigger('click')
     expect(wrapper.find('[data-testid="kiosk-edit-dialog"]').exists()).toBe(true)
     api.updateKiosk.mockResolvedValueOnce({ ...kiosk, token_ttl_hours: 8 })

@@ -137,7 +137,7 @@ describe('sessions view', () => {
     const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
     await flushPromises()
     expect(wrapper.find('[data-testid="open-grace-input"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Toleransi mengikuti Kebijakan Presensi')
+    expect(wrapper.text()).toContain('Batas tepat waktu mengikuti Kebijakan Presensi')
     api.openAttendanceSession.mockResolvedValueOnce({
       ...overrideSession,
       status: 'active',
@@ -218,7 +218,7 @@ describe('sessions view', () => {
 
     expect(wrapper.find('[data-testid="open-session-schedule-1"]').exists()).toBe(true)
     const badge = wrapper.get('[data-testid="session-status-override"]')
-    expect(badge.text()).toBe('Override manual')
+    expect(badge.text()).toBe('Manual di luar batas otomatis')
     expect(badge.classes()).toContain('status-badge--warning')
     expect(wrapper.find('[data-testid="teacher-opening-preference"]').exists()).toBe(true)
   })
@@ -408,7 +408,7 @@ describe('sessions view', () => {
     // Konfirmasi B03-02 menampilkan ringkasan sebelum membuka sesi.
     const confirmTitle = wrapper.get('[data-testid="confirm-open-session"]')
     expect(confirmTitle.text()).toContain('Buka Sesi')
-    expect(wrapper.text()).toContain('Roster dikunci saat sesi')
+    expect(wrapper.text()).toContain('Daftar peserta disalin dari kelas saat sesi dibuka')
     await confirmTitle.trigger('click')
     await flushPromises()
 
@@ -482,18 +482,26 @@ describe('session roster overview', () => {
     expect(wrapper.text()).toContain('Absen')
   })
 
-  it('shows a monitor-only banner for laboran without operate permission', async () => {
-    api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
-    api.getSessionRoster.mockResolvedValue([])
-    const wrapper = mount(SessionsView, { global: { plugins: [laboranPinia()] } })
-    await flushPromises()
-    await wrapper.get('[data-testid^="show-status-"]').trigger('click')
-    await flushPromises()
-    const banner = wrapper.get('[data-testid="session-monitor-banner"]')
-    expect(banner.text()).toContain('Mode Pantau Sesi Aktif')
-    expect(banner.text()).toContain('Test Teacher')
-    expect(banner.text()).toContain('Delegasi Laboran')
-  })
+  it.each([
+    [[], 'Akses pantau saja', 'diperlukan izin yang sesuai'],
+    [['attendance_manual'], 'Akses pantau dan catat', 'Anda juga dapat mencatat'],
+  ])(
+    'describes actual laboran controls without session_operate (%j)',
+    async (permissions, label, hint) => {
+      api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
+      api.getSessionRoster.mockResolvedValue([])
+      const wrapper = mount(SessionsView, { global: { plugins: [laboranPinia(permissions)] } })
+      await flushPromises()
+      await wrapper.get('[data-testid^="show-status-"]').trigger('click')
+      await flushPromises()
+      const banner = wrapper.get('[data-testid="session-monitor-banner"]')
+      expect(banner.text()).toContain('Mode Pantau Sesi Aktif')
+      expect(banner.text()).toContain('tidak dapat membuka atau menutup sesi')
+      expect(banner.text()).toContain(label)
+      expect(banner.text()).toContain(hint)
+      wrapper.unmount()
+    },
+  )
 
   it.each([
     ['closed', false, 'Riwayat Sesi Tertutup', 'Izin Koreksi Sesi Tertutup diperlukan'],
@@ -727,12 +735,11 @@ describe('session close confirmation', () => {
     expect(closeButton.text()).toBe('Tutup sesi')
     await closeButton.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('belum tercatat akan menjadi absen')
-    expect(wrapper.text()).toContain('Terdapat 1 siswa belum tercatat')
+    expect(wrapper.text()).toContain('1 siswa yang belum tercatat akan dihitung absen dalam rekap')
     const closeDialog = wrapper.get('[role="dialog"]').text().replace(/\s+/g, ' ')
     expect(closeDialog).toContain('Koreksi Sesi Tertutup')
     expect(closeDialog).toContain('Alasan wajib diisi')
-    expect(closeDialog).toContain('tidak diperlukan persetujuan admin')
+    expect(closeDialog).toContain('Tidak perlu persetujuan admin')
     expect(closeDialog).not.toContain('Pengajuan Koreksi Kehadiran')
     const projection = wrapper
       .get('[role="dialog"]')
@@ -793,7 +800,7 @@ describe('session close confirmation', () => {
     expect(
       wrapper.get('[data-testid="confirm-close-session"]').attributes('disabled'),
     ).toBeUndefined()
-    expect(wrapper.text()).toContain('Proyeksi Rekapitulasi Akhir · Total: 1 Siswa')
+    expect(wrapper.text()).toContain('Perkiraan rekap akhir · 1 siswa')
     expect(
       wrapper
         .get('[role="dialog"]')

@@ -170,4 +170,29 @@ describe('AI_EDGE recognition setup', () => {
     )
     wrapper.unmount()
   })
+  it('does not present an unreported camera as disconnected from the server', async () => {
+    api.getAiReadiness.mockResolvedValue({
+      deployment_profile: 'AI_CENTRAL',
+      central_ai_status: 'unreachable',
+    })
+    api.getCentralRecognitionConfiguration.mockResolvedValue({
+      revision: 0,
+      settings: edgeRuntimeConfiguration.settings,
+    })
+    const gateway = {
+      ...edgeDevice,
+      deployment_profile: 'STB_GATEWAY',
+      camera_status: 'unknown',
+      health_status: 'offline',
+    }
+    api.listDevices.mockResolvedValue({
+      items: [gateway],
+      pagination: { total: 1, limit: 100, offset: 0 },
+    })
+    const wrapper = mountAiSetup()
+    await flushPromises()
+    expect(wrapper.get('[data-label="Kamera"]').text()).toBe('Belum dilaporkan')
+    expect(wrapper.get('[data-label="Koneksi"]').text()).toBe('Offline')
+    wrapper.unmount()
+  })
 })

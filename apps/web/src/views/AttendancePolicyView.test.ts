@@ -117,7 +117,7 @@ describe('Kebijakan presensi: draf per panel', () => {
       expect(example.text()).toContain('batas tepat waktu 13.04')
       expect(example.text()).toContain('ditutup pukul 14.00')
       expect(w.text()).toContain('untuk sesi manual, sejak sesi dibuka')
-      expect(w.text()).toContain('sesi berstatus Override manual')
+      expect(w.text()).toContain('berstatus “Manual di luar batas otomatis”')
       expect(w.find('[data-testid="policy-zero-window"]').exists()).toBe(false)
 
       await w.get('[data-testid="policy-before"]').setValue('0')

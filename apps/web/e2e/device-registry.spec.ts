@@ -155,7 +155,7 @@ test('AI_EDGE admin confirms device removal and can inspect the inactive device'
   expect(deleteRequests).toBe(0)
 
   await confirmation.getByRole('button', { name: 'Ya, nonaktifkan perangkat' }).click()
-  await expect(page.getByText('Belum ada perangkat yang cocok.')).toBeVisible()
+  await expect(page.getByText('Belum ada perangkat dalam daftar ini.')).toBeVisible()
   await expect(page.getByRole('button', { name: 'Siapkan kamera' })).toBeVisible()
   expect(deleteRequests).toBe(1)
 
@@ -169,7 +169,7 @@ test('AI_EDGE admin confirms device removal and can inspect the inactive device'
     'dihapus dari daftar hanya jika tidak memiliki riwayat',
   )
   await permanentConfirmation.getByRole('button', { name: 'Ya, hapus permanen' }).click()
-  await expect(page.getByText('Belum ada perangkat yang cocok.')).toBeVisible()
+  await expect(page.getByText('Belum ada perangkat dalam daftar ini.')).toBeVisible()
   expect(deleteRequests).toBe(2)
 })
 

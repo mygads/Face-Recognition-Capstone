@@ -131,7 +131,7 @@ describe('drawer kelola staf per role', () => {
       expect(wrapper.text()).toContain('Penugasan guru')
       expect(wrapper.text()).toContain('Mode pembukaan sesi (guru)')
       expect(wrapper.text()).not.toContain('Penugasan laboran')
-      expect(wrapper.text()).not.toContain('Hak akses opsional')
+      expect(wrapper.text()).not.toContain('Hak akses tambahan diperbarui')
       expect(wrapper.text()).toContain('Akses bawaan guru')
       expect(wrapper.text()).toContain('Pantau Sesi')
       expect(wrapper.text()).toContain('Lihat Laporan')

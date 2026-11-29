@@ -347,13 +347,13 @@ test('laborant captures a student, confirms identity, and advances to the next s
       }),
   )
   await page.getByTestId('start-enrollment-capture').click()
-  await expect(page.getByText(/capture dimulai dalam 3 detik/i)).toBeVisible()
+  await expect(page.getByText(/Pengambilan gambar dimulai dalam 3 detik/i)).toBeVisible()
   const capturePoses = (await observedCapturePoses).join(' ')
   expect(capturePoses).toContain('Lihat lurus ke kamera')
   expect(capturePoses).toContain('Putar sedikit ke kiri')
   expect(capturePoses).toContain('Putar sedikit ke kanan')
   expect(capturePoses).toContain('Kembali menghadap lurus')
-  await expect(page.getByText(/4 dari 4 frame diterima, 0 tidak digunakan/i)).toBeVisible({
+  await expect(page.getByText(/4 dari 4 gambar diterima, 0 tidak digunakan/i)).toBeVisible({
     timeout: 10_000,
   })
   await expect(

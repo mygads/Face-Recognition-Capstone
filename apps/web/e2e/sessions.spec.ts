@@ -144,7 +144,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await openSession.click()
   await expect(page.getByRole('dialog')).toContainText('toleransi 15 menit')
   await page.getByTestId('confirm-open-session').click()
-  await expect(page.locator('p.st-alert--success')).toContainText('2 siswa di roster')
+  await expect(page.locator('p.st-alert--success')).toContainText('2 siswa dalam daftar peserta')
   expect(submittedGrace).toBe(15)
   // Sesi aktif tampil di kartu "Sedang Berlangsung", bukan di tabel riwayat.
   await expect(page.getByTestId('close-session-session-1')).toBeVisible()
@@ -154,7 +154,7 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await expect(page.locator('p.st-alert--success')).toContainText('telah ditutup')
   // Sesi yang ditutup pindah ke tabel "Riwayat Sesi Terakhir".
   await expect(page.getByRole('cell', { name: /Praktikum Biologi/ })).toBeVisible()
-  await expect(page.getByRole('cell', { name: /grace 15 mnt/ })).toBeVisible()
+  await expect(page.getByRole('cell', { name: /toleransi 15 menit/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: 'Ditutup' })).toBeVisible()
 
   // The populated history table must scroll inside its own region rather than

@@ -19,7 +19,7 @@ async function finishPasswordChange(): Promise<void> {
     <UiPageHeader
       eyebrow="Keamanan akun"
       title="Buat kata sandi baru"
-      description="Kata sandi sementara hanya untuk masuk pertama kali. Ganti sebelum membuka aplikasi."
+      description="Ganti kata sandi sementara, lalu masuk kembali dengan kata sandi baru."
     />
     <PasswordChangeForm first-login @saved="finishPasswordChange" />
   </UiCard>

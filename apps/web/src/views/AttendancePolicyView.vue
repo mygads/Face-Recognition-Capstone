@@ -126,7 +126,7 @@ onMounted(() => void load())
 
     <div v-if="policy && atRisk" class="st-kpi">
       <UiStat
-        label="Buka otomatis"
+        label="Mulai boleh buka otomatis"
         :value="`${policy.auto_open_minutes_before} menit`"
         caption="Sebelum jadwal dimulai"
       />
@@ -137,14 +137,14 @@ onMounted(() => void load())
         tone="success"
       />
       <UiStat
-        label="Jendela otomatis"
+        label="Batas buka otomatis"
         :value="`+${policy.auto_open_minutes_after} menit`"
         caption="Sesudah jadwal mulai"
       />
       <UiStat
         label="Ambang EWS"
         :value="`${atRisk.absence_pct_threshold}% / ${atRisk.late_count_threshold}×`"
-        caption="Absen / terlambat kumulatif"
+        caption="Persentase absen / jumlah terlambat"
         tone="warning"
       />
     </div>
@@ -152,7 +152,7 @@ onMounted(() => void load())
     <div v-if="policy && atRisk" class="st-grid2">
       <UiCard
         title="Waktu dan toleransi sesi"
-        subtitle="Waktu buka otomatis dan toleransi untuk sesi baru tidak mengubah jam tutup."
+        subtitle="Aturan ini berlaku untuk sesi baru. Sesi tetap berakhir pada jam selesai di jadwal."
       >
         <form class="st-form" @submit.prevent="save('session')">
           <fieldset class="policy-fields" :disabled="!!savingSection || isLoading">
@@ -169,7 +169,7 @@ onMounted(() => void load())
               />
             </label>
             <label class="st-field"
-              ><span>Buka otomatis (menit sesudah jadwal)</span>
+              ><span>Batas buka otomatis (menit setelah jadwal mulai)</span>
               <UiInput
                 v-model.number="form.auto_open_minutes_after"
                 type="number"
@@ -180,7 +180,7 @@ onMounted(() => void load())
               />
             </label>
             <label class="st-field"
-              ><span>Toleransi terlambat (menit, default sesi baru)</span>
+              ><span>Toleransi keterlambatan (menit, nilai awal sesi baru)</span>
               <UiInput
                 v-model.number="form.default_grace_period_minutes"
                 type="number"
@@ -192,9 +192,9 @@ onMounted(() => void load())
             </label>
             <p class="st-table__muted" data-testid="policy-example">{{ exampleOpen }}</p>
             <p class="st-table__muted">
-              Jendela otomatis berlaku untuk guru yang memilih mode otomatis. Petugas berizin masih
-              bisa membuka sesi manual pada hari jadwal sebelum jam berakhir. Jika dibuka di luar
-              jendela otomatis, sesi berstatus Override manual.
+              Aturan buka otomatis berlaku untuk guru yang memilih mode otomatis. Petugas berizin
+              tetap bisa membuka sesi secara manual pada hari jadwal, sebelum jam selesai. Sesi yang
+              dibuka di luar rentang itu berstatus “Manual di luar batas otomatis”.
             </p>
             <p class="st-table__muted">
               Toleransi menentukan batas tepat waktu, bukan jam tutup. Untuk sesi otomatis,
@@ -221,7 +221,10 @@ onMounted(() => void load())
           </fieldset>
         </form>
       </UiCard>
-      <UiCard title="Ambang peringatan dini (EWS)" subtitle="Sistem peringatan dini akademik">
+      <UiCard
+        title="Ambang peringatan dini (EWS)"
+        subtitle="Tentukan kapan siswa masuk daftar peringatan dini."
+      >
         <form class="st-form" @submit.prevent="save('ews')">
           <fieldset class="policy-fields" :disabled="!!savingSection || isLoading">
             <legend class="policy-legend">Parameter peringatan dini</legend>

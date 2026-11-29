@@ -303,11 +303,11 @@ function saveSetupDefaults(): boolean {
     setupDefaults.value = next
     setupDefaultsDraft.value = { ...next }
     setupDefaultsMessage.value =
-      'Default disimpan di browser ini. URL akan terisi untuk setup device berikutnya; token tidak disimpan.'
+      'Pengaturan bawaan disimpan di browser ini. Alamat server akan terisi pada pemasangan perangkat berikutnya. Token tidak disimpan.'
     return true
   } catch (error) {
     setupDefaultsMessage.value =
-      error instanceof Error ? error.message : 'Default setup tidak dapat disimpan.'
+      error instanceof Error ? error.message : 'Pengaturan bawaan pemasangan tidak dapat disimpan.'
     return false
   }
 }
@@ -390,11 +390,11 @@ function defaultAiEdgePlatform(): Extract<DeviceSetupPlatform, 'windows' | 'ubun
 }
 
 function healthLabel(status: Device['health_status']): string {
-  return { online: 'Online', offline: 'Offline', warning: 'Warning' }[status]
+  return { online: 'Online', offline: 'Offline', warning: 'Perlu perhatian' }[status]
 }
 
 function warningStatusMessage(device: Device): string {
-  if (!device.camera_enabled) return 'Kamera dijeda admin.'
+  if (!device.camera_enabled) return 'Kamera dijeda oleh admin.'
   if (device.camera_status === 'disabled') {
     return 'Agent belum menerapkan perintah untuk mengaktifkan kamera.'
   }
@@ -402,10 +402,10 @@ function warningStatusMessage(device: Device): string {
   if (device.camera_status === 'offline') return 'Kamera belum aktif pada agent.'
   if (device.camera_status === 'unknown') return 'Agent belum melaporkan status kamera.'
   if ((device.dead_letter_events ?? 0) > 0) {
-    return `${device.dead_letter_events} event gagal dikirim dan perlu diperiksa.`
+    return `${device.dead_letter_events} kiriman perangkat gagal. Periksa antrean perangkat.`
   }
   if ((device.pending_events ?? 0) > 0) {
-    return `${device.pending_events} event masih menunggu dikirim.`
+    return `${device.pending_events} kiriman perangkat masih menunggu dikirim.`
   }
   return 'Periksa antrean perangkat atau konfigurasi kamera.'
 }
@@ -1035,7 +1035,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="st-page" aria-label="Registry perangkat">
     <UiPageHeader
-      eyebrow="Edge fleet monitoring"
+      eyebrow="Infrastruktur · perangkat kamera"
       title="Manajemen Perangkat & Kamera"
       description="Daftarkan perangkat, siapkan agent, lalu pantau heartbeat dan kamera."
     >
@@ -1057,7 +1057,7 @@ onBeforeUnmount(() => {
     <UiCard
       v-if="canManage && activeProfile === 'AI_EDGE'"
       title="Siapkan PC kamera AI_EDGE"
-      subtitle="Satu alur: daftarkan perangkat, pasang agent, lalu cek kamera dan kesiapan AI."
+      subtitle="Daftarkan PC kamera, pasang agent AI_EDGE, lalu periksa kamera dan kesiapan pengenalan wajah."
       data-testid="edge-setup-progress"
     >
       <p v-if="isProfileLoading" class="st-table__muted" role="status">
@@ -1078,7 +1078,8 @@ onBeforeUnmount(() => {
           >
             <span aria-hidden="true">1</span>
             <div>
-              <strong>Perangkat</strong><small>{{ edgeSetupDevice ? 'Terdaftar' : 'Belum' }}</small>
+              <strong>Perangkat</strong
+              ><small>{{ edgeSetupDevice ? 'Terdaftar' : 'Belum terdaftar' }}</small>
             </div>
           </div>
           <div
@@ -1208,11 +1209,11 @@ onBeforeUnmount(() => {
         {{
           activeProfile === 'AI_EDGE'
             ? 'Pengaturan koneksi lanjutan'
-            : 'Default koneksi untuk installer kamera'
+            : 'Pengaturan koneksi bawaan untuk pemasangan kamera'
         }}
       </summary>
       <UiCard
-        title="Default koneksi untuk installer kamera"
+        title="Pengaturan koneksi bawaan untuk pemasangan kamera"
         subtitle="Digunakan untuk paket perangkat berikutnya dan disimpan hanya di browser admin ini."
         data-testid="device-setup-defaults-card"
       >
@@ -1367,7 +1368,7 @@ onBeforeUnmount(() => {
           <option value="all">Semua status</option>
           <option value="online">Online</option>
           <option value="offline">Offline</option>
-          <option value="warning">Warning</option>
+          <option value="warning">Perlu perhatian</option>
         </UiSelect>
       </label>
       <label v-if="canManage" class="master-data__checkbox">
@@ -1480,7 +1481,11 @@ onBeforeUnmount(() => {
         </tr>
         <tr v-else-if="devices.length === 0">
           <td :colspan="canManage ? 9 : 8" class="master-data__empty st-table__empty">
-            Belum ada perangkat yang cocok.
+            {{
+              search || statusFilter !== 'all'
+                ? 'Tidak ada perangkat yang cocok dengan pencarian atau filter.'
+                : 'Belum ada perangkat dalam daftar ini.'
+            }}
           </td>
         </tr>
         <tr v-for="device in devices" v-else :key="device.device_id">
@@ -1495,7 +1500,7 @@ onBeforeUnmount(() => {
           <td data-label="Deployment">{{ profileLabel(device.deployment_profile) }}</td>
           <td data-label="Versi app / model">
             <strong>{{ device.app_version ?? 'Belum dilaporkan' }}</strong>
-            <small>Model: {{ device.model_version ?? '-' }}</small>
+            <small>Model: {{ device.model_version ?? 'Belum dilaporkan' }}</small>
           </td>
           <td data-label="Kamera & kualitas">
             <strong>{{ cameraLabel(device) }}</strong>
@@ -1504,7 +1509,7 @@ onBeforeUnmount(() => {
             </small>
             <small v-else-if="device.camera_enabled">{{ cameraModeLabel(device) }}</small>
             <small v-else-if="device.camera_status === 'disabled'">
-              Kamera sudah ditutup oleh agent
+              Agent sudah menghentikan kamera.
             </small>
             <small v-else>Menunggu agent menghentikan kamera</small>
             <small>Kualitas: {{ cameraQualityLabel(device) }}</small>
@@ -1521,11 +1526,11 @@ onBeforeUnmount(() => {
           </td>
           <td data-label="Heartbeat">
             {{ formatLastSeen(device.last_seen_at) }}
-            <small>Timeout {{ device.heartbeat_timeout_seconds }} detik</small>
+            <small>Batas waktu {{ device.heartbeat_timeout_seconds }} detik</small>
           </td>
           <td
             data-label="Baca kamera p50 / p95"
-            title="Waktu agent membaca frame kamera; p50/p95 dihitung dari 20–512 frame terakhir. Ini bukan latency pengenalan AI."
+            title="Waktu baca kamera (p50/p95) dari 20–512 gambar terakhir. Tidak termasuk waktu pengenalan wajah."
           >
             {{ cameraLatencyLabel(device) }}
           </td>
@@ -1537,13 +1542,13 @@ onBeforeUnmount(() => {
             >
               {{ healthLabel(device.health_status) }}
             </span>
-            <small v-if="!device.is_active">Nonaktif di registry.</small>
+            <small v-if="!device.is_active">Perangkat sudah dinonaktifkan.</small>
             <small v-else-if="!device.last_seen_at">
-              Terdaftar aktif; agent belum mengirim heartbeat. Klik “Siapkan agent” untuk memasang
-              agent kamera.
+              Perangkat terdaftar, tetapi agent belum melaporkan status. Periksa apakah agent sudah
+              dipasang dan dijalankan pada perangkat ini.
             </small>
             <small v-else-if="device.health_status === 'offline'">
-              Heartbeat melewati batas waktu.
+              Perangkat tidak mengirim heartbeat dalam batas waktu.
             </small>
             <small v-else-if="device.health_status === 'warning'">
               {{ warningStatusMessage(device) }}
@@ -1723,7 +1728,7 @@ onBeforeUnmount(() => {
                   v-model="rotationReason"
                   required
                   maxlength="200"
-                  placeholder="Contoh: token setup sebelumnya hilang"
+                  placeholder="Contoh: file token pemasangan sebelumnya hilang"
                 />
                 <UiButton
                   variant="secondary"
@@ -1874,7 +1879,7 @@ onBeforeUnmount(() => {
         <template v-else-if="issuedCredential">
           <p class="devices-view__credential-warning" role="alert">
             Token ini hanya ditampilkan sekarang. Salin atau unduh sebelum menutup panel. Sistem
-            hanya menyimpan verifier token dan tidak dapat menampilkan token lama kembali.
+            tidak menyimpan token asli dan tidak bisa menampilkannya kembali.
           </p>
           <label class="devices-view__token-label" for="device-token">Token perangkat</label>
           <div class="devices-view__token-row">
@@ -1900,8 +1905,8 @@ onBeforeUnmount(() => {
             <h3>Siapkan instalasi perangkat</h3>
             <p>
               Isi alamat server yang dapat dijangkau kamera untuk paket ini, lalu unduh paket setup.
-              Bootstrap membaca URL, profile, UUID, dan token dari file; token tidak diketik atau
-              ditaruh pada command.
+              Pemasang membaca alamat server, profil, ID perangkat, dan token dari berkas. Jangan
+              tulis token langsung dalam perintah.
             </p>
             <label for="device-install-platform">Sistem operasi perangkat</label>
             <UiSelect id="device-install-platform" v-model="installPlatform">
@@ -1943,7 +1948,7 @@ onBeforeUnmount(() => {
             </p>
             <p v-if="deviceConnectionMode === 'same-host'">
               Pilih ini hanya jika kamera, API, dan checkout project berada di komputer yang sama.
-              Command akan memakai repo lokal dan tidak mengunduh repo ulang.
+              Perintah ini memakai repositori lokal tanpa mengunduh ulang.
             </p>
             <p v-else-if="deviceConnectionMode === 'private-network'">
               Gunakan HTTPS internal yang hanya bisa dijangkau melalui LAN/VPN sekolah. STB baru

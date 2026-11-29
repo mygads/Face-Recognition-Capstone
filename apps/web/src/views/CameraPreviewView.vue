@@ -241,7 +241,7 @@ const placeholderTitle = computed(() => {
   if (devicePairingUnverified.value) return 'Identitas kamera belum terverifikasi'
   if (!selectedDeviceId.value) return 'Belum ada perangkat kamera'
   if (errorMessage.value) return 'Preview belum tersedia'
-  if (transport.value === 'stream' && !streamAlive.value) return 'Menghubungkan ke stream…'
+  if (transport.value === 'stream' && !streamAlive.value) return 'Menyambungkan video kamera…'
   return isStarting.value ? 'Menghubungkan ke agent…' : 'Preview belum tersedia'
 })
 const lastFrameAt = ref<number | null>(null)
@@ -492,11 +492,11 @@ const recognitionMessage = computed(() => {
       return 'Pencocokan preview berjalan untuk kelas terjadwal di laboratorium ini. Hasilnya belum menjadi presensi.'
     case 'checking':
     case 'collecting':
-      return 'Menyesuaikan wajah. Hadapkan wajah ke kamera dan tahan sebentar.'
+      return 'Sedang memeriksa wajah. Hadap lurus ke kamera dan tahan sebentar.'
     case 'accepted':
       return previewStatus.value.display_name
         ? 'Identitas cocok. Mengirim presensi untuk konfirmasi server.'
-        : 'Identitas cocok, tetapi nama roster tidak tersedia.'
+        : 'Identitas cocok, tetapi nama tidak tersedia dalam daftar siswa pada sesi ini.'
     case 'retry_frontal':
       if (previewStatus.value.recognition_reason_code === 'single_identity_gallery') {
         return 'Belum cukup pembanding untuk memastikan identitas. Gunakan sesi dengan lebih dari satu siswa terdaftar.'
@@ -813,7 +813,7 @@ onBeforeUnmount(() => {
           <UiBadge tone="late">Frame beku</UiBadge>
           <span>Frame terakhir {{ frameAgeLabel }} lalu - koneksi mungkin beku.</span>
         </p>
-        <figcaption>Video hanya ditampilkan sementara dan tidak disimpan.</figcaption>
+        <figcaption>Halaman pratinjau ini tidak menyimpan video.</figcaption>
       </figure>
 
       <aside
@@ -843,10 +843,10 @@ onBeforeUnmount(() => {
           data-testid="preview-session-required"
         >
           <span>Langkah selanjutnya</span>
-          <strong>Buka sesi untuk memeriksa nama</strong>
+          <strong>Buka sesi untuk memeriksa identitas</strong>
           <p>
-            Acuan wajah yang sudah terdaftar dipakai saat siswa ada di daftar sesi aktif. Pilih
-            jadwal dan kelas siswa yang benar.
+            Pilih jadwal dan kelas yang benar. Pengenalan hanya memeriksa acuan wajah siswa dalam
+            daftar sesi aktif.
           </p>
           <RouterLink
             v-if="!isFullscreen"
@@ -908,11 +908,27 @@ onBeforeUnmount(() => {
         <dl v-if="!sessionRequired">
           <div>
             <dt>Sesi praktikum</dt>
-            <dd>{{ previewStatus?.session_active ? 'Aktif' : 'Belum aktif' }}</dd>
+            <dd>
+              {{
+                previewStatus
+                  ? previewStatus.session_active
+                    ? 'Aktif'
+                    : 'Belum aktif'
+                  : 'Status belum tersedia'
+              }}
+            </dd>
           </div>
           <div>
             <dt>Kondisi kamera</dt>
-            <dd>{{ previewStatus?.camera_open ? 'Terhubung' : 'Tidak terhubung' }}</dd>
+            <dd>
+              {{
+                previewStatus
+                  ? previewStatus.camera_open
+                    ? 'Terhubung'
+                    : 'Tidak terhubung'
+                  : 'Status belum tersedia'
+              }}
+            </dd>
           </div>
         </dl>
         <p v-if="previewStatus?.session_active" class="camera-preview-view__privacy">

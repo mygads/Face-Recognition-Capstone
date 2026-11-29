@@ -254,7 +254,9 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
   } catch (error) {
     if (readinessEpoch.isCurrent(epoch)) {
       errorMessage.value =
-        error instanceof ApiError ? error.message : 'Status dan konfigurasi AI tidak dapat dimuat.'
+        error instanceof ApiError
+          ? error.message
+          : 'Status dan konfigurasi AI tidak dapat dimuat. Coba muat ulang.'
     }
   } finally {
     if (readinessEpoch.isCurrent(epoch)) isLoading.value = false
@@ -278,7 +280,9 @@ async function loadDeviceConfiguration(deviceId: string): Promise<void> {
     }
   } catch (error) {
     errorMessage.value =
-      error instanceof ApiError ? error.message : 'Konfigurasi perangkat tidak dapat dimuat.'
+      error instanceof ApiError
+        ? error.message
+        : 'Konfigurasi perangkat tidak dapat dimuat. Pilih ulang perangkat atau muat ulang.'
   }
 }
 
@@ -372,7 +376,7 @@ function statusLabel(status: boolean | null): string {
 function serviceLabel(status: AiReadiness['central_ai_status']): string {
   switch (status) {
     case 'disabled':
-      return 'Tidak digunakan pada profile ini'
+      return 'Tidak digunakan pada profil ini'
     case 'ready':
       return 'Siap'
     case 'degraded':
@@ -382,12 +386,22 @@ function serviceLabel(status: AiReadiness['central_ai_status']): string {
   }
 }
 
+function cameraStatusLabel(status: Device['camera_status']): string {
+  return {
+    unknown: 'Belum dilaporkan',
+    online: 'Aktif',
+    offline: 'Tidak aktif',
+    error: 'Gangguan kamera',
+    disabled: 'Dijeda',
+  }[status]
+}
+
 function configStatusLabel(status: Device['config_apply_status']): string {
   switch (status) {
     case 'not_configured':
       return 'Belum diatur'
     case 'pending':
-      return 'Menunggu perangkat tersinkron'
+      return 'Menunggu perangkat menerapkan pengaturan'
     case 'applied':
       return 'Sudah diterapkan'
     case 'error':
@@ -1285,7 +1299,13 @@ onBeforeUnmount(() => {
               </div>
             </form>
           </template>
-          <p v-else class="master-data__empty">Belum ada perangkat aktif STB_GATEWAY.</p>
+          <p v-else class="master-data__empty">
+            {{
+              devices.length
+                ? 'Pilih STB_GATEWAY untuk melihat pengaturannya.'
+                : 'Belum ada STB_GATEWAY aktif. Daftarkan atau aktifkan perangkat di halaman Perangkat.'
+            }}
+          </p>
 
           <div v-if="deviceConfiguration" class="ai-setup-view__apply-state" role="status">
             <strong>{{ configStatusLabel(deviceConfiguration.apply_status) }}</strong>
@@ -1312,7 +1332,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <p v-else class="master-data__empty">
-            Belum ada status perangkat aktif untuk profile ini.
+            Belum ada status untuk perangkat aktif pada profil ini.
           </p>
         </section>
 
@@ -1325,13 +1345,13 @@ onBeforeUnmount(() => {
               <p class="master-data__eyebrow">
                 AI Central · revisi {{ readiness.central_ai_config_desired_revision ?? 0 }}
               </p>
-              <h2>Kualitas frame dan threshold identitas</h2>
+              <h2>Kualitas gambar dan ambang pengenalan</h2>
             </div>
           </div>
           <p class="ai-setup-view__note">
-            Threshold harus diambil dari laporan kalibrasi lokal. Jika keduanya kosong, service
-            tetap degraded dan tidak menjalankan pengenalan otomatis. Saat disimpan, AI Central
-            mengambil konfigurasi terbaru tanpa mengubah file model.
+            Isi kedua ambang berdasarkan laporan kalibrasi lokal. Jika keduanya kosong, AI Central
+            tetap berjalan tanpa pengenalan otomatis. Menyimpan pengaturan ini tidak mengubah berkas
+            model.
           </p>
           <form class="master-data__form ai-setup-view__form" @submit.prevent="saveCentral">
             <label
@@ -1481,7 +1501,7 @@ onBeforeUnmount(() => {
               <thead>
                 <tr>
                   <th>Perangkat / lab</th>
-                  <th>Profile</th>
+                  <th>Profil</th>
                   <th>Model dilaporkan</th>
                   <th>Kamera</th>
                   <th>Koneksi</th>
@@ -1490,14 +1510,16 @@ onBeforeUnmount(() => {
               </thead>
               <tbody>
                 <tr v-if="devices.length === 0">
-                  <td colspan="6" class="master-data__empty">Belum ada perangkat.</td>
+                  <td colspan="6" class="master-data__empty">
+                    Belum ada perangkat aktif pada profil ini.
+                  </td>
                 </tr>
                 <tr v-for="device in devices" :key="device.device_id">
                   <td data-label="Perangkat / lab">
                     <strong>{{ device.name }}</strong
                     ><small>{{ device.laboratory_code }} · {{ device.laboratory_name }}</small>
                   </td>
-                  <td data-label="Profile">{{ device.deployment_profile }}</td>
+                  <td data-label="Profil">{{ device.deployment_profile }}</td>
                   <td data-label="Model dilaporkan">
                     {{
                       device.deployment_profile === 'AI_EDGE'
@@ -1505,7 +1527,7 @@ onBeforeUnmount(() => {
                         : 'Dijalankan di server'
                     }}
                   </td>
-                  <td data-label="Kamera">{{ deviceHealthLabel(device.camera_status) }}</td>
+                  <td data-label="Kamera">{{ cameraStatusLabel(device.camera_status) }}</td>
                   <td data-label="Koneksi">{{ deviceHealthLabel(device.health_status) }}</td>
                   <td data-label="Konfigurasi">
                     {{ configStatusLabel(device.config_apply_status) }} ·

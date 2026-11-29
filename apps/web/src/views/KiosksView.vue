@@ -313,7 +313,7 @@ onMounted(() => void load())
       title="Layar Presensi"
       :description="
         isAdmin
-          ? 'Kelola layar kiosk, PIN, dan masa sesi akses.'
+          ? 'Kelola layar kiosk, PIN, dan durasi akses layar.'
           : 'Pantau status layar kiosk di laboratorium penugasan Anda.'
       "
     >
@@ -442,14 +442,14 @@ onMounted(() => void load())
                 </small>
               </div>
             </td>
-            <td>{{ k.camera_label ?? '-' }}</td>
+            <td>{{ k.camera_label ?? 'Tanpa label' }}</td>
             <td>
               <UiBadge :tone="k.has_pin ? 'present' : 'neutral'">{{
-                k.has_pin ? 'Terpasang' : 'Belum'
+                k.has_pin ? 'Terpasang' : 'Belum dibuat'
               }}</UiBadge>
             </td>
             <td>
-              {{ k.token_ttl_hours == null ? 'Default server' : `${k.token_ttl_hours} jam` }}
+              {{ k.token_ttl_hours == null ? 'Pengaturan server' : `${k.token_ttl_hours} jam` }}
             </td>
             <td>
               <UiBadge :tone="k.is_active ? 'present' : 'neutral'">{{
@@ -536,7 +536,7 @@ onMounted(() => void load())
         <label class="st-field">
           <span>Masa berlaku token</span>
           <UiSelect v-model="form.token_ttl_hours" data-testid="kiosk-ttl">
-            <option value="">Ikuti default server</option>
+            <option value="">Ikuti pengaturan server</option>
             <option value="1">1 jam</option>
             <option value="2">2 jam</option>
             <option value="4">4 jam</option>
@@ -595,7 +595,7 @@ onMounted(() => void load())
         <label class="st-field">
           <span>Masa berlaku token</span>
           <UiSelect v-model="kioskEditForm.token_ttl_hours" data-testid="edit-kiosk-ttl">
-            <option value="">Ikuti default server</option>
+            <option value="">Ikuti pengaturan server</option>
             <option value="1">1 jam</option>
             <option value="2">2 jam</option>
             <option value="4">4 jam</option>
@@ -629,7 +629,9 @@ onMounted(() => void load())
       data-testid="laboratory-display-pin-dialog"
       @close="cancelDisplayPinEdit"
     >
-      <p class="st-table__muted">PIN lama tidak ditampilkan. Masukkan 4–32 angka.</p>
+      <p class="st-table__muted">
+        PIN lama tidak dapat dilihat kembali. Masukkan PIN baru berisi 4–32 angka.
+      </p>
       <form
         id="laboratory-display-pin-form"
         class="kiosks-view__pin-form"

@@ -148,7 +148,7 @@ describe('dashboard admin ala Stitch B01-03', () => {
     expect(text).toContain('Pantau presensi, kondisi kamera, dan siswa yang perlu perhatian.')
     expect(text).toContain('Sesi Praktikum Aktif')
     expect(text).toContain('Kesiapan Perangkat Kamera')
-    expect(text).toContain('Aksi Cepat Operasional')
+    expect(text).toContain('Aksi cepat')
     expect(text).toContain('Siswa Terpantau EWS')
     expect(text).toContain('Lab Kimia 1')
     expect(text).toContain('Buka Sesi Presensi')

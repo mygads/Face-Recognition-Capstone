@@ -136,6 +136,17 @@ describe('enrollment revoke dialog', () => {
     api.revokeFaceTemplate.mockResolvedValue({ id: 'template-1' })
   })
 
+  it('distinguishes an empty class from a search without matches', async () => {
+    api.listClassEnrollmentStatus.mockResolvedValueOnce([])
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('Belum ada siswa dalam kelas ini.')
+    await wrapper.get('input[aria-label="Cari siswa"]').setValue('nama tidak ada')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Tidak ada siswa yang cocok.')
+    wrapper.unmount()
+  })
+
   it('membuka dialog konfirmasi kritis dan memvalidasi alasan', async () => {
     const wrapper = mountView()
     await flushPromises()
@@ -669,7 +680,7 @@ describe('enrollment capture progress', () => {
 
       expect(api.submitEnrollmentCaptures).toHaveBeenCalledOnce()
       expect(wrapper.get('[data-testid="enrollment-processing-status"]').text()).toContain(
-        'Mengirim dan memeriksa 4 frame',
+        'Mengirim dan memeriksa 4 gambar',
       )
       const progress = wrapper.get('[role="progressbar"]')
       expect(progress.attributes('aria-busy')).toBe('true')
@@ -720,7 +731,7 @@ describe('enrollment capture progress', () => {
       await flushPromises()
 
       expect(api.submitEnrollmentCaptures).toHaveBeenCalledOnce()
-      expect(wrapper.text()).toContain('3 dari 4 frame diterima, 1 tidak digunakan')
+      expect(wrapper.text()).toContain('3 dari 4 gambar diterima, 1 tidak digunakan')
       expect(wrapper.text()).toContain('3 acuan wajah berhasil disimpan untuk siswa ini')
       expect(wrapper.find('[data-testid="enrollment-identity-check"]').exists()).toBe(false)
       await wrapper.get('[data-testid="continue-enrollment"]').trigger('click')
