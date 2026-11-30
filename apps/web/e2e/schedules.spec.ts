@@ -170,3 +170,142 @@ test('shows schedule conflict and saves a corrected schedule', async ({ page }) 
   await expect(page.getByRole('heading', { name: 'Praktikum Biologi' })).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
+
+test('failed schedule search hides stale actions and retries with the keyboard', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const schedule = {
+    id: 'fixture-original',
+    subject: 'Praktikum lama',
+    class_id: 'class-fixture',
+    class_name: 'Kelas QA',
+    laboratory_id: 'lab-fixture',
+    laboratory_name: 'Laboratorium QA',
+    teacher_user_id: 'teacher-fixture',
+    teacher_name: 'Guru QA',
+    weekday: 0,
+    start_time: '13:00:00',
+    end_time: '14:00:00',
+    timezone_name: 'Asia/Jakarta',
+    effective_from: '2026-07-01',
+    effective_through: null,
+    is_active: true,
+  }
+  const emptyPage = { items: [], pagination: { total: 0, limit: 10, offset: 0 } }
+  const submittedSearches: string[] = []
+  const scheduleWrites: string[] = []
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: emptyPage }))
+  await page.route('**/api/v1/schedules**', (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/teachers')) return route.fulfill({ json: [] })
+    if (route.request().method() !== 'GET') scheduleWrites.push(route.request().method())
+    const query = url.searchParams.get('search')
+    if (query !== null) {
+      submittedSearches.push(url.searchParams.toString())
+      if (submittedSearches.length === 1) {
+        return route.fulfill({
+          status: 503,
+          json: { error: { code: 'fixture_unavailable', message: 'Gangguan sementara' } },
+        })
+      }
+    }
+    return route.fulfill({
+      json: {
+        items: [
+          query === null ? schedule : { ...schedule, id: 'fixture-kimia', subject: 'Kimia QA' },
+        ],
+        pagination: { total: 1, limit: 10, offset: 0 },
+      },
+    })
+  })
+
+  await loginAsAdmin(page)
+  await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+  await page.getByTestId('schedules-link').press('Enter')
+  await expect(page.getByRole('heading', { name: 'Praktikum lama' })).toBeVisible()
+  const search = page.getByRole('searchbox', { name: 'Cari jadwal' })
+  await search.fill('kimia')
+  await search.press('Enter')
+  await expect(page.getByRole('alert')).toContainText('Jadwal belum dapat dimuat')
+  await expect(page.getByRole('heading', { name: 'Praktikum lama' })).toHaveCount(0)
+  await expect(page.getByTestId('delete-schedule-fixture-original')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Muat ulang jadwal' }).press('Enter')
+  await expect(page.getByRole('heading', { name: 'Kimia QA' })).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(search).toHaveValue('kimia')
+  expect(submittedSearches).toEqual([submittedSearches[0], submittedSearches[0]])
+  expect(new URLSearchParams(submittedSearches[0]).get('search')).toBe('kimia')
+  expect(scheduleWrites).toEqual([])
+})
+
+test('schedule retries an incomplete active catalog and exposes option 101 on a phone', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const empty = { items: [], pagination: { limit: 100, offset: 0, total: 0 } }
+  const classOffsets: number[] = []
+  const labOffsets: number[] = []
+  let writes = 0
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: empty }))
+  await page.route('**/api/v1/schedules**', (route) => {
+    if (route.request().method() !== 'GET') writes += 1
+    if (new URL(route.request().url()).pathname.endsWith('/teachers')) {
+      return route.fulfill({ json: [{ id: 'teacher-qa', full_name: 'Guru Sintetis' }] })
+    }
+    return route.fulfill({ json: empty })
+  })
+
+  const fixture = (kind: string, offset: number) => ({
+    items: (offset ? [101] : Array.from({ length: 100 }, (_, index) => index + 1)).map((id) => ({
+      id: `${kind}-${id}`,
+      name: `${kind} ${id}`,
+      code: `QA-${id}`,
+    })),
+    pagination: { total: 101, limit: 100, offset },
+  })
+  await page.route('**/api/v1/classes?**', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    if (query.get('limit') !== '100' || query.get('is_active') !== 'true') {
+      return route.fulfill({ json: empty })
+    }
+    const offset = Number(query.get('offset'))
+    classOffsets.push(offset)
+    if (offset === 100 && classOffsets.filter((value) => value === 100).length === 1) {
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: 'fixture_unavailable', message: 'Halaman kedua belum tersedia' } },
+      })
+    }
+    return route.fulfill({ json: fixture('class', offset) })
+  })
+  await page.route('**/api/v1/laboratories?**', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    if (query.get('limit') !== '100' || query.get('is_active') !== 'true') {
+      return route.fulfill({ json: empty })
+    }
+    const offset = Number(query.get('offset'))
+    labOffsets.push(offset)
+    return route.fulfill({ json: fixture('lab', offset) })
+  })
+
+  await loginAsAdmin(page)
+  await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+  await page.getByTestId('schedules-link').press('Enter')
+  const add = page.getByRole('button', { name: 'Tambah Jadwal' })
+  await expect(page.getByRole('alert')).toContainText('Pilihan jadwal belum dapat dimuat')
+  await expect(add).toBeDisabled()
+  await page.getByRole('button', { name: 'Muat ulang pilihan' }).press('Enter')
+  await expect(add).toBeEnabled()
+  await add.press('Enter')
+  const drawer = page.getByRole('dialog', { name: 'Tambah Jadwal Praktikum' })
+  const kelas = drawer.getByLabel('Pilih Kelas Praktikum')
+  const lab = drawer.getByLabel('Pilihan Laboratorium')
+  await kelas.selectOption('class-101')
+  await lab.selectOption('lab-101')
+  await expect(kelas).toHaveValue('class-101')
+  await expect(lab).toHaveValue('lab-101')
+  expect(classOffsets).toEqual([0, 100, 0, 100])
+  expect(labOffsets.slice(-2)).toEqual([0, 100])
+  expect(writes).toBe(0)
+})

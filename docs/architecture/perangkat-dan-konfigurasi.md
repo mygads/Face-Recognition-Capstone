@@ -40,6 +40,7 @@ Freshness: `PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS` (default 60, clamp
 5–3600; `DEVICE_ONLINE_THRESHOLD_SECONDS` fallback lama). Status dihitung saat
 baca: Offline (nonaktif / belum check-in / heartbeat basi), Warning (heartbeat
 segar tapi kamera non-online), Online (aktif + segar + kamera online).
+Pengiriman ulang event presensi di antrean tidak memperbarui waktu heartbeat.
 Registry refresh tiap 15 detik dan membaca profile server aktif dari AI
 readiness; form hanya menawarkan profile yang didukung server. Single-PC
 AI_EDGE mengizinkan satu device kamera aktif; AI_CENTRAL mengizinkan STB

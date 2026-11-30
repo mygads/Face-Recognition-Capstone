@@ -356,36 +356,21 @@ def _build_live_update(
         )
     schedule = session.get(PracticumSchedule, active.practicum_schedule_id)
     school_class = session.get(SchoolClass, schedule.class_id) if schedule else None
-    total = (
-        session.scalar(
-            select(func.count())
-            .select_from(SessionStudent)
-            .where(SessionStudent.session_id == active.id)
-        )
-        or 0
+    # One statement gives the three counters a common database snapshot
+    # even if an attendance correction commits while this update is built.
+    roster_count = (
+        select(func.count())
+        .select_from(SessionStudent)
+        .where(SessionStudent.session_id == active.id)
+        .scalar_subquery()
     )
-    present = (
-        session.scalar(
-            select(func.count())
-            .select_from(AttendanceRecord)
-            .where(
-                AttendanceRecord.session_id == active.id,
-                AttendanceRecord.status == "present",
-            )
-        )
-        or 0
-    )
-    late = (
-        session.scalar(
-            select(func.count())
-            .select_from(AttendanceRecord)
-            .where(
-                AttendanceRecord.session_id == active.id,
-                AttendanceRecord.status == "late",
-            )
-        )
-        or 0
-    )
+    total, present, late = session.execute(
+        select(
+            roster_count,
+            func.count().filter(AttendanceRecord.status == "present"),
+            func.count().filter(AttendanceRecord.status == "late"),
+        ).where(AttendanceRecord.session_id == active.id)
+    ).one()
     spotlight: KioskSpotlight | None = None
     if device_id is None:
         latest = session.execute(
@@ -478,27 +463,27 @@ async def _live_event_generator(
     """Stream SSE: kirim snapshot ringan hanya saat berubah (hash).
 
     Push dalam proses: write path menaikkan versi via
-    ``display_notify.notify_display_changed`` sehingga generator
-    me-query ulang segera (< 100 ms, bukan tick berikutnya). Jaring
+    ``display_notify.notify_display_changed`` sehingga generator lab yang
+    terkait me-query ulang segera. Jaring
     pengaman: query ulang tiap ~10 bangun tanpa perubahan (mencakup
     worker/proses lain) + ping tiap 15 tick agar proksi tidak menutup
     koneksi idle.
     """
     from presensi_api.display_notify import (
         current_display_version,
-        wait_for_display_version,
+        wait_for_display_version_async,
     )
 
     last_digest = ""
     ticks = 0
-    last_seen_version = current_display_version()
+    last_seen_version = current_display_version(laboratory_id)
     last_query_at = 0.0
     while True:
         try:
             version_changed = False
             if ticks > 0:
-                new_version = await asyncio.to_thread(
-                    wait_for_display_version, last_seen_version, 1.0
+                new_version = await wait_for_display_version_async(
+                    last_seen_version, 1.0, laboratory_id
                 )
                 version_changed = new_version != last_seen_version
                 last_seen_version = new_version

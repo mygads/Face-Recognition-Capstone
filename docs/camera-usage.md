@@ -319,6 +319,9 @@ langsung di host saat perangkat perlu diubah.
 
 Ikuti [runbook pilot Windows](windows-lab-pilot.md) untuk memilih kamera fisik, posisi/cahaya, preview dan alur operator. Di PC uji, 640×480 mencapai sekitar 29,9 FPS dan 720p sekitar 9,8 FPS. p95 96,1 ms mengukur deteksi/align/embedding pada satu setup, bukan waktu pencatatan presensi. Ulangi pengukuran di PC lab sebelum mengganti preset.
 
+Lihat [audit antrean AI Edge](ai-edge-queue-audit.md) untuk perbandingan ukuran
+detektor, batas saat wajah tertutup, dan matriks uji zona satu orang.
+
 ## Kiosk realtime
 
 Untuk arsitektur kiosk (video lokal browser, push SSE, tanpa roster),

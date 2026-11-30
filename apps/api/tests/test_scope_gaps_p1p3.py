@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dtime
 from uuid import UUID
 
 import httpx
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -24,6 +24,7 @@ from presensi_api.api.security.dependencies import (
 )
 from presensi_api.api.security.passwords import hash_password
 from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
+from presensi_api.api.security.scope import teacher_class_ids
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceRecord,
@@ -281,6 +282,44 @@ def test_laboratory_detail_scoped_for_laboran(
     assert resp.status_code == 404, resp.text
 
 
+def test_teacher_assignment_rejects_reversed_period_and_accepts_one_day(
+    gap_database: sessionmaker[Session],
+) -> None:
+    with gap_database() as session:
+        class_id = session.scalars(select(SchoolClass.id)).one()
+    assignment = f"/api/v1/accounts/{TEACHER_ID}/teacher-assignments"
+    rejected = request(
+        "POST",
+        assignment,
+        {
+            "class_id": str(class_id),
+            "starts_on": "2026-11-29",
+            "ends_on": "2026-11-28",
+        },
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["error"]["code"] == "validation_error"
+    listing = request("GET", assignment)
+    assert listing.status_code == 200, listing.text
+    assert listing.json()["items"] == []
+
+    accepted = request(
+        "POST",
+        assignment,
+        {
+            "class_id": str(class_id),
+            "starts_on": "2026-11-29",
+            "ends_on": "2026-11-29",
+            "is_substitute": True,
+        },
+    )
+    assert accepted.status_code == 201, accepted.text
+    with gap_database() as session:
+        assert teacher_class_ids(session, TEACHER_ID, date(2026, 11, 28)) == set()
+        assert teacher_class_ids(session, TEACHER_ID, date(2026, 11, 29)) == {class_id}
+        assert teacher_class_ids(session, TEACHER_ID, date(2026, 11, 30)) == set()
+
+
 def _configure_delegated_schedule_class(
     gap_database: sessionmaker[Session], laboratory_id: str
 ) -> str:
@@ -479,3 +518,9 @@ def test_minutes_late_uses_occurred_at(gap_database: sessionmaker[Session]) -> N
     by_number = {entry["student_number"]: entry for entry in roster.json()}
     assert by_number["S-001"]["minutes_late"] == 10
     assert by_number["S-002"]["minutes_late"] is None
+    known = by_number["S-001"]
+    assert datetime.fromisoformat(known["recorded_at"]) - datetime.fromisoformat(
+        known["occurred_at"]
+    ) == timedelta(minutes=40)
+    assert by_number["S-002"]["occurred_at"] is None
+    assert by_number["S-002"]["recorded_at"] is not None

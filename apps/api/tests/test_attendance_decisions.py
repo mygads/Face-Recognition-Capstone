@@ -291,6 +291,45 @@ def test_event_on_closed_session_is_audited_without_attendance(
         assert db.scalar(select(AttendanceRecord)) is None
 
 
+@pytest.mark.parametrize("status", ["active", "manual_override"])
+@pytest.mark.parametrize(
+    "offset_us", [-1, 0], ids=["just-before-open", "exactly-at-open"]
+)
+def test_capture_must_not_predate_actual_session_opening(
+    attendance_database: tuple[sessionmaker[Session], dict[str, UUID]],
+    status: str,
+    offset_us: int,
+) -> None:
+    factory, ids = attendance_database
+    with factory.begin() as db:
+        attendance_session = db.get(AttendanceSession, ids["session"])
+        assert attendance_session is not None
+        attendance_session.status = status
+        captured_at = (
+            as_utc(attendance_session.opened_at) + timedelta(microseconds=offset_us)
+        ).astimezone(ZoneInfo("Asia/Jakarta"))
+
+    payload = event_body(ids, occurred_at=captured_at)
+    response = post_event(payload)
+    assert response.status_code == 200, response.text
+    decision = response.json()
+    replay = post_event(payload)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == {**decision, "replayed": True}
+
+    with factory() as db:
+        assert len(db.scalars(select(RecognitionEvent)).all()) == 1
+        record = db.scalar(select(AttendanceRecord))
+        if offset_us < 0:
+            assert decision["reason"] == "session_inactive"
+            assert decision["decision"] == "no_attendance"
+            assert record is None
+        else:
+            assert decision["decision"] == "attendance_recorded"
+            assert record is not None
+            assert record.status == "present"
+
+
 def test_present_event_persists_evidence_and_final_attendance(
     attendance_database: tuple[sessionmaker[Session], dict[str, UUID]],
 ) -> None:
@@ -321,6 +360,41 @@ def test_present_event_persists_evidence_and_final_attendance(
         assert attendance_decision["status"] == "present"
         assert record.recognition_event_id == recognition.id
         assert record.source == "face_recognition"
+
+
+@pytest.mark.parametrize(
+    ("automatic", "minutes_after_start", "expected_status"),
+    [
+        (False, -1, "present"),
+        (False, 0, "present"),
+        (False, 1, "late"),
+        (True, -1, "present"),
+        (True, 15, "present"),
+        (True, 16, "late"),
+    ],
+)
+def test_early_open_grace_anchor_depends_on_session_origin(
+    attendance_database: tuple[sessionmaker[Session], dict[str, UUID]],
+    automatic: bool,
+    minutes_after_start: int,
+    expected_status: str,
+) -> None:
+    factory, ids = attendance_database
+    scheduled = frozen_now_utc() - timedelta(hours=1)
+    local_scheduled = scheduled.astimezone(ZoneInfo("Asia/Jakarta"))
+    with factory.begin() as db:
+        schedule = db.get(PracticumSchedule, ids["schedule"])
+        attendance_session = db.get(AttendanceSession, ids["session"])
+        assert schedule is not None and attendance_session is not None
+        schedule.start_time = local_scheduled.time()
+        attendance_session.opened_at = scheduled - timedelta(minutes=15)
+        attendance_session.opened_by_user_id = None if automatic else ids["teacher"]
+
+    occurrence = scheduled + timedelta(minutes=minutes_after_start)
+    response = post_event(event_body(ids, occurred_at=occurrence))
+
+    assert response.status_code == 200
+    assert response.json()["attendance"]["status"] == expected_status
 
 
 def test_event_after_grace_period_is_late(

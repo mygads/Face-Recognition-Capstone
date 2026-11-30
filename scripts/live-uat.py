@@ -27,11 +27,10 @@ import httpx
 
 API = os.environ.get("API_BASE", "http://127.0.0.1:8017")
 ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL", "admin@local.test")
-JKT = ZoneInfo(os.environ.get("TZ_NAME", "Asia/Jakarta"))
-now_jkt = datetime.now(JKT)
-today = now_jkt.date().isoformat()
-SUFFIX = now_jkt.strftime("%H%M%S")
-weekday = now_jkt.weekday()  # Mon=0..Sun=6, sama dgn session_can_open_today
+TZ_NAME = os.environ.get("TZ_NAME", "Asia/Jakarta")
+UAT_TIMEZONE = ZoneInfo(TZ_NAME)
+now_local = datetime.now(UAT_TIMEZONE)
+SUFFIX = now_local.strftime("%H%M%S")
 
 passed: list[str] = []
 
@@ -164,6 +163,7 @@ r = c.post(
     json={"class_id": cls["id"], "laboratory_id": lab["id"]},
 )
 check("hubungkan kelas dan laboratorium", r.status_code == 201, r.status_code)
+schedule_date = datetime.now(UAT_TIMEZONE).date()
 r = c.post(
     "/api/v1/schedules",
     headers=A,
@@ -172,11 +172,11 @@ r = c.post(
         "laboratory_id": lab["id"],
         "teacher_user_id": teacher["id"],
         "subject": "Praktikum UAT",
-        "weekday": weekday,
+        "weekday": schedule_date.weekday(),
         "start_time": "00:00:00",
         "end_time": "23:59:00",
-        "timezone_name": "Asia/Jakarta",
-        "effective_from": today,
+        "timezone_name": TZ_NAME,
+        "effective_from": schedule_date.isoformat(),
     },
 )
 check("buat jadwal", r.status_code in (200, 201), r.text[:200])
@@ -230,7 +230,7 @@ event = {
     "margin": 0.21,
     "liveness_passed": None,
     "liveness_score": None,
-    "occurred_at": datetime.now(JKT).isoformat(),
+    "occurred_at": datetime.now(UAT_TIMEZONE).isoformat(),
     "model_name": "opencv-zoo-sface",
     "model_version": "uat-live-1",
 }

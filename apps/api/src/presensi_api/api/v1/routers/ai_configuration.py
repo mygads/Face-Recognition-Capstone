@@ -89,8 +89,10 @@ def _device_configuration(
     )
 
 
-def _device(session: Session, device_id: UUID) -> Device:
-    device = session.get(Device, device_id)
+def _device(session: Session, device_id: UUID, *, for_update: bool = False) -> Device:
+    device = session.get(
+        Device, device_id, with_for_update=for_update, populate_existing=for_update
+    )
     if device is None or not device.is_active:
         raise ApiProblem(404, "not_found", "Perangkat tidak ditemukan atau nonaktif.")
     return device
@@ -185,7 +187,7 @@ def put_edge_settings(
     session: DbSession,
     actor: ManageSettings,
 ) -> DeviceConfigurationResponse:
-    device = _device(session, device_id)
+    device = _device(session, device_id, for_update=True)
     if device.deployment_profile != "AI_EDGE":
         raise ApiProblem(
             409, "deployment_profile_mismatch", "Perangkat ini bukan AI_EDGE."
@@ -213,7 +215,7 @@ def put_gateway_settings(
     session: DbSession,
     actor: ManageSettings,
 ) -> DeviceConfigurationResponse:
-    device = _device(session, device_id)
+    device = _device(session, device_id, for_update=True)
     if device.deployment_profile != "STB_GATEWAY":
         raise ApiProblem(
             409, "deployment_profile_mismatch", "Perangkat ini bukan STB_GATEWAY."
@@ -259,6 +261,9 @@ def report_device_runtime_configuration(
     device = _device(session, device_id)
     if principal.device.id != device.id:
         raise ApiProblem(403, "device_id_mismatch", "Credential perangkat tidak cocok.")
+    # Serialize with settings publication and other acknowledgements. The
+    # authenticated device may be cached in the session; refresh it under lock.
+    device = _device(session, device_id, for_update=True)
     desired_revision, _, _ = configuration_values(session, device_scope_key(device.id))
     if request.revision > desired_revision:
         raise ApiProblem(
@@ -267,10 +272,13 @@ def report_device_runtime_configuration(
             "Versi konfigurasi belum diterbitkan.",
         )
     if request.revision < desired_revision:
-        if request.status == "applied":
+        # A delayed report can advance the last successful revision, but only
+        # the desired revision can change its pending/applied/error outcome.
+        if (
+            request.status == "applied"
+            and request.revision > device.config_applied_revision
+        ):
             device.config_applied_revision = request.revision
-        device.config_apply_status = "pending"
-        device.config_error_code = None
     elif request.status == "applied":
         device.config_applied_revision = request.revision
         device.config_apply_status = "applied"
@@ -279,9 +287,9 @@ def report_device_runtime_configuration(
     else:
         device.config_apply_status = "error"
         device.config_error_code = request.error_code
+    result = _device_configuration(session, device)
     session.commit()
-    session.refresh(device)
-    return _device_configuration(session, device)
+    return result
 
 
 @router.get(

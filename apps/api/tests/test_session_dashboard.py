@@ -1,20 +1,27 @@
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 from collections.abc import Generator
 from datetime import UTC, datetime, time, timedelta
-from uuid import UUID
+from typing import cast
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import WebSocket
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 from starlette.websockets import WebSocketDisconnect
 
 from presensi_api.api.security.config import AuthSettings
 from presensi_api.api.security.dependencies import get_current_user, issue_access_token
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
+from presensi_api.api.v1.routers.session_dashboard import stream_session_updates
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceRecord,
@@ -37,20 +44,33 @@ from presensi_api.main import app
 @pytest.fixture
 def dashboard_database(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> Generator[tuple[sessionmaker[Session], dict[str, UUID]], None, None]:
     monkeypatch.setenv("JWT_SECRET", "session-dashboard-test-secret-000000")
     monkeypatch.setenv("SESSION_DASHBOARD_POLL_SECONDS", "0.25")
+    monkeypatch.setenv("PRESENSI_RETENTION_SWEEP_HOURS", "0")
     monkeypatch.setattr("presensi_api.main._run_session_auto_close_sweep", lambda: None)
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    event.listen(
-        engine,
-        "connect",
-        lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"),
-    )
+    namespace_engine = None
+    schema = f"staged_dashboard_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        event.listen(
+            engine,
+            "connect",
+            lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"),
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -165,9 +185,15 @@ def dashboard_database(
             "absent_student": students[2].id,
         }
 
-    yield factory, ids
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield factory, ids
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def access_token(
@@ -181,6 +207,49 @@ def access_token(
         now=now,
     )
     return token
+
+
+def test_websocket_releases_database_before_waiting_on_snapshot_transport(
+    dashboard_database: tuple[sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    factory, ids = dashboard_database
+
+    async def scenario() -> None:
+        send_entered = asyncio.Event()
+        allow_send = asyncio.Event()
+        transmitted: list[str] = []
+
+        class SlowTransport:
+            async def accept(self) -> None:
+                pass
+
+            async def receive_json(self) -> dict[str, str]:
+                return {"type": "authenticate", "access_token": access_token()}
+
+            async def send_json(self, body: dict[str, object]) -> None:
+                send_entered.set()
+                await allow_send.wait()
+                transmitted.append(json.dumps(body))
+
+            async def receive_text(self) -> str:
+                raise WebSocketDisconnect()
+
+        with factory() as db:
+            socket = cast(WebSocket, SlowTransport())
+            task = asyncio.create_task(
+                stream_session_updates(socket, ids["session"], db)
+            )
+            try:
+                await asyncio.wait_for(send_entered.wait(), 2)
+                assert not db.in_transaction()
+            finally:
+                allow_send.set()
+                await asyncio.wait_for(task, 2)
+            frame = json.loads(transmitted[0])
+            assert frame["type"] == "snapshot"
+            assert frame["data"]["summary"]["total_roster"] == 3
+
+    asyncio.run(scenario())
 
 
 def test_websocket_sends_safe_snapshot_and_updates_attendance_live(
@@ -420,3 +489,75 @@ def test_closed_session_counts_unrecorded_roster_as_absent(
         "absent": 2,
         "not_present": 0,
     }
+
+
+@pytest.mark.parametrize("dashboard_database", ["postgresql"], indirect=True)
+def test_dashboard_keeps_original_recognition_status_after_manual_correction(
+    dashboard_database: tuple[sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    factory, ids = dashboard_database
+    now = datetime.now(UTC)
+    with factory.begin() as db:
+        session = db.get(AttendanceSession, ids["session"])
+        assert session is not None
+        session.opened_at = now - timedelta(minutes=2)
+        schedule = db.get(PracticumSchedule, session.practicum_schedule_id)
+        assert schedule is not None
+        schedule.timezone_name = (
+            "UTC" if time(0, 5) <= now.time() <= time(23, 50) else "Asia/Jakarta"
+        )
+    student = str(ids["late_student"])
+    path = f"/api/v1/sessions/{ids['session']}"
+    payload = {
+        "event_id": str(uuid4()),
+        "device_id": str(ids["device"]),
+        "session_id": str(ids["session"]),
+        "student_id": student,
+        "outcome": "matched",
+        "confidence": "0.95",
+        "liveness_passed": True,
+        "occurred_at": now.isoformat(),
+        "model_name": "synthetic-model",
+        "model_version": "test-1",
+    }
+    recognize_path = "/api/v1/attendance/recognition-events"
+    with TestClient(app) as client:
+        matched = client.post(recognize_path, json=payload)
+        assert matched.status_code == 200, matched.text
+        scan = matched.json()
+        assert scan["attendance"]["status"] == "present"
+        duplicate = client.post(
+            recognize_path, json={**payload, "event_id": str(uuid4())}
+        )
+        assert duplicate.status_code == 200, duplicate.text
+        skipped = duplicate.json()
+        assert skipped["reason"] == "attendance_already_recorded"
+
+        closed = client.post(f"{path}/close")
+        assert closed.status_code == 200, closed.text
+        corrected = client.post(
+            f"/api/v1/attendance/sessions/{ids['session']}/manual-marks",
+            json={
+                "student_id": student,
+                "status": "excused",
+                "note": "Koreksi setelah daftar hadir diverifikasi.",
+            },
+        )
+        assert corrected.status_code == 201, corrected.text
+        final_record = corrected.json()["record"]
+        assert final_record["recognition_event_id"] is None
+        snapshot = client.get(f"{path}/dashboard")
+        assert snapshot.status_code == 200, snapshot.text
+
+    summary = snapshot.json()["summary"]
+    assert summary["present"] == summary["excused"] == summary["absent"] == 1
+    by_id = {row["id"]: row for row in snapshot.json()["recent_activity"]}
+    original_activity = by_id[scan["recognition_event_id"]]
+    assert original_activity["kind"] == "recognition"
+    assert original_activity["attendance_status"] == "present"
+    skipped_activity = by_id[skipped["recognition_event_id"]]
+    assert skipped_activity["decision_reason"] == "attendance_already_recorded"
+    assert skipped_activity["attendance_status"] is None
+    correction_activity = by_id[final_record["id"]]
+    assert correction_activity["kind"] == "attendance"
+    assert correction_activity["attendance_status"] == "excused"

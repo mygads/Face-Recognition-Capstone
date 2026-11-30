@@ -5,6 +5,7 @@ import threading
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -646,6 +647,74 @@ def test_gateway_outbox_retries_after_core_api_reconnect(tmp_path: Path) -> None
     assert len(api.delivered) == 1
     assert outbox.counts() == (0, 0)
     outbox.close()
+
+
+def test_gateway_persists_retry_after_and_does_not_skip_fifo_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = gateway_config(tmp_path)
+    response_deadline = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=23)
+    calls: list[str] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/recognition-events"):
+            calls.append(request.url.path)
+            return httpx.Response(
+                503,
+                headers={
+                    "Retry-After": format_datetime(response_deadline, usegmt=True)
+                },
+            )
+        return httpx.Response(200, json={})
+
+    decision = CentralDecision(
+        session_id=SESSION_ID,
+        track_id="synthetic-camera",
+        outcome="matched",
+        student_id=STUDENT_ID,
+        confidence=0.9,
+        margin=0.5,
+        reason_code=None,
+        liveness_score=None,
+        model_name="opencv-zoo-sface",
+        model_version="central-v1",
+    )
+    outbox = EventOutbox(tmp_path / "gateway-retry-after.sqlite3", max_pending=10)
+    try:
+        first = outbox.enqueue(
+            _event_payload(decision, device_id=DEVICE_ID, occurred_at=datetime.now(UTC))
+        )
+        second = outbox.enqueue(
+            _event_payload(decision, device_id=DEVICE_ID, occurred_at=datetime.now(UTC))
+        )
+        assert first != second
+        with httpx.Client(
+            base_url=config.api.base_url,
+            transport=httpx.MockTransport(serve),
+        ) as http:
+            core = CoreApiClient(
+                config.api, DEVICE_ID, lambda: "fixture-token", client=http
+            )
+            service = StbGatewayService(
+                config,
+                object(),  # type: ignore[arg-type]
+                core,
+                object(),  # type: ignore[arg-type]
+                outbox,
+                object(),  # type: ignore[arg-type]
+            )
+            monkeypatch.setattr(service.stop_event, "wait", lambda _: service.stop())
+            service._sync_worker()
+
+        assert len(calls) == 1
+        assert outbox.counts() == (2, 0)
+        assert not outbox.due(now=response_deadline - timedelta(seconds=1))
+        assert [
+            queued.event_id
+            for queued in outbox.due(now=response_deadline + timedelta(seconds=1))
+        ] == [first, second]
+    finally:
+        outbox.close()
 
 
 def test_gateway_discovers_session_and_caps_offline_use(tmp_path: Path) -> None:

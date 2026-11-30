@@ -1,3 +1,4 @@
+import re
 from datetime import UTC, datetime, time, timedelta
 from io import BytesIO, StringIO
 from typing import Annotated, Any, Literal, cast
@@ -7,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Response
 from openpyxl import Workbook
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import and_, case, func, select, true
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
@@ -52,6 +53,7 @@ from presensi_api.runtime_configuration import (
     at_risk_policy,
     save_configuration,
 )
+from presensi_api.session_lifecycle import elapsed_attendance_minutes
 
 router = APIRouter(prefix="/reports", tags=["reports"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -71,6 +73,16 @@ AtRiskPolicyManager = Annotated[
     AuthenticatedUser, Depends(require_permissions(Permission.MANAGE_SETTINGS))
 ]
 MAX_EXPORT_ROWS = 50_000
+_INVALID_XLSX_TEXT = re.compile(
+    r"[\x00-\x08\x0b-\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
+)
+
+_REPORT_ROW_ORDER = (
+    AttendanceSession.opened_at.desc(),
+    AttendanceSession.id.desc(),
+    SessionStudent.student_number_snapshot,
+    SessionStudent.student_id,
+)
 
 EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("session_opened_at", "Waktu sesi"),
@@ -89,6 +101,8 @@ EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("student_id", "ID siswa"),
     ("attendance_record_id", "ID record presensi"),
     ("note", "Catatan"),
+    ("occurred_at", "Waktu datang"),
+    ("minutes_late", "Terlambat (menit)"),
 )
 
 
@@ -161,6 +175,16 @@ def _statement(
             AttendanceSession.opened_at < end_at,
         )
     )
+    if query.opened_through is not None:
+        statement = statement.where(
+            AttendanceSession.opened_at <= query.opened_through.astimezone(UTC)
+        )
+    if query.closed_through is not None:
+        statement = statement.where(
+            AttendanceSession.status == "closed",
+            func.coalesce(AttendanceSession.closed_at, AttendanceSession.opened_at)
+            <= query.closed_through.astimezone(UTC),
+        )
     if query.student_id is not None:
         statement = statement.where(SessionStudent.student_id == query.student_id)
     if query.student_number is not None:
@@ -210,31 +234,40 @@ def _as_utc(value: datetime | None) -> datetime | None:
 
 def _report_row(row: Row[Any]) -> AttendanceReportRow:
     data = dict(row._mapping)
+    data.pop("_report_total", None)
     data["session_opened_at"] = _as_utc(data["session_opened_at"])
     data["occurred_at"] = _as_utc(data.get("occurred_at"))
     data["recorded_at"] = _as_utc(data["recorded_at"])
     data["status"] = cast(ReportStatus, data["status"])
+    if data["status"] == "late":
+        data["minutes_late"] = elapsed_attendance_minutes(
+            data["session_opened_at"], data["occurred_at"]
+        )
     return AttendanceReportRow.model_validate(data)
 
 
-def _query_rows(
+def _query_export_rows(
     db: Session,
     query: AttendanceReportQuery,
     principal: AuthenticatedUser,
     *,
-    page: bool,
-    limit: int | None = None,
+    export_cap: int,
 ) -> list[AttendanceReportRow]:
-    statement = _statement(query, principal, db).order_by(
-        AttendanceSession.opened_at.desc(),
-        AttendanceSession.id.desc(),
-        SessionStudent.student_number_snapshot,
+    statement = (
+        _statement(query, principal, db)
+        .order_by(*_REPORT_ROW_ORDER)
+        .limit(export_cap + 1)
     )
-    if page:
-        statement = statement.limit(query.limit).offset(query.offset)
-    elif limit is not None:
-        statement = statement.limit(limit)
-    return [_report_row(row) for row in db.execute(statement).all()]
+    rows = db.execute(statement).all()
+    # Reject from the capped SQL results before validating or allocating
+    # one report model per row. Do not run a separate COUNT for exports.
+    if len(rows) > export_cap:
+        raise ApiProblem(
+            413,
+            "report_export_too_large",
+            f"Export dibatasi maksimal {export_cap:,} baris. Tambahkan filter.",
+        )
+    return [_report_row(row) for row in rows]
 
 
 @router.get(
@@ -347,7 +380,6 @@ def _at_risk_statement(
             AttendanceSession.opened_at.label("opened_at"),
             AttendanceSession.closed_at.label("closed_at"),
             AttendanceRecord.status.label("record_status"),
-            AttendanceRecord.recorded_at.label("recorded_at"),
         )
         .select_from(SessionStudent)
         .join(
@@ -403,7 +435,9 @@ def _at_risk_statement(
     return cast(Select[Any], statement)
 
 
-def _aggregate_at_risk_rows(rows: list[Row[Any]]) -> list[dict[str, Any]]:
+def _aggregate_at_risk_rows(
+    rows: list[Row[Any]], *, closed_through: datetime
+) -> list[dict[str, Any]]:
     buckets: dict[UUID, dict[str, Any]] = {}
     for row in rows:
         mapping = row._mapping
@@ -415,7 +449,7 @@ def _aggregate_at_risk_rows(rows: list[Row[Any]]) -> list[dict[str, Any]]:
                 "student_number": mapping["student_number"],
                 "full_name": mapping["full_name"],
                 "class_name": mapping["class_name"],
-                "latest_opened_at": None,
+                "latest_roster_key": None,
                 "total_sessions": 0,
                 "absent_count": 0,
                 "late_count": 0,
@@ -425,25 +459,25 @@ def _aggregate_at_risk_rows(rows: list[Row[Any]]) -> list[dict[str, Any]]:
         bucket["total_sessions"] += 1
         opened_at = _as_utc(cast(datetime, mapping["opened_at"]))
         assert opened_at is not None
-        if bucket["latest_opened_at"] is None or opened_at > bucket["latest_opened_at"]:
-            bucket["latest_opened_at"] = opened_at
+        roster_key = (opened_at, cast(UUID, mapping["session_id"]))
+        if (
+            bucket["latest_roster_key"] is None
+            or roster_key > bucket["latest_roster_key"]
+        ):
+            bucket["latest_roster_key"] = roster_key
+            bucket["student_number"] = mapping["student_number"]
+            bucket["full_name"] = mapping["full_name"]
             bucket["class_name"] = mapping["class_name"]
         record_status = mapping["record_status"]
-        session_status = mapping["session_status"]
         absent_at: datetime | None = None
-        if record_status == "absent":
-            absent_at = (
-                _as_utc(cast(datetime | None, mapping["recorded_at"]))
-                or _as_utc(cast(datetime | None, mapping["closed_at"]))
-                or opened_at
-            )
-        elif record_status is None and session_status == "closed":
-            # A closed session without a record means the student never
-            # checked in. Open sessions (not_recorded) never count as absent
-            # so a running session cannot flag its students.
-            absent_at = (
-                _as_utc(cast(datetime | None, mapping["closed_at"])) or opened_at
-            )
+        final_at = _as_utc(cast(datetime | None, mapping["closed_at"])) or opened_at
+        # Ignore sessions closed after the watchlist's timestamp, even if
+        # they have already closed by the time the report SELECT runs.
+        finalized = mapping["session_status"] == "closed" and final_at <= closed_through
+        if finalized and record_status in (None, "absent"):
+            # Both explicit and implicit absences belong to the finalized
+            # session, not to the time someone later wrote a correction.
+            absent_at = final_at
         elif record_status == "late":
             bucket["late_count"] += 1
         if absent_at is not None:
@@ -489,7 +523,9 @@ def list_at_risk_students(
     )
     start, end = _at_risk_window(effective_window, query.timezone_name)
     statement = _at_risk_statement(query, principal, start, end, db)
-    buckets = _aggregate_at_risk_rows(list(db.execute(statement).all()))
+    buckets = _aggregate_at_risk_rows(
+        list(db.execute(statement).all()), closed_through=end
+    )
     flagged: list[AtRiskStudentRow] = []
     for bucket in buckets:
         total = bucket["total_sessions"]
@@ -516,7 +552,14 @@ def list_at_risk_students(
                 reasons=reasons,
             )
         )
-    flagged.sort(key=lambda item: (-item.absence_pct, -item.late_count, item.full_name))
+    flagged.sort(
+        key=lambda item: (
+            -item.absence_pct,
+            -item.late_count,
+            item.full_name,
+            item.student_id,
+        )
+    )
     total_flagged = len(flagged)
     page_items = flagged[query.offset : query.offset + query.limit]
     return AtRiskPage(
@@ -528,7 +571,7 @@ def list_at_risk_students(
         effective_absence_pct_threshold=effective_absence,
         effective_late_count_threshold=effective_late,
         policy_revision=revision,
-        generated_at=datetime.now(UTC),
+        generated_at=end,
     )
 
 
@@ -544,29 +587,37 @@ def list_attendance_report_records(
     db: DbSession,
 ) -> AttendanceReportPage:
     statement = _statement(query, principal, db)
-    total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
-    rows = _query_rows(db, query, principal, page=True)
+    totals = (
+        select(func.count().label("_report_total"))
+        .select_from(statement.subquery())
+        .subquery()
+    )
+    page = (
+        statement.order_by(*_REPORT_ROW_ORDER)
+        .limit(query.limit)
+        .offset(query.offset)
+        .subquery()
+    )
+    # Use one statement snapshot for count and rows. A concurrent correction
+    # must not change the filtered page after its total was read. The left
+    # join also returns the total for an empty/out-of-range page.
+    rows = db.execute(
+        select(page, totals.c._report_total)
+        .select_from(totals.outerjoin(page, true()))
+        .order_by(
+            page.c.session_opened_at.desc(),
+            page.c.session_id.desc(),
+            page.c.student_number,
+            page.c.student_id,
+        )
+    ).all()
+    total = rows[0]._mapping["_report_total"]
     return AttendanceReportPage(
-        items=rows,
+        items=[
+            _report_row(row) for row in rows if row._mapping["session_id"] is not None
+        ],
         pagination=Pagination(total=total, limit=query.limit, offset=query.offset),
     )
-
-
-def _export_rows(
-    db: Session, query: AttendanceReportQuery, principal: AuthenticatedUser
-) -> list[AttendanceReportRow]:
-    # Probe with a single capped query instead of a full COUNT(*) plus a full
-    # SELECT: for ranges far above the cap the database stops after
-    # MAX_EXPORT_ROWS + 1 rows instead of scanning everything twice. The 413
-    # boundary is unchanged (more than MAX_EXPORT_ROWS rows still rejected).
-    rows = _query_rows(db, query, principal, page=False, limit=MAX_EXPORT_ROWS + 1)
-    if len(rows) > MAX_EXPORT_ROWS:
-        raise ApiProblem(
-            413,
-            "report_export_too_large",
-            f"Export dibatasi maksimal {MAX_EXPORT_ROWS:,} baris. Tambahkan filter.",
-        )
-    return rows
 
 
 def _spreadsheet_value(value: object) -> str | int | float | None:
@@ -574,9 +625,18 @@ def _spreadsheet_value(value: object) -> str | int | float | None:
         return None
     if isinstance(value, datetime):
         return value.isoformat()
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
     if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return str(value)
+
+
+def _xlsx_value(value: object) -> str | int | float | None:
+    cell = _spreadsheet_value(value)
+    # A note copied from a paginated document can contain a form feed.
+    # XML 1.0 cannot represent it. Keep the row and valid text intact.
+    return _INVALID_XLSX_TEXT.sub("\ufffd", cell) if isinstance(cell, str) else cell
 
 
 @router.get(
@@ -601,7 +661,7 @@ def export_attendance_report(
     principal: ReportExporter,
     db: DbSession,
 ) -> Response:
-    rows = _export_rows(db, query, principal)
+    rows = _query_export_rows(db, query, principal, export_cap=MAX_EXPORT_ROWS)
     filename = f"attendance-{query.starts_on}-{query.ends_on}.{query.format}"
     disposition = f"attachment; filename*=UTF-8''{quote(filename)}"
     if query.format == "csv":
@@ -626,7 +686,7 @@ def export_attendance_report(
     sheet.append([label for _, label in EXPORT_COLUMNS])
     for row in rows:
         values = row.model_dump()
-        sheet.append([_spreadsheet_value(values[key]) for key, _ in EXPORT_COLUMNS])
+        sheet.append([_xlsx_value(values[key]) for key, _ in EXPORT_COLUMNS])
     output = BytesIO()
     workbook.save(output)
     return Response(
@@ -740,30 +800,36 @@ def update_ews_follow_up(
     principal: EwsFollower,
     db: DbSession,
 ) -> EwsFollowUpResponse:
-    from datetime import UTC as _UTC
-
     row = db.get(EwsFollowUp, follow_up_id)
     if row is None or row.student_id != student_id:
         raise ApiProblem(404, "follow_up_not_found", "Catatan tidak ditemukan.")
     from presensi_api.api.security.scope import ensure_student_read as _esr3
 
     _esr3(db, principal, student_id)
-    row.status = request.status
-    row.resolved_at = datetime.now(_UTC) if request.status == "done" else None
-    db.add(
-        AuditLog(
-            action="ews.follow_up_updated",
-            actor_user_id=principal.id,
-            entity_type="ews_follow_up",
-            entity_id=row.id,
-            after_state={"status": request.status},
-        )
+    # Capture the latest status under lock after the normal scope check.
+    # Retrying the same transition must not rewrite resolved_at or its audit.
+    row = db.get(
+        EwsFollowUp, follow_up_id, with_for_update=True, populate_existing=True
     )
-    db.commit()
-    db.refresh(row)
+    if row is None or row.student_id != student_id:
+        raise ApiProblem(404, "follow_up_not_found", "Catatan tidak ditemukan.")
+    if row.status != request.status:
+        previous = row.status
+        row.status = request.status
+        row.resolved_at = datetime.now(UTC) if request.status == "done" else None
+        db.add(
+            AuditLog(
+                action="ews.follow_up_updated",
+                actor_user_id=principal.id,
+                entity_type="ews_follow_up",
+                entity_id=row.id,
+                before_state={"status": previous},
+                after_state={"status": request.status},
+            )
+        )
     author = db.get(User, row.author_user_id)
     created = row.created_at
-    return EwsFollowUpResponse(
+    response = EwsFollowUpResponse(
         id=row.id,
         student_id=row.student_id,
         author_user_id=row.author_user_id,
@@ -774,3 +840,5 @@ def update_ews_follow_up(
         if created.tzinfo is not None
         else created.replace(tzinfo=UTC),
     )
+    db.commit()
+    return response

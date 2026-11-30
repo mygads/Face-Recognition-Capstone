@@ -10,14 +10,15 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Generator
-from typing import Any
+from datetime import UTC, datetime, tzinfo
+from typing import Any, Self
 from uuid import UUID
 
 import httpx
 import pytest
 from fastapi import Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -237,11 +238,11 @@ def test_snapshot_digest_ignores_server_time() -> None:
 
 
 def _seed_kiosk_spotlight_scenario(
-    factory: sessionmaker[Session],
+    factory: sessionmaker[Session], *, now: datetime | None = None
 ) -> tuple[Laboratory, list[Device]]:
     """Satu lab, dua perangkat, satu sesi aktif, record campur manual/kamera."""
-    from datetime import UTC, datetime, timedelta
     from datetime import time as dtime
+    from datetime import timedelta
     from uuid import uuid4
 
     from presensi_api.db.models import (
@@ -287,13 +288,12 @@ def _seed_kiosk_spotlight_scenario(
         from zoneinfo import ZoneInfo
 
         _tz = ZoneInfo("Asia/Jakarta")
-        _local_today = datetime.now(UTC).astimezone(_tz).date()
+        fixture_now = now or datetime.now(UTC)
+        _local_today = fixture_now.astimezone(_tz).date()
         _day_start_utc = datetime.combine(
             _local_today, dtime(0, 0), tzinfo=_tz
         ).astimezone(UTC)
-        _opened_candidate = datetime.now(UTC).replace(microsecond=0) - timedelta(
-            minutes=30
-        )
+        _opened_candidate = fixture_now.replace(microsecond=0) - timedelta(minutes=30)
         opened_at = max(_opened_candidate, _day_start_utc + timedelta(minutes=1))
         sched = PracticumSchedule(
             class_id=cls.id,
@@ -415,6 +415,61 @@ def test_kiosk_spotlight_only_own_device_scan(
         assert only_a.present_count == 3
         assert only_b.present_count == 3
         assert only_a.grace_period_minutes == 20
+
+
+def test_active_kiosk_counts_use_one_snapshot(
+    stream_database: sessionmaker[Session],
+) -> None:
+    from presensi_api.db.models import AttendanceRecord, SessionStudent, Student
+
+    lab, devices = _seed_kiosk_spotlight_scenario(stream_database)
+    with stream_database.begin() as session:
+        manual = session.scalars(
+            select(AttendanceRecord).where(AttendanceRecord.source == "manual")
+        ).one()
+        manual.status = "late"
+        waiting = Student(student_number="K-W", full_name="Waiting W")
+        session.add(waiting)
+        session.flush()
+        session.add(
+            SessionStudent(
+                session_id=manual.session_id,
+                student_id=waiting.id,
+                student_number_snapshot=waiting.student_number,
+                full_name_snapshot=waiting.full_name,
+            )
+        )
+    with stream_database() as session:
+        lab_db = session.get(Laboratory, lab.id)
+        assert lab_db is not None
+        counts: list[str] = []
+        connection = session.connection()
+
+        def count_statements(
+            _conn: Any, _cursor: Any, statement: str, *_args: Any
+        ) -> None:
+            normalized = statement.lower()
+            if "count(" in normalized and (
+                "session_students" in normalized or "attendance_records" in normalized
+            ):
+                counts.append(statement)
+
+        event.listen(connection, "before_cursor_execute", count_statements)
+        try:
+            update = display_module._build_live_update(
+                lab_db, session, device_id=devices[0].id
+            )
+        finally:
+            event.remove(connection, "before_cursor_execute", count_statements)
+        assert update.total_roster == 4
+        assert (update.present_count, update.late_count, update.waiting_count) == (
+            2,
+            1,
+            1,
+        )
+        assert update.spotlight is not None
+        assert update.spotlight.full_name == "Kamera A"
+        assert len(counts) == 1
 
 
 def test_lab_spotlight_keeps_manual_with_source_and_grace(
@@ -599,17 +654,16 @@ def test_notify_wakes_generator_without_waiting_safety_tick(
 
 
 def test_two_lab_streams_are_isolated(
-    stream_database: sessionmaker[Session],
+    stream_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Isolasi 2-lab: ubah lab A membangunkan kedua generator (versi global),
-    tetapi hanya A yang emit snapshot baru; B tetap diam (digest tak berubah).
+    """A valid PostgreSQL notification for lab A must not rebuild lab B.
 
     Catatan: pembatalan `__anext__` diserap generator (except CancelledError
     -> break), jadi ketiadaan event B tidak boleh diassert via
     `wait_for(..., TimeoutError)`. Sebagai gantinya B dikoleksi task latar
     dan hitungannya dibandingkan sebelum/sesudah jeda.
     """
-    from presensi_api.display_notify import notify_display_changed
+    from presensi_api.display_notify import handle_pg_notification
 
     with stream_database.begin() as session:
         lab_b = Laboratory(
@@ -631,6 +685,17 @@ def test_two_lab_streams_are_isolated(
         lab_a = session.query(Laboratory).filter_by(code="LAB-SSE").one()
         lab_b = session.query(Laboratory).filter_by(code="LAB-SSE-B").one()
         lab_a_id, lab_b_id = lab_a.id, lab_b.id
+
+    builds: list[UUID] = []
+    original_update = display_module._build_live_update
+
+    def track_snapshot(
+        lab: Laboratory, db: Session, *, device_id: UUID | None = None
+    ) -> Any:
+        builds.append(lab.id)
+        return original_update(lab, db, device_id=device_id)
+
+    monkeypatch.setattr(display_module, "_build_live_update", track_snapshot)
 
     def parse_event(raw: str) -> tuple[str, dict[str, Any] | None] | None:
         for block in raw.split("\n\n"):
@@ -685,16 +750,18 @@ def test_two_lab_streams_are_isolated(
                 assert target is not None
                 target.name = "Lab SSE A Renamed"
                 inner.commit()
-            notify_display_changed()
+            handle_pg_notification(str(lab_a_id))
             kind_a2, snap_a2 = await asyncio.wait_for(next_event(gen_a), timeout=5)
             assert kind_a2 == "snapshot"
             assert snap_a2 is not None
             assert snap_a2["laboratory_name"] == "Lab SSE A Renamed"
-            # B sudah bangun (versi global) tetapi digest-nya tak berubah:
-            # diam selama 1,5 dtk (jauh di bawah safety re-query 10 dtk).
+            # Under the ten-second safety tick, B should neither rebuild
+            # its SQL snapshot nor emit another event.
             seen = len(b_events)
             await asyncio.sleep(1.5)
             assert len(b_events) == seen, f"kebocoran antar-lab: {b_events[seen:]}"
+            assert builds.count(lab_a_id) == 2
+            assert builds.count(lab_b_id) == 1
         finally:
             task_b.cancel()
             try:
@@ -709,16 +776,30 @@ def test_two_lab_streams_are_isolated(
 
 def test_kiosk_spotlight_drops_ai_record_after_manual_edit(
     stream_database: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Regresi P0 provenance: record AI yang diedit manual (source manual,
     event dilepas) tidak lagi tampil sebagai sorotan scan kios perangkat,
     tetapi tetap tampil di layar lab berlabel manual."""
+    from presensi_api import attendance_manual, session_lifecycle
     from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
     from presensi_api.api.v1.schemas.attendance import ManualMarkRequest
     from presensi_api.attendance_manual import mark_manual_attendance
     from presensi_api.db.models import AttendanceSession, Student, User
 
-    lab, devs = _seed_kiosk_spotlight_scenario(stream_database)
+    # At 00:01 WIB the original clock-dependent seed put the competing
+    # record at 00:11, in the future; the intended edit could not be latest.
+    fixed_now = datetime(2026, 11, 1, 5, tzinfo=UTC)  # 12:00 WIB
+
+    class FrozenSpotlightClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            value = cls.fromtimestamp(fixed_now.timestamp(), tz or UTC)
+            return value if tz is not None else value.replace(tzinfo=None)
+
+    for module in (attendance_manual, session_lifecycle, display_module):
+        monkeypatch.setattr(module, "datetime", FrozenSpotlightClock)
+    lab, devs = _seed_kiosk_spotlight_scenario(stream_database, now=fixed_now)
     dev_a = devs[0]
     with stream_database() as session:
         teacher = session.query(User).filter_by(email="guru-kiosk@example.test").one()

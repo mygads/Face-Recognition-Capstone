@@ -9,7 +9,10 @@ import SessionsView from './SessionsView.vue'
 const api = vi.hoisted(() => ({
   listOpenableSchedules: vi.fn(),
   listAttendanceSessions: vi.fn(),
-  getSessionOpeningPolicy: vi.fn(async () => ({ default_grace_period_minutes: 20 })),
+  getSessionOpeningPolicy: vi.fn(async (signal?: AbortSignal) => {
+    void signal
+    return { default_grace_period_minutes: 20 }
+  }),
   getOpeningPreference: vi.fn(),
   saveOpeningPreference: vi.fn(),
   openAttendanceSession: vi.fn(),
@@ -171,6 +174,80 @@ describe('sessions view', () => {
     wrapper.unmount()
   })
 
+  it.each(['success', 'error'] as const)(
+    'ignores a late opening policy %s after leaving the session list',
+    async (outcome) => {
+      let deliver!: (value: { default_grace_period_minutes: number }) => void
+      let reject!: (error: Error) => void
+      api.getSessionOpeningPolicy.mockReturnValueOnce(
+        new Promise((resolve, fail) => {
+          deliver = resolve
+          reject = fail
+        }),
+      )
+      api.getAttendanceSessionStatus.mockResolvedValue({ ...overrideSession, status: 'closed' })
+      api.getSessionRoster.mockResolvedValue([])
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [
+          { path: '/app/sessions', name: 'sessions', component: SessionsView },
+          { path: '/app/sessions/:sessionId', name: 'session-detail', component: SessionsView },
+        ],
+      })
+      await router.push('/app/sessions')
+      const w = mount(SessionsView, {
+        global: { plugins: [teacherPinia(), router], stubs: ['RouterLink'] },
+      })
+      try {
+        await flushPromises()
+        await w.get('[data-testid="open-session-schedule-1"]').trigger('click')
+        await router.push('/app/sessions/session-1')
+        await flushPromises()
+        if (outcome === 'success') deliver({ default_grace_period_minutes: 23 })
+        else reject(new Error('late policy fixture failure'))
+        await flushPromises()
+        expect(w.find('[data-testid="confirm-open-session"]').exists()).toBe(false)
+        expect(w.text()).not.toContain('Kebijakan Presensi belum dapat dimuat')
+        expect(api.getSessionOpeningPolicy.mock.calls[0][0]?.aborted).toBe(true)
+        expect(api.openAttendanceSession).not.toHaveBeenCalled()
+        await router.push('/app/sessions')
+        await flushPromises()
+        api.getSessionOpeningPolicy.mockResolvedValueOnce({ default_grace_period_minutes: 7 })
+        await w.get('[data-testid="open-session-schedule-1"]').trigger('click')
+        await flushPromises()
+        expect(w.get('[role="dialog"]').text()).toContain('toleransi 7 menit')
+        expect(api.openAttendanceSession).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+      }
+    },
+  )
+
+  it('does not offer a stale schedule when a list refresh removed it during the policy read', async () => {
+    let deliver!: (policy: { default_grace_period_minutes: number }) => void
+    api.getSessionOpeningPolicy.mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
+    const w = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+    try {
+      await flushPromises()
+      await w.get('[data-testid="open-session-schedule-1"]').trigger('click')
+      api.listOpenableSchedules.mockResolvedValueOnce([])
+      await w
+        .findAll('button')
+        .find((button) => button.text() === 'Muat ulang')!
+        .trigger('click')
+      await flushPromises()
+      deliver({ default_grace_period_minutes: 20 })
+      await flushPromises()
+      expect(w.find('[data-testid="confirm-open-session"]').exists()).toBe(false)
+      expect(w.get('[role="alert"]').text()).toContain(
+        'Jadwal ini tidak lagi tersedia untuk dibuka',
+      )
+      expect(api.openAttendanceSession).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
   it.each(['Escape', 'Batal'])(
     'restores the opener when %s dismisses the delayed open dialog',
     async (method) => {
@@ -231,6 +308,64 @@ describe('sessions view', () => {
     const panel = wrapper.get('[data-testid="teacher-opening-preference"]')
     expect(panel.text()).toContain('Profil')
     expect(api.getOpeningPreference).not.toHaveBeenCalled()
+  })
+
+  it('retries only the roster read after an acknowledged manual mark', async () => {
+    const rosterEntry = {
+      student_id: 'student-1',
+      student_number: 'S-001',
+      full_name: 'Siswa Satu',
+      record_status: null,
+    }
+    api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
+    api.getSessionRoster.mockResolvedValue([rosterEntry])
+    api.markManualAttendance.mockResolvedValue({ record: {} })
+    const wrapper = mount(SessionsView, {
+      attachTo: document.body,
+      global: { plugins: [teacherPinia(['attendance_correct_closed'])] },
+    })
+    await flushPromises()
+
+    await wrapper.get('[data-testid^="show-status-"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Siswa Satu')
+
+    await wrapper.get('[data-testid="roster-search"]').setValue('S-001')
+    await wrapper.get('[data-testid="roster-filter-unmarked"]').trigger('click')
+    api.getSessionRoster.mockRejectedValueOnce(new Error('Jaringan putus'))
+    await wrapper.get('[data-testid="edit-attendance-student-1"]').trigger('click')
+    expect(wrapper.get('[data-testid="attendance-edit-drawer"]').text()).toContain(
+      'Tandai kehadiran manual',
+    )
+    await wrapper.get('[data-testid="submit-attendance-edit"]').trigger('click')
+    await flushPromises()
+    expect(api.markManualAttendance).toHaveBeenCalledWith('session-1', {
+      student_id: 'student-1',
+      status: 'present',
+    })
+    expect(wrapper.text()).toContain('ditandai manual')
+
+    expect(wrapper.find('[data-testid="attendance-edit-drawer"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="edit-attendance-student-1"]').exists()).toBe(false)
+    const reads = api.getSessionRoster.mock.calls.length
+    api.getSessionRoster.mockResolvedValueOnce([{ ...rosterEntry, record_status: 'present' }])
+    const retry = wrapper.get<HTMLButtonElement>('[data-testid="retry-roster"]')
+    retry.element.focus()
+    await retry.trigger('click')
+    await flushPromises()
+    expect(api.getSessionRoster.mock.calls.length).toBe(reads + 1)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="roster-search"]').element)
+    expect(api.markManualAttendance).toHaveBeenCalledTimes(1)
+    expect(wrapper.get<HTMLInputElement>('[data-testid="roster-search"]').element.value).toBe(
+      'S-001',
+    )
+    expect(wrapper.get('[data-testid="roster-filter-unmarked"]').attributes('aria-pressed')).toBe(
+      'true',
+    )
+    expect(wrapper.find('[data-testid="edit-attendance-student-1"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="roster-filter-present"]').trigger('click')
+    expect(wrapper.find('[data-testid="edit-attendance-student-1"]').exists()).toBe(true)
+    wrapper.unmount()
   })
 
   it('marks unmarked roster students manually and maps duplicate errors', async () => {
@@ -298,7 +433,7 @@ describe('sessions view', () => {
     expect(api.markManualAttendance).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('alasan wajib diisi')
 
-    await wrapper.get('[aria-label="Alasan atau keterangan"]').setValue('ralat TU')
+    await wrapper.get('[aria-label="Alasan koreksi"]').setValue('ralat TU')
     await wrapper.get('[data-testid="submit-attendance-edit"]').trigger('click')
     await flushPromises()
     expect(api.markManualAttendance).toHaveBeenCalledWith('session-1', {
@@ -306,6 +441,45 @@ describe('sessions view', () => {
       status: 'absent',
       note: 'ralat TU',
     })
+  })
+
+  it('identifies and focuses the required correction reason after whitespace-only input', async () => {
+    api.getAttendanceSessionStatus.mockResolvedValue({ ...overrideSession, status: 'closed' })
+    api.getSessionRoster.mockResolvedValue([
+      {
+        student_id: 'student-reason',
+        student_number: 'QA-01',
+        full_name: 'Siswa Sintetis',
+        record_status: null,
+      },
+    ])
+    const w = mount(SessionsView, {
+      attachTo: document.body,
+      global: { plugins: [teacherPinia(['attendance_correct_closed'])], stubs: ['RouterLink'] },
+    })
+    try {
+      await flushPromises()
+      await w.get('[data-testid^="show-status-"]').trigger('click')
+      await flushPromises()
+      await w.get('[data-testid="edit-attendance-student-reason"]').trigger('click')
+      const note = w.get<HTMLInputElement>('#attendance-edit-form input[type="text"]')
+      const submit = w.get<HTMLButtonElement>('[data-testid="submit-attendance-edit"]')
+      expect(note.element.required).toBe(true)
+      expect(note.attributes('placeholder')).toBe('Tuliskan alasan koreksi sesi tertutup')
+      await note.setValue('   ')
+      submit.element.focus()
+      await submit.trigger('click')
+      await flushPromises()
+      expect(api.markManualAttendance).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(note.element)
+      expect(note.attributes('aria-invalid')).toBe('true')
+      const describedBy = note.attributes('aria-describedby')
+      expect(w.get(`#${describedBy}[role="alert"]`).text()).toContain('alasan wajib diisi')
+      await note.setValue('Koreksi catatan sintetis')
+      expect(note.attributes('aria-invalid')).toBeUndefined()
+    } finally {
+      w.unmount()
+    }
   })
 
   it('membuka koreksi catatan roster dari tombol Edit di drawer kanan', async () => {
@@ -335,7 +509,7 @@ describe('sessions view', () => {
     await wrapper.get('[data-testid="submit-attendance-edit"]').trigger('click')
     await flushPromises()
     expect(drawer.text()).toContain('Alasan perubahan wajib diisi')
-    await wrapper.get('[aria-label="Alasan atau keterangan"]').setValue('ralat input guru')
+    await wrapper.get('#attendance-edit-form input[type="text"]').setValue('ralat input guru')
     await wrapper.get('[data-testid="submit-attendance-edit"]').trigger('click')
     await flushPromises()
     expect(api.markManualAttendance).toHaveBeenCalledWith('session-1', {
@@ -424,6 +598,8 @@ describe('session roster overview', () => {
       student_number: 'S-001',
       full_name: 'Siswa Satu',
       record_status: 'present',
+      occurred_at: '2026-10-05T02:12:00Z',
+      recorded_at: '2026-10-05T02:50:00Z',
     },
     {
       student_id: 'student-2',
@@ -436,10 +612,16 @@ describe('session roster overview', () => {
       student_number: 'S-003',
       full_name: 'Siswi Tiga',
       record_status: 'late',
+      occurred_at: null,
+      recorded_at: '2026-10-05T03:10:00Z',
     },
   ]
 
   async function openDetail() {
+    api.listAttendanceSessions.mockResolvedValue({
+      items: [overrideSession],
+      pagination: { total: 1, limit: 50, offset: 0 },
+    })
     api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
     api.getSessionRoster.mockResolvedValue(rosterEntries)
     const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
@@ -457,6 +639,17 @@ describe('session roster overview', () => {
     expect(wrapper.text()).toContain('Belum tercatat (1)')
     expect(wrapper.text()).toContain('Hadir')
     expect(wrapper.text()).toContain('Terlambat')
+  })
+
+  it('distinguishes verified arrival from record time and leaves unknown arrival blank', async () => {
+    const wrapper = await openDetail()
+    const [arrived, unmarked, noArrival] = wrapper.findAll('[data-testid="roster-row"]')
+    expect(arrived.get('[data-testid="roster-arrival"]').text()).toContain('09.12')
+    expect(arrived.get('[data-testid="roster-recorded"]').text()).toContain('09.50')
+    expect(unmarked.find('[data-testid="roster-recorded"]').exists()).toBe(false)
+    expect(noArrival.get('[data-testid="roster-arrival"]').text()).toContain('-')
+    expect(noArrival.get('[data-testid="roster-recorded"]').text()).toContain('10.10')
+    wrapper.unmount()
   })
 
   it('shows unrecorded roster members as absent after a session closes', async () => {
@@ -623,10 +816,167 @@ describe('session detail live updates', () => {
     }
   }
 
+  it.each(['status', 'roster', 'roster-error'] as const)(
+    'ignores a late %s response from the previous session route',
+    async (delay) => {
+      vi.stubGlobal('WebSocket', FakeWebSocket)
+      const first = { ...overrideSession, subject: 'LAB First' }
+      const second = { ...overrideSession, id: 'session-2', subject: 'LAB Second' }
+      const firstRoster = [
+        {
+          student_id: 'first',
+          student_number: 'S-001',
+          full_name: 'Siswa First',
+          record_status: null,
+        },
+      ]
+      const secondRoster = [
+        {
+          student_id: 'second',
+          student_number: 'S-002',
+          full_name: 'Siswa Second',
+          record_status: null,
+        },
+      ]
+      let releaseStatus!: (value: typeof first) => void
+      let releaseRoster!: (value: typeof firstRoster) => void
+      let failRoster!: (error: Error) => void
+      api.getAttendanceSessionStatus.mockImplementation((id: string) => {
+        if (id !== first.id) return Promise.resolve(second)
+        if (delay !== 'status') return Promise.resolve(first)
+        return new Promise((resolve) => (releaseStatus = resolve))
+      })
+      api.getSessionRoster.mockImplementation((id: string) => {
+        if (id !== first.id) return Promise.resolve(secondRoster)
+        return new Promise((resolve, reject) => {
+          releaseRoster = resolve
+          failRoster = reject
+        })
+      })
+      api.getSessionDashboardSnapshot.mockRejectedValue(new Error('No live snapshot'))
+      const router = createRouter({
+        history: createMemoryHistory(),
+        routes: [{ path: '/app/sessions/:sessionId', component: SessionsView }],
+      })
+      await router.push('/app/sessions/session-1')
+      const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia(), router] } })
+      try {
+        await flushPromises()
+        await router.push('/app/sessions/session-2')
+        await flushPromises()
+        expect(wrapper.text()).toContain('LAB Second')
+        expect(wrapper.get('[data-testid="roster-row"]').text()).toContain('Siswa Second')
+        if (delay === 'status') releaseStatus(first)
+        else if (delay === 'roster') releaseRoster(firstRoster)
+        else failRoster(new Error('Old roster failed'))
+        await flushPromises()
+        expect(wrapper.text()).toContain('LAB Second')
+        expect(wrapper.text()).not.toContain('LAB First')
+        expect(wrapper.get('[data-testid="roster-row"]').text()).toContain('Siswa Second')
+        expect(wrapper.text()).not.toContain('Siswa First')
+        expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      } finally {
+        wrapper.unmount()
+        vi.unstubAllGlobals()
+        api.getAttendanceSessionStatus.mockReset()
+        api.getSessionRoster.mockReset()
+        api.getSessionDashboardSnapshot.mockReset()
+      }
+    },
+  )
+
+  it('does not overwrite a recovered WebSocket snapshot with an older poll', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    FakeWebSocket.instances = []
+    let finishPoll!: (value: typeof dashboardSnapshot) => void
+    api.getSessionDashboardSnapshot.mockImplementationOnce(
+      () => new Promise((resolve) => (finishPoll = resolve)),
+    )
+    api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
+    api.getSessionRoster.mockResolvedValue([])
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/app/sessions/:sessionId', component: SessionsView }],
+    })
+    await router.push('/app/sessions/session-1')
+    const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia(), router] } })
+    try {
+      await flushPromises()
+      FakeWebSocket.instances[0].message({
+        type: 'snapshot',
+        data: { ...dashboardSnapshot, session_status: 'closed' },
+      })
+      await flushPromises()
+      expect(wrapper.text()).toContain('Sesi sudah ditutup: koreksi pascasesi membutuhkan')
+      finishPoll(dashboardSnapshot)
+      await flushPromises()
+      expect(wrapper.text()).toContain('Sesi sudah ditutup: koreksi pascasesi membutuhkan')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('a late manual save does not change the next session or close its editor', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket)
+    let finishSave!: (value: object) => void
+    const first = { ...overrideSession, subject: 'LAB First' }
+    const second = { ...overrideSession, id: 'session-2', subject: 'LAB Second' }
+    api.getAttendanceSessionStatus.mockImplementation((id: string) =>
+      Promise.resolve(id === first.id ? first : second),
+    )
+    api.getSessionRoster.mockImplementation((id: string) =>
+      Promise.resolve([
+        {
+          student_id: 'same-student',
+          student_number: 'S-001',
+          full_name: id === first.id ? 'Nama pada A' : 'Nama pada B',
+          record_status: null,
+        },
+      ]),
+    )
+    api.getSessionDashboardSnapshot.mockRejectedValue(new Error('No live snapshot'))
+    api.markManualAttendance.mockReset()
+    api.markManualAttendance.mockImplementationOnce(
+      () => new Promise((resolve) => (finishSave = resolve)),
+    )
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/app/sessions/:sessionId', component: SessionsView }],
+    })
+    await router.push('/app/sessions/session-1')
+    const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia(), router] } })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="edit-attendance-same-student"]').trigger('click')
+      await wrapper.get('[data-testid="submit-attendance-edit"]').trigger('click')
+      await router.push('/app/sessions/session-2')
+      await flushPromises()
+      await wrapper.get('[data-testid="edit-attendance-same-student"]').trigger('click')
+      const rosterReads = api.getSessionRoster.mock.calls.length
+      expect(
+        wrapper.get('[data-testid="submit-attendance-edit"]').attributes('disabled'),
+      ).toBeUndefined()
+      finishSave({ record: {} })
+      await flushPromises()
+      expect(api.markManualAttendance).toHaveBeenCalledExactlyOnceWith('session-1', {
+        student_id: 'same-student',
+        status: 'present',
+      })
+      expect(api.getSessionRoster).toHaveBeenCalledTimes(rosterReads)
+      expect(wrapper.get('[data-testid="attendance-edit-drawer"]').text()).toContain('Nama pada B')
+      expect(wrapper.text()).not.toContain('Nama pada A')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('mengirim token sesi dan memperbarui roster saat WebSocket menerima snapshot baru', async () => {
     vi.stubGlobal('WebSocket', FakeWebSocket)
     FakeWebSocket.instances = []
     api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
+    api.getSessionDashboardSnapshot.mockResolvedValue(dashboardSnapshot)
     const unmarkedRoster = [
       {
         student_id: 'student-1',
@@ -808,4 +1158,140 @@ describe('session close confirmation', () => {
         .map((item) => item.text().replace(/\s+/g, ' ').trim()),
     ).toEqual(['1 Siswa', '0 Siswa', '0 Siswa', '0 Siswa'])
   })
+})
+
+it.each(['success', 'error'])(
+  'ignores a stale close preview %s for the previous session',
+  async (outcome) => {
+    const second = { ...overrideSession, id: 'session-2', class_name: 'Kelas Kedua' }
+    api.listAttendanceSessions.mockResolvedValue({
+      items: [overrideSession, second],
+      pagination: { total: 2, limit: 50, offset: 0 },
+    })
+    const firstRoster = [{ student_id: 's1', record_status: 'present' }]
+    const secondRoster = [
+      { student_id: 's2', record_status: null },
+      { student_id: 's3', record_status: 'present' },
+    ]
+    let finishFirst!: () => void
+    let finishSecond!: () => void
+    api.getSessionRoster
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishFirst = () =>
+              outcome === 'error' ? reject(new Error('Stale roster failure')) : resolve(firstRoster)
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishSecond = () => resolve(secondRoster)
+          }),
+      )
+    const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia([])] } })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="close-session-session-1"]').trigger('click')
+      await wrapper
+        .get('[role="dialog"]')
+        .findAll('button')
+        .find((button) => button.text() === 'Batal')!
+        .trigger('click')
+      await wrapper.get('[data-testid="close-session-session-2"]').trigger('click')
+      if (outcome === 'success') {
+        finishFirst()
+        await flushPromises()
+        expect(wrapper.get('[role="dialog"]').text()).toContain('Memuat daftar peserta')
+        expect(
+          wrapper.get('[data-testid="confirm-close-session"]').attributes('disabled'),
+        ).toBeDefined()
+        finishSecond()
+      } else {
+        finishSecond()
+        await flushPromises()
+        finishFirst()
+      }
+      await flushPromises()
+      expect(wrapper.get('[role="dialog"]').text()).toContain('Perkiraan rekap akhir · 2 siswa')
+      expect(wrapper.find('[data-testid="retry-close-roster"]').exists()).toBe(false)
+      expect(api.closeAttendanceSession).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)
+
+it.each([
+  ['Asia/Jakarta', 'WIB'],
+  ['Asia/Makassar', 'WITA'],
+  ['Asia/Jayapura', 'WIT'],
+  ['Pacific/Honolulu', 'Pacific/Honolulu'],
+])('labels openable cards, active badges and confirmation with %s', async (zone, label) => {
+  api.listOpenableSchedules.mockResolvedValue([{ ...schedule, timezone_name: zone }])
+  api.listAttendanceSessions.mockResolvedValue({
+    items: [{ ...overrideSession, timezone_name: zone }],
+    pagination: { total: 1, limit: 50, offset: 0 },
+  })
+  const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('.st-schedule__time strong:last-child').text()).toBe('11:00 ' + label)
+    const badge = wrapper
+      .findAll('.st-session-live .st-badge')
+      .find((item) => item.text().startsWith('Mulai '))
+    expect(badge?.text().split(' ').at(-1)).toBe(label)
+    await wrapper.get('[data-testid="open-session-schedule-1"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain(label + ' · toleransi')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('hides the previous summary for one session if its current refresh fails', async () => {
+  const second = { ...overrideSession, id: 'session-2' }
+  api.listOpenableSchedules.mockResolvedValue([])
+  api.listAttendanceSessions.mockResolvedValue({
+    items: [overrideSession, second],
+    pagination: { total: 2, limit: 50, offset: 0 },
+  })
+  let phase = 'initial'
+  api.getSessionDashboardSnapshot.mockImplementation(async (id: string) => {
+    if (id === overrideSession.id && phase === 'failed') throw new Error('Snapshot unavailable')
+    const present = id === second.id ? 2 : phase === 'recovered' ? 3 : 1
+    return {
+      ...dashboardSnapshot,
+      session_id: id,
+      summary: { ...dashboardSnapshot.summary, present, total_roster: 4 },
+    }
+  })
+  const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+  const firstCard = () => wrapper.findAll('.st-session-live')[0]
+  const secondCard = () => wrapper.findAll('.st-session-live')[1]
+  const reload = () =>
+    wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Muat ulang')!
+      .trigger('click')
+  try {
+    await flushPromises()
+    expect(firstCard().get('[aria-label="Roster langsung"]').text()).toContain('1 / 4')
+    phase = 'failed'
+    await reload()
+    await flushPromises()
+    expect(firstCard().find('[aria-label="Roster langsung"]').exists()).toBe(false)
+    expect(firstCard().text()).toContain('Ringkasan kehadiran belum tersedia')
+    expect(secondCard().get('[aria-label="Roster langsung"]').text()).toContain('2 / 4')
+    phase = 'recovered'
+    await reload()
+    await flushPromises()
+    expect(firstCard().get('[aria-label="Roster langsung"]').text()).toContain('3 / 4')
+    expect(firstCard().text()).not.toContain('Ringkasan kehadiran belum tersedia')
+    expect(api.closeAttendanceSession).not.toHaveBeenCalled()
+    expect(api.markManualAttendance).not.toHaveBeenCalled()
+  } finally {
+    api.getSessionDashboardSnapshot.mockReset()
+    wrapper.unmount()
+  }
 })

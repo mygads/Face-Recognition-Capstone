@@ -72,6 +72,8 @@ STATE_DIR="$DATA_ROOT/state"
 mkdir -p "$DATA_ROOT" "$STATE_DIR"
 chmod 700 "$DATA_ROOT" "$STATE_DIR"
 TOKEN_PATH="$DATA_ROOT/device.token"
+"$VENV_PATH/bin/python" "$ROOT/scripts/apply_device_setup.py" \
+  --config "$CONFIG_PATH" --token-file "$TOKEN_PATH" --recover-only
 REPLACE_ARGS=()
 if [[ -f "$TOKEN_PATH" ]]; then
   read -r -p 'A token file exists. Replace it with the token in this setup bundle? [y/N] ' ANSWER

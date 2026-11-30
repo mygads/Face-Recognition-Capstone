@@ -145,3 +145,49 @@ kalibrasi lokal Anda):
 export PRESENSI_AI_MIN_TOP1_SIMILARITY=0.65
 export PRESENSI_AI_MIN_TOP1_TOP2_MARGIN=0.20
 ```
+
+## Offline 1:N roster evaluation (AI Edge)
+
+The pairwise report above does not estimate kiosk identification errors. For
+a fixed roster, run `roster_benchmark.py` with a separate CSV containing
+`path,person_id,condition,role`. Use pseudonymous labels and a distinct
+capture for each row, not adjacent frames reused from one burst:
+
+- `gallery`: two or more roster identities, possibly multiple templates each.
+- `genuine`: separate held-out images covering each gallery identity.
+- `unknown`: held-out identities absent from the roster entirely.
+- `condition`: one of `normal`, `low_light`, `backlight`, `distance`, `pose`,
+  `occlusion`, `multiple_faces`, or `other`.
+
+Use only local synthetic or institution-authorized data. Exact duplicate
+image bytes under different filenames are refused. This does not detect
+re-encoded crops, mislabeled persons, or the same capture burst. Keep a
+different evaluation set from the one used to choose thresholds; do not tune
+on the held-out results. Example command from the repository root:
+
+```bash
+python tests/ai-benchmark/roster_benchmark.py \
+  --manifest /local/pilot/roster-holdout.csv \
+  --yunet-model /local/models/face_detection_yunet_2023mar.onnx \
+  --sface-model /local/models/face_recognition_sface_2021dec.onnx \
+  --top1-threshold 0.70 --margin 0.12   > tests/ai-benchmark/reports/roster-holdout.json
+```
+
+Create the reports directory first if needed. The two numeric arguments above
+are illustrative, not defaults or rollout recommendations. The tool reuses
+the cosine matcher and compares the best template for each **distinct**
+identity; it deliberately requires a positive raw margin to reject ties.
+A gallery extraction failure invalidates the run instead of shrinking the
+roster. Probe extraction failures are counted separately. The JSON includes
+counts, FPIR (accepted unknown / unknown probes) and FNIR (genuine probe
+without the correct accepted top match / genuine probes), among scoreable
+probes and across all attempts. Wrong-person accepts among genuine probes are
+counted separately and also contribute to FNIR. An empty denominator yields
+null, not zero. Conditions, model/manifest hashes, OpenCV version and p95
+are reported; file paths, names, embeddings and images are not.
+
+This single-image diagnostic does not emulate live quality gates, tracking,
+multi-frame consensus, liveness, network or PostgreSQL. Its p95 excludes
+physical camera/capture and kiosk feedback. Use the actual pilot gates before
+enabling automatic attendance. See
+[NIST FRTE 1:N metrics](https://pages.nist.gov/frvt/html/frvt1N.html).

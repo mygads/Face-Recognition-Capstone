@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Generator
 from datetime import UTC, date, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -11,12 +12,14 @@ import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceSession,
+    Laboratory,
     PracticumSchedule,
     Role,
     User,
@@ -28,12 +31,25 @@ from presensi_api.main import app
 
 
 @pytest.fixture
-def api_database() -> Generator[sessionmaker[Session], None, None]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+def api_database(
+    request: pytest.FixtureRequest,
+) -> Generator[sessionmaker[Session], None, None]:
+    namespace_engine = None
+    schema = f"staged_schedules_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -73,9 +89,15 @@ def api_database() -> Generator[sessionmaker[Session], None, None]:
                 UserRole(user_id=other_teacher.id, role_id=teacher_role.id),
             ]
         )
-    yield factory
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield factory
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def request(
@@ -154,6 +176,92 @@ def payload(
 def upcoming_weekday(day: int, start: date | None = None) -> date:
     reference = start or datetime.now(ZoneInfo("Asia/Jakarta")).date()
     return reference + timedelta(days=(day - reference.weekday()) % 7)
+
+
+@pytest.mark.parametrize("operation", ["create", "update"])
+def test_schedule_conflict_requires_a_shared_occurrence(
+    api_database: sessionmaker[Session], operation: str
+) -> None:
+    class_a, class_b, labs = setup_master_data()
+    # The original Tuesday schedule meets on Sep 1, but not Sep 7 (Monday).
+    original = request(
+        "POST",
+        "/api/v1/schedules",
+        payload(
+            class_a["id"],
+            labs["a"]["id"],
+            str(UUID(int=43)),
+            effective_from="2026-09-01",
+            effective_through="2026-09-07",
+        ),
+    )
+    assert original.status_code == 201, original.text
+    candidate = payload(
+        class_b["id"],
+        labs["a"]["id"],
+        str(UUID(int=44)),
+        effective_from="2026-09-07",
+        effective_through="2026-09-08",
+    )
+    if operation == "create":
+        result = request("POST", "/api/v1/schedules", candidate)
+        assert result.status_code == 201, result.text
+    else:
+        following = request(
+            "POST", "/api/v1/schedules", {**candidate, "effective_from": "2026-09-08"}
+        )
+        assert following.status_code == 201, following.text
+        result = request(
+            "PATCH",
+            f"/api/v1/schedules/{following.json()['id']}",
+            {"effective_from": "2026-09-07"},
+        )
+        assert result.status_code == 200, result.text
+    assert result.json()["effective_from"] == "2026-09-07"
+
+    # Move just the original end date to include Tuesday Sep 8. Now both
+    # schedules would meet in the same lab, so the real conflict remains.
+    conflict = request(
+        "PATCH",
+        f"/api/v1/schedules/{original.json()['id']}",
+        {"effective_through": "2026-09-08"},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"]["code"] == "schedule_conflict"
+    with api_database() as db:
+        row = db.get(PracticumSchedule, UUID(original.json()["id"]))
+        assert row is not None
+        assert row.effective_through == date(2026, 9, 7)
+
+
+def test_moving_schedule_notifies_previous_and_next_lab_only(
+    api_database: sessionmaker[Session],
+) -> None:
+    from presensi_api.display_notify import current_display_version
+
+    klass, _, labs = setup_master_data()
+    opened = request(
+        "POST",
+        "/api/v1/schedules",
+        payload(klass["id"], labs["a"]["id"], str(UUID(int=43))),
+    )
+    assert opened.status_code == 201, opened.text
+    with api_database.begin() as db:
+        unrelated = Laboratory(code="MOVE-C", name="Unrelated Lab")
+        db.add(unrelated)
+        db.flush()
+        laboratory_ids = UUID(labs["a"]["id"]), UUID(labs["b"]["id"]), unrelated.id
+    path = f"/api/v1/schedules/{opened.json()['id']}"
+
+    left_id, right_id, unrelated_id = laboratory_ids
+    versions_before = tuple(
+        current_display_version(lab_id) for lab_id in laboratory_ids
+    )
+    moved = request("PATCH", path, {"laboratory_id": str(right_id)})
+    assert moved.status_code == 200, moved.text
+    assert current_display_version(left_id) > versions_before[0]
+    assert current_display_version(right_id) > versions_before[1]
+    assert current_display_version(unrelated_id) == versions_before[2]
 
 
 def test_schedule_conflict_detection_and_filters(
@@ -717,3 +825,58 @@ def test_delegated_laborant_can_manage_assigned_schedule_without_operating_sessi
     assert duplicate.status_code == 201, duplicate.text
     assert len(duplicate.json()["duplicates"]) == 1
     assert request("DELETE", schedule_path).is_success
+
+
+@pytest.mark.parametrize("api_database", ["sqlite", "postgresql"], indirect=True)
+def test_calendar_filter_counts_only_actual_schedule_occurrences(
+    api_database: sessionmaker[Session],
+) -> None:
+    class_a, class_b, labs = setup_master_data()
+    base = "/api/v1/schedules"
+    tuesday = request(
+        "POST",
+        base,
+        payload(
+            class_a["id"],
+            labs["a"]["id"],
+            str(UUID(int=43)),
+            weekday=1,
+            effective_from="2026-11-16",  # Monday, before first Tuesday occurrence.
+            effective_through="2026-11-30",  # Monday, after last Tuesday occurrence.
+        ),
+    )
+    wednesday = request(
+        "POST",
+        base,
+        payload(
+            class_b["id"],
+            labs["b"]["id"],
+            str(UUID(int=44)),
+            weekday=2,
+            effective_from="2026-11-16",
+            effective_through=None,
+        ),
+    )
+    assert tuesday.status_code == 201, tuesday.text
+    assert wednesday.status_code == 201, wednesday.text
+
+    today = request("GET", f"{base}?starts_on=2026-11-17&ends_on=2026-11-17&limit=1")
+    assert today.status_code == 200, today.text
+    assert today.json()["pagination"]["total"] == 1
+    assert [item["id"] for item in today.json()["items"]] == [tuesday.json()["id"]]
+
+    other_weekday = request(
+        "GET", f"{base}?starts_on=2026-11-17&ends_on=2026-11-17&weekday=2"
+    )
+    assert other_weekday.json()["pagination"]["total"] == 0
+    before_first = request("GET", f"{base}?ends_on=2026-11-16")
+    assert before_first.json()["pagination"]["total"] == 0
+    after_last = request("GET", f"{base}?starts_on=2026-11-25")
+    # Tuesday Nov 24 is before the filter and Dec 1 is after effective_through.
+    assert after_last.json()["pagination"]["total"] == 1
+    assert [item["id"] for item in after_last.json()["items"]] == [
+        wednesday.json()["id"]
+    ]
+
+    week = request("GET", f"{base}?starts_on=2026-11-16&ends_on=2026-11-22")
+    assert week.json()["pagination"]["total"] == 2

@@ -3,7 +3,7 @@ import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
 import UiPagination from '../components/ui/UiPagination.vue'
 import UiEmptyState from '../components/ui/UiEmptyState.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import UiDrawer from '../components/ui/UiDrawer.vue'
 import { UiBadge, UiButton, UiInput, UiModal, UiPageHeader, UiSelect } from '../components/ui'
 import {
@@ -54,6 +54,13 @@ const accountsError = ref<string | null>(null)
 const selectedDetail = ref<AccountDetail | null>(null)
 const detailError = ref<string | null>(null)
 const laboratories = ref<Laboratory[]>([])
+const isLoadingLabOptions = ref(false)
+const labOptionsError = ref(false)
+const isLoadingClassOptions = ref(false)
+const classOptionsError = ref(false)
+const ASSIGNMENT_OPTION_PAGE_SIZE = 100
+const ASSIGNMENT_WRITE_REFRESH_MESSAGE =
+  'Perubahan sudah disimpan. Muat ulang daftar untuk melihat penugasan terbaru.'
 const assignments = ref<{ laboratory_id: string; code: string | null; name: string | null }[]>([])
 const grants = ref<{
   base_permissions: string[]
@@ -68,6 +75,13 @@ const permissionGrantsLoadFailed = ref(false)
 const isUpdatingGrants = ref(false)
 const isSavingAccount = ref(false)
 const isLoadingAccountAccess = ref(false)
+const assignmentReadState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const assignmentReadError = ref<string | null>(null)
+const isWritingAssignment = ref(false)
+const canChangeAssignment = computed(
+  () => assignmentReadState.value === 'ready' && !isWritingAssignment.value,
+)
+let drawerVersion = 0
 const activeAdditionalPermissions = computed(() =>
   grants.value.extra_permissions.filter(
     (permission) => !grants.value.base_permissions.includes(permission),
@@ -112,6 +126,22 @@ const manageSubtitle = (detail: AccountDetail | null): string => {
   if (role === 'LABORANT') return 'Kelola laboran'
   return 'Kelola admin'
 }
+type DrawerScope = { version: number; accountId: string; role: ManagedRole }
+function captureDrawer(): DrawerScope | null {
+  const current = selectedDetail.value
+  return current
+    ? { version: drawerVersion, accountId: current.id, role: managedRole(current) }
+    : null
+}
+
+function ownsDrawer(scope: DrawerScope): boolean {
+  return (
+    scope.version === drawerVersion &&
+    selectedDetail.value?.id === scope.accountId &&
+    managedRole(selectedDetail.value) === scope.role
+  )
+}
+
 const accountRoleLabels: Record<string, string> = {
   ADMIN: 'Admin',
   TEACHER: 'Guru',
@@ -138,8 +168,8 @@ function permissionDependencyOrder(permissions: string[]): string[] {
 }
 
 async function updateGrants(permissions: string[], enabled: boolean): Promise<void> {
-  const accountId = selectedDetail.value?.id
-  if (!accountId || isUpdatingGrants.value || isSavingAccount.value) return
+  const scope = captureDrawer()
+  if (!scope || isUpdatingGrants.value || isSavingAccount.value) return
   isUpdatingGrants.value = true
   detailError.value = null
   manageMessage.value = null
@@ -147,24 +177,24 @@ async function updateGrants(permissions: string[], enabled: boolean): Promise<vo
     const ordered = permissionDependencyOrder(permissions)
     const changes = enabled ? ordered : [...ordered].reverse()
     for (const permission of changes) {
-      if (selectedDetail.value?.id !== accountId) return
+      if (!ownsDrawer(scope)) return
       const active = grants.value.extra_permissions.includes(permission)
       if (active === enabled) continue
-      if (enabled) await grantOptionalPermission(accountId, permission)
-      else await revokeOptionalPermission(accountId, permission)
-      if (!(await refreshPermissionGrants(accountId))) return
+      if (enabled) await grantOptionalPermission(scope.accountId, permission)
+      else await revokeOptionalPermission(scope.accountId, permission)
+      if (!(await refreshPermissionGrants(scope))) return
     }
-    if (selectedDetail.value?.id === accountId) {
+    if (ownsDrawer(scope)) {
       manageMessage.value = 'Hak akses tambahan diperbarui.'
     }
   } catch (error) {
-    if (selectedDetail.value?.id === accountId) {
+    if (ownsDrawer(scope)) {
       const errorMessage = formatError(error)
-      await refreshPermissionGrants(accountId)
-      if (selectedDetail.value?.id === accountId) detailError.value = errorMessage
+      await refreshPermissionGrants(scope)
+      if (ownsDrawer(scope)) detailError.value = errorMessage
     }
   } finally {
-    isUpdatingGrants.value = false
+    if (ownsDrawer(scope)) isUpdatingGrants.value = false
   }
 }
 
@@ -201,6 +231,27 @@ const teacherAssignments = ref<
     is_substitute: boolean
   }[]
 >([])
+const assignmentDateFormatter = new Intl.DateTimeFormat('id-ID', {
+  dateStyle: 'long',
+  timeZone: 'UTC',
+})
+
+function formatAssignmentDate(value: string): string {
+  // A school date is not an instant; anchor the day to the formatter's UTC zone.
+  return assignmentDateFormatter.format(new Date(value + 'T00:00:00Z'))
+}
+
+function teacherAssignmentPeriod({
+  starts_on,
+  ends_on,
+}: (typeof teacherAssignments.value)[number]): string {
+  if (starts_on && ends_on)
+    return `${formatAssignmentDate(starts_on)} s.d. ${formatAssignmentDate(ends_on)}`
+  if (starts_on) return `mulai ${formatAssignmentDate(starts_on)}`
+  if (ends_on) return `s.d. ${formatAssignmentDate(ends_on)}`
+  return 'tanpa batas tanggal'
+}
+
 const selectedTeacherClass = ref('')
 const availableTeacherClasses = computed(() => {
   const assignedClassIds = new Set(teacherAssignments.value.map((item) => item.class_id))
@@ -232,24 +283,53 @@ async function loadAccounts(nextPage = accountsPage.value): Promise<void> {
   }
 }
 
+async function readAssignmentOptions<T extends { id: string }>(
+  readPage: (query: {
+    limit: number
+    offset: number
+  }) => Promise<{ items: T[]; pagination: { total: number } }>,
+): Promise<T[]> {
+  const options = new Map<string, T>()
+  let offset = 0
+  // Stage all pages before publishing any options. An incomplete list is not
+  // an empty list and must not be usable for an assignment.
+  for (let pageNumber = 0; pageNumber < 100; pageNumber += 1) {
+    const page = await readPage({ limit: ASSIGNMENT_OPTION_PAGE_SIZE, offset })
+    for (const item of page.items) {
+      if (options.has(item.id)) throw new Error('Pilihan penugasan berubah saat dimuat.')
+      options.set(item.id, item)
+    }
+    offset += page.items.length
+    if (offset >= page.pagination.total) return [...options.values()]
+    if (!page.items.length) throw new Error('Pilihan penugasan belum lengkap.')
+  }
+  throw new Error('Pilihan penugasan melebihi batas halaman.')
+}
+
 async function loadLabs(): Promise<void> {
+  if (isLoadingLabOptions.value) return
+  isLoadingLabOptions.value = true
+  labOptionsError.value = false
   try {
-    const page = await listLaboratories({ limit: 100, offset: 0 })
-    laboratories.value = page.items
+    laboratories.value = await readAssignmentOptions(listLaboratories)
   } catch {
-    // optional
+    laboratories.value = []
+    labOptionsError.value = true
+  } finally {
+    isLoadingLabOptions.value = false
   }
 }
 
-async function refreshPermissionGrants(accountId: string): Promise<boolean> {
+async function refreshPermissionGrants(scope: DrawerScope): Promise<boolean> {
+  if (!ownsDrawer(scope)) return false
   try {
-    const result = await listPermissionGrants(accountId)
-    if (selectedDetail.value?.id !== accountId) return false
+    const result = await listPermissionGrants(scope.accountId)
+    if (!ownsDrawer(scope)) return false
     grants.value = result
     permissionGrantsLoadFailed.value = false
     return true
   } catch (error) {
-    if (selectedDetail.value?.id === accountId) {
+    if (ownsDrawer(scope)) {
       permissionGrantsLoadFailed.value = true
       detailError.value = formatError(error)
     }
@@ -257,30 +337,64 @@ async function refreshPermissionGrants(accountId: string): Promise<boolean> {
   }
 }
 
-async function loadAccountAccess(accountId: string, role: ManagedRole): Promise<void> {
+async function readStaffAssignments(scope: DrawerScope): Promise<boolean> {
+  if (!ownsDrawer(scope) || scope.role === 'ADMIN' || assignmentReadState.value === 'loading') {
+    return false
+  }
+  assignmentReadState.value = 'loading'
+  assignmentReadError.value = null
+  try {
+    if (scope.role === 'LABORANT') {
+      const { items } = await listLaborantAssignments(scope.accountId)
+      if (!ownsDrawer(scope)) return false
+      assignments.value = items
+    } else {
+      const { items } = await listTeacherAssignments(scope.accountId)
+      if (!ownsDrawer(scope)) return false
+      teacherAssignments.value = items
+    }
+    assignmentReadState.value = 'ready'
+    return true
+  } catch (error) {
+    if (ownsDrawer(scope)) {
+      assignmentReadState.value = 'error'
+      assignmentReadError.value = formatError(error)
+    }
+    return false
+  }
+}
+
+async function retryStaffAssignments(): Promise<void> {
+  const scope = captureDrawer()
+  if (!scope || assignmentReadState.value !== 'error' || isWritingAssignment.value) return
+  const refreshed = await readStaffAssignments(scope)
+  if (refreshed && ownsDrawer(scope) && manageMessage.value === ASSIGNMENT_WRITE_REFRESH_MESSAGE) {
+    manageMessage.value = 'Perubahan disimpan dan penugasan terbaru sudah dimuat.'
+  }
+}
+
+async function loadAccountAccess(scope: DrawerScope): Promise<void> {
   assignments.value = []
   teacherAssignments.value = []
+  selectedTeacherClass.value = ''
+  assignmentReadState.value = 'idle'
+  assignmentReadError.value = null
+  isWritingAssignment.value = false
   grants.value = { base_permissions: [], extra_permissions: [], grantable: [] }
   permissionGrantsLoadFailed.value = false
-  isLoadingAccountAccess.value = role !== 'ADMIN'
-  if (role === 'ADMIN') return
-  const loadAssignments =
-    role === 'LABORANT'
-      ? listLaborantAssignments(accountId).then(({ items }) => {
-          if (selectedDetail.value?.id === accountId) assignments.value = items
-        })
-      : listTeacherAssignments(accountId).then(({ items }) => {
-          if (selectedDetail.value?.id === accountId) teacherAssignments.value = items
-        })
+  isLoadingAccountAccess.value = scope.role !== 'ADMIN'
+  if (scope.role === 'ADMIN') return
+  void readStaffAssignments(scope)
   try {
-    await Promise.all([loadAssignments.catch(() => undefined), refreshPermissionGrants(accountId)])
+    await refreshPermissionGrants(scope)
   } finally {
-    if (selectedDetail.value?.id === accountId) isLoadingAccountAccess.value = false
+    if (ownsDrawer(scope)) isLoadingAccountAccess.value = false
   }
 }
 
 async function selectAccount(account: Account): Promise<void> {
   if (managingId.value) return
+  const version = ++drawerVersion
   managingId.value = account.id
   detailError.value = null
   manageMessage.value = null
@@ -290,23 +404,28 @@ async function selectAccount(account: Account): Promise<void> {
   setPasswordError.value = null
   newPassword.value = ''
   try {
-    selectedDetail.value = await getStaffAccount(account.id)
-    editName.value = selectedDetail.value.full_name
-    editActive.value = selectedDetail.value.is_active
-    editOpeningMode.value =
-      selectedDetail.value.opening_mode === 'automatic' ? 'automatic' : 'manual'
-    editRole.value = selectedDetail.value.roles.includes('TEACHER') ? 'TEACHER' : 'LABORANT'
-    await loadAccountAccess(account.id, managedRole(selectedDetail.value))
+    const detail = await getStaffAccount(account.id)
+    if (version !== drawerVersion || detail.id !== account.id) return
+    selectedDetail.value = detail
+    editName.value = detail.full_name
+    editActive.value = detail.is_active
+    editOpeningMode.value = detail.opening_mode === 'automatic' ? 'automatic' : 'manual'
+    editRole.value = detail.roles.includes('TEACHER') ? 'TEACHER' : 'LABORANT'
     editDeactivationReason.value = ''
+    const scope = captureDrawer()
+    if (scope) void loadAccountAccess(scope)
   } catch (error) {
-    detailError.value = formatError(error)
+    if (version === drawerVersion) detailError.value = formatError(error)
   } finally {
-    managingId.value = null
+    if (version === drawerVersion) managingId.value = null
   }
 }
 
 function closeManage(): void {
+  drawerVersion += 1
+  managingId.value = null
   selectedDetail.value = null
+  isUpdatingGrants.value = false
   newPassword.value = ''
   showPasswordForm.value = false
   setPasswordMessage.value = null
@@ -336,6 +455,9 @@ async function saveAccount(): Promise<void> {
     return
   }
   const accountId = selectedDetail.value.id
+  const saveDrawerVersion = drawerVersion
+  const ownsSaveDrawer = () =>
+    drawerVersion === saveDrawerVersion && selectedDetail.value?.id === accountId
   isSavingAccount.value = true
   try {
     const roleForSave = managedRole(selectedDetail.value)
@@ -348,18 +470,19 @@ async function saveAccount(): Promise<void> {
         ? editDeactivationReason.value.trim()
         : undefined,
     })
-    if (selectedDetail.value?.id !== accountId) return
+    void loadAccounts()
+    if (!ownsSaveDrawer()) return
     selectedDetail.value = updated
     const role = managedRole(updated)
     if (role !== roleForSave) {
       editOpeningMode.value = updated.opening_mode === 'automatic' ? 'automatic' : 'manual'
-      await loadAccountAccess(updated.id, role)
+      const scope = captureDrawer()
+      if (scope) await loadAccountAccess(scope)
     }
-    if (selectedDetail.value?.id !== accountId) return
+    if (!ownsSaveDrawer()) return
     manageMessage.value = 'Pengaturan akun disimpan.'
-    void loadAccounts()
   } catch (error) {
-    if (selectedDetail.value?.id === accountId) detailError.value = formatError(error)
+    if (ownsSaveDrawer()) detailError.value = formatError(error)
   } finally {
     isSavingAccount.value = false
   }
@@ -392,77 +515,109 @@ async function doSetPassword(): Promise<void> {
   }
 }
 
-async function assignLab(labId: string): Promise<void> {
-  if (!selectedDetail.value || !labId) return
+async function writeStaffAssignment(
+  scope: DrawerScope,
+  write: () => Promise<unknown>,
+  message: string,
+): Promise<void> {
+  if (!ownsDrawer(scope) || !canChangeAssignment.value) return
+  isWritingAssignment.value = true
+  detailError.value = null
+  manageMessage.value = null
   try {
-    await addLaborantAssignment(selectedDetail.value.id, labId)
-    const a = await listLaborantAssignments(selectedDetail.value.id)
-    assignments.value = (a as { items: typeof assignments.value }).items
-    manageMessage.value = 'Penugasan lab diperbarui.'
+    await write()
+    if (!ownsDrawer(scope)) return
+    const refreshed = await readStaffAssignments(scope)
+    if (ownsDrawer(scope)) {
+      manageMessage.value = refreshed ? message : ASSIGNMENT_WRITE_REFRESH_MESSAGE
+    }
   } catch (error) {
-    detailError.value = formatError(error)
+    if (ownsDrawer(scope)) detailError.value = formatError(error)
+  } finally {
+    if (ownsDrawer(scope)) isWritingAssignment.value = false
   }
 }
 
-async function unassignLab(labId: string): Promise<void> {
-  if (!selectedDetail.value) return
-  try {
-    await removeLaborantAssignment(selectedDetail.value.id, labId)
-    const a = await listLaborantAssignments(selectedDetail.value.id)
-    assignments.value = (a as { items: typeof assignments.value }).items
-  } catch (error) {
-    detailError.value = formatError(error)
-  }
+function assignLab(labId: string): void {
+  const scope = captureDrawer()
+  if (
+    !scope ||
+    scope.role !== 'LABORANT' ||
+    !labId ||
+    isLoadingLabOptions.value ||
+    labOptionsError.value
+  )
+    return
+  void writeStaffAssignment(
+    scope,
+    () => addLaborantAssignment(scope.accountId, labId),
+    'Penugasan lab diperbarui.',
+  )
+}
+
+function unassignLab(labId: string): void {
+  const scope = captureDrawer()
+  if (!scope || scope.role !== 'LABORANT') return
+  void writeStaffAssignment(
+    scope,
+    () => removeLaborantAssignment(scope.accountId, labId),
+    'Penugasan lab diperbarui.',
+  )
 }
 
 async function loadClassOptions(): Promise<void> {
+  if (isLoadingClassOptions.value) return
+  isLoadingClassOptions.value = true
+  classOptionsError.value = false
   try {
-    const classPage = await listClasses({ limit: 100, offset: 0 })
-    schoolClasses.value = classPage.items
+    schoolClasses.value = await readAssignmentOptions(listClasses)
   } catch {
-    // optional
-  }
-}
-
-async function refreshTeacherAssignments(): Promise<void> {
-  if (!selectedDetail.value) return
-  try {
-    const res = await listTeacherAssignments(selectedDetail.value.id)
-    teacherAssignments.value = res.items
-    manageMessage.value = 'Penugasan guru diperbarui.'
-  } catch (error) {
-    detailError.value = formatError(error)
-  }
-}
-
-async function assignTeacherClass(): Promise<void> {
-  if (!selectedDetail.value || !selectedTeacherClass.value) return
-  try {
-    await addTeacherAssignment(selectedDetail.value.id, {
-      class_id: selectedTeacherClass.value,
-      is_substitute: false,
-    })
+    schoolClasses.value = []
     selectedTeacherClass.value = ''
-    await refreshTeacherAssignments()
-  } catch (error) {
-    detailError.value = formatError(error)
+    classOptionsError.value = true
+  } finally {
+    isLoadingClassOptions.value = false
   }
 }
 
-async function unassignTeacherClass(classId: string): Promise<void> {
-  if (!selectedDetail.value) return
-  try {
-    await removeTeacherAssignment(selectedDetail.value.id, classId)
-    await refreshTeacherAssignments()
-  } catch (error) {
-    detailError.value = formatError(error)
-  }
+function assignTeacherClass(): void {
+  const scope = captureDrawer()
+  const classId = selectedTeacherClass.value
+  if (
+    !scope ||
+    scope.role !== 'TEACHER' ||
+    !classId ||
+    isLoadingClassOptions.value ||
+    classOptionsError.value
+  )
+    return
+  void writeStaffAssignment(
+    scope,
+    async () => {
+      await addTeacherAssignment(scope.accountId, { class_id: classId, is_substitute: false })
+      if (ownsDrawer(scope)) selectedTeacherClass.value = ''
+    },
+    'Penugasan guru diperbarui.',
+  )
+}
+
+function unassignTeacherClass(classId: string): void {
+  const scope = captureDrawer()
+  if (!scope || scope.role !== 'TEACHER') return
+  void writeStaffAssignment(
+    scope,
+    () => removeTeacherAssignment(scope.accountId, classId),
+    'Penugasan guru diperbarui.',
+  )
 }
 
 onMounted(() => {
   void loadAccounts()
   void loadLabs()
   void loadClassOptions()
+})
+onBeforeUnmount(() => {
+  drawerVersion += 1
 })
 
 function formatError(error: unknown): string {
@@ -690,7 +845,7 @@ function closeCreate(): void {
           ditampilkan secara keliru.
         </p>
         <p v-if="isLoadingAccountAccess" class="accounts-view__hint" role="status">
-          Memuat hak akses dan penugasan…
+          Memuat hak akses…
         </p>
         <p v-if="manageMessage" class="master-data__success" role="status">{{ manageMessage }}</p>
         <section class="accounts-view__section" aria-labelledby="account-settings-heading">
@@ -821,17 +976,45 @@ function closeCreate(): void {
             {{ setPasswordError }}
           </p>
         </section>
+        <p v-if="assignmentReadState === 'loading'" class="accounts-view__hint" role="status">
+          Memuat daftar penugasan…
+        </p>
+        <div v-else-if="assignmentReadError" class="st-alert st-alert--error">
+          <p role="alert" data-testid="staff-assignment-read-error">
+            Daftar penugasan belum dapat dimuat. {{ assignmentReadError }}
+          </p>
+          <UiButton
+            variant="secondary"
+            size="sm"
+            type="button"
+            data-testid="retry-staff-assignment-read"
+            :disabled="isWritingAssignment"
+            @click="retryStaffAssignments"
+          >
+            Muat ulang daftar penugasan
+          </UiButton>
+        </div>
         <template v-if="isTeacherAccount(selectedDetail)">
           <section class="accounts-view__section" aria-labelledby="teacher-assignments-heading">
             <h3 id="teacher-assignments-heading">Penugasan guru</h3>
-            <p class="accounts-view__hint">Akses guru hanya mencakup kelas yang ditugaskan.</p>
-            <ul class="accounts-view__assignments">
+            <p class="accounts-view__hint">
+              Akses guru mengikuti penugasan dan masa berlakunya. Kelas dengan penugasan yang sudah
+              tercatat tidak muncul di pilihan, termasuk apabila tanggal akhirnya telah lewat.
+            </p>
+            <ul v-if="assignmentReadState === 'ready'" class="accounts-view__assignments">
               <li v-for="t in teacherAssignments" :key="t.class_id">
                 <span
-                  >{{ t.code }} - {{ t.name
-                  }}<small v-if="t.is_substitute"> · Pengganti</small></span
+                  >{{ t.code }} - {{ t.name }}<small v-if="t.is_substitute"> · Pengganti</small>
+                  <small class="accounts-view__hint" data-testid="teacher-assignment-period">
+                    Masa penugasan: {{ teacherAssignmentPeriod(t) }}
+                  </small>
+                </span>
+                <UiButton
+                  variant="text"
+                  type="button"
+                  :disabled="!canChangeAssignment"
+                  @click="unassignTeacherClass(t.class_id)"
                 >
-                <UiButton variant="text" type="button" @click="unassignTeacherClass(t.class_id)">
                   Lepas
                 </UiButton>
               </li>
@@ -839,18 +1022,44 @@ function closeCreate(): void {
                 Belum ada penugasan kelas.
               </li>
             </ul>
+            <div v-if="classOptionsError">
+              <p class="st-alert st-alert--error" role="alert">Pilihan kelas belum dapat dimuat.</p>
+              <UiButton
+                variant="secondary"
+                type="button"
+                data-testid="retry-kelas-options"
+                @click="loadClassOptions"
+              >
+                Coba lagi muat kelas
+              </UiButton>
+            </div>
             <form class="master-data__form" @submit.prevent="assignTeacherClass">
               <label>
                 Tambah penugasan kelas
-                <UiSelect v-model="selectedTeacherClass" aria-label="Pilih kelas untuk guru">
-                  <option value="">Pilih kelas…</option>
+                <UiSelect
+                  v-model="selectedTeacherClass"
+                  aria-label="Pilih kelas untuk guru"
+                  :disabled="!canChangeAssignment || isLoadingClassOptions || classOptionsError"
+                >
+                  <option value="">
+                    {{ isLoadingClassOptions ? 'Memuat pilihan kelas…' : 'Pilih kelas…' }}
+                  </option>
                   <option v-for="c in availableTeacherClasses" :key="c.id" :value="c.id">
                     {{ c.code }} - {{ c.name }}
                   </option>
                 </UiSelect>
               </label>
               <div class="master-data__form-actions">
-                <UiButton variant="secondary" type="submit" :disabled="!selectedTeacherClass">
+                <UiButton
+                  variant="secondary"
+                  type="submit"
+                  :disabled="
+                    !canChangeAssignment ||
+                    !selectedTeacherClass ||
+                    isLoadingClassOptions ||
+                    classOptionsError
+                  "
+                >
                   Tugaskan
                 </UiButton>
               </div>
@@ -863,10 +1072,15 @@ function closeCreate(): void {
             <p class="accounts-view__hint">
               Data yang dibaca laboran dibatasi pada laboratorium yang ditugaskan.
             </p>
-            <ul class="accounts-view__assignments">
+            <ul v-if="assignmentReadState === 'ready'" class="accounts-view__assignments">
               <li v-for="a in assignments" :key="a.laboratory_id">
                 <span>{{ a.code }} - {{ a.name }}</span>
-                <UiButton variant="text" type="button" @click="unassignLab(a.laboratory_id)">
+                <UiButton
+                  variant="text"
+                  type="button"
+                  :disabled="!canChangeAssignment"
+                  @click="unassignLab(a.laboratory_id)"
+                >
                   Lepas
                 </UiButton>
               </li>
@@ -874,15 +1088,35 @@ function closeCreate(): void {
                 Belum ada penugasan laboratorium.
               </li>
             </ul>
+            <div v-if="labOptionsError">
+              <p class="st-alert st-alert--error" role="alert">
+                Pilihan laboratorium belum dapat dimuat.
+              </p>
+              <UiButton
+                variant="secondary"
+                type="button"
+                data-testid="retry-laboratorium-options"
+                @click="loadLabs"
+              >
+                Coba lagi muat laboratorium
+              </UiButton>
+            </div>
             <label class="accounts-view__field">
               Tambah laboratorium
               <UiSelect
                 aria-label="Pilih lab untuk laboran"
+                :disabled="!canChangeAssignment || isLoadingLabOptions || labOptionsError"
                 @change="
-                  (e: Event) => assignLab((e.target as HTMLSelectElement | null)?.value ?? '')
+                  (event: Event) => {
+                    const input = event.target as HTMLSelectElement
+                    assignLab(input.value)
+                    input.value = ''
+                  }
                 "
               >
-                <option value="">Pilih laboratorium…</option>
+                <option value="">
+                  {{ isLoadingLabOptions ? 'Memuat pilihan laboratorium…' : 'Pilih laboratorium…' }}
+                </option>
                 <option v-for="lab in laboratories" :key="lab.id" :value="lab.id">
                   {{ lab.code }} - {{ lab.name }}
                 </option>

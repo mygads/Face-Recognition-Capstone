@@ -32,11 +32,19 @@ if ($version -lt [version]'3.11') {
 }
 
 $venv = Join-Path $repoRoot '.venv-edge-agent'
-if (-not (Test-Path (Join-Path $venv 'Scripts/python.exe'))) {
+$venvPython = Join-Path $venv 'Scripts/python.exe'
+$venvRecovery = 'The .venv-edge-agent environment is missing a working Python 3.11+ interpreter. Stop the agent, move only .venv-edge-agent aside, then rerun setup. Leave device config, token, and queue in place.'
+if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
+    if (Test-Path -LiteralPath $venv) { throw $venvRecovery }
     & py -3 -m venv $venv
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the edge-agent Python environment.' }
 }
-$venvPython = Join-Path $venv 'Scripts/python.exe'
+try {
+    & $venvPython -c 'import sys; raise SystemExit(sys.version_info < (3, 11))' 2>$null
+} catch {
+    throw $venvRecovery
+}
+if ($LASTEXITCODE -ne 0) { throw $venvRecovery }
 & $venvPython -m pip install -e (Join-Path $repoRoot 'apps/edge-agent[camera]') -e (Join-Path $repoRoot 'libs/recognition-core[opencv]')
 if ($LASTEXITCODE -ne 0) { throw 'Could not install edge-agent packages.' }
 
@@ -47,6 +55,10 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 if ($LASTEXITCODE -ne 0) { throw 'Could not protect the local Presensi data directory.' }
 
 $tokenPath = Join-Path $dataDirectory 'device.token'
+$configPath = Join-Path $repoRoot 'apps/edge-agent/config/edge-agent.yaml'
+$setupHelper = Join-Path $repoRoot 'scripts/apply_device_setup.py'
+& $venvPython $setupHelper --config $configPath --token-file $tokenPath --recover-only
+if ($LASTEXITCODE -ne 0) { throw 'Recovery from a previous device setup could not be completed.' }
 $replaceToken = $false
 if (Test-Path -LiteralPath $tokenPath) {
     $replace = Read-Host 'A token file exists. Replace it with the token in this setup bundle? [y/N]'
@@ -56,10 +68,9 @@ if (Test-Path -LiteralPath $tokenPath) {
     $replaceToken = $true
 }
 
-$configPath = Join-Path $repoRoot 'apps/edge-agent/config/edge-agent.yaml'
 $statePath = Join-Path $dataDirectory 'state'
 $helperArgs = @(
-    (Join-Path $repoRoot 'scripts/apply_device_setup.py'),
+    $setupHelper,
     '--bundle', $resolvedBundle,
     '--config', $configPath,
     '--token-file', $tokenPath,
@@ -113,10 +124,18 @@ $runtimeStatus = $LASTEXITCODE
 if ($runtimeStatus -eq 0) {
     $startNow = Read-Host 'Start camera and heartbeat now? Recognition remains paused until thresholds are calibrated. [Y/n]'
     if ($startNow -notin @('n', 'N', 'no', 'NO')) {
-        Write-Host 'Agent is running. Press Ctrl+C to stop this commissioning run.'
+        Write-Host 'Starting agent. Press Ctrl+C to stop this commissioning run.'
         & $agent --config $configPath run
+        $runStatus = $LASTEXITCODE
+        # 130 and Windows STATUS_CONTROL_C_EXIT represent a console interrupt.
+        if ($runStatus -in @(130, -1073741510, 3221225786)) {
+            Write-Host 'Commissioning run stopped by operator.'
+        } elseif ($runStatus -ne 0) {
+            throw "Device setup was saved, but the agent exited with code $runStatus. Check agent output before retrying."
+        }
     }
 } else {
     Write-Warning 'Resolve API, credential, model, or camera issues shown in the status output before starting the agent.'
     Write-Host "After those issues are fixed: `"$agent`" --config `"$configPath`" run"
+    throw "Device setup was saved, but readiness failed with code $runtimeStatus. Fix the reported issues before starting the agent."
 }

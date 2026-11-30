@@ -3,6 +3,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from psycopg.errors import UniqueViolation
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -248,7 +249,8 @@ def add_class_laboratory(
         raise ApiProblem(404, "class_not_found", "Kelas tidak ditemukan.")
     if lab is None:
         raise ApiProblem(404, "laboratory_not_found", "Laboratorium tidak ditemukan.")
-    existing = session.get(ClassLaboratory, (request.class_id, request.laboratory_id))
+    mapping_key = (request.class_id, request.laboratory_id)
+    existing = session.get(ClassLaboratory, mapping_key)
     if existing is None:
         session.add(
             ClassLaboratory(
@@ -266,7 +268,21 @@ def add_class_laboratory(
                 after_state={"laboratory_id": str(request.laboratory_id)},
             )
         )
-        session.commit()
+        try:
+            session.commit()
+        except IntegrityError as exc:
+            session.rollback()
+            # A concurrent request may have inserted this exact pair. Treat
+            # only that primary-key conflict as the existing idempotent success.
+            original = exc.orig
+            if not (
+                isinstance(original, UniqueViolation)
+                and original.diag.table_name == "class_laboratories"
+                and original.diag.constraint_name
+                in {"pk_class_laboratories", "class_laboratories_pkey"}
+                and session.get(ClassLaboratory, mapping_key) is not None
+            ):
+                raise
     return {
         "class_id": str(request.class_id),
         "laboratory_id": str(request.laboratory_id),

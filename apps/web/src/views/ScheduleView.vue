@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { todayLocalISO } from '../utils/dateFormat'
 import {
   createSchedule,
@@ -75,6 +75,8 @@ const search = ref('')
 const weekdayFilter = ref('')
 const statusFilter = ref('active')
 const isLoading = ref(false)
+let rowsRequest: AbortController | null = null
+let disposed = false
 const isSaving = ref(false)
 const errorMessage = ref<string | null>(null)
 const formError = ref<string | null>(null)
@@ -106,14 +108,22 @@ const scopedTeacherHint = computed(() => {
     return 'Pilih kelas, laboratorium, dan tanggal berlaku terlebih dahulu.'
   }
   if (scopedTeachersLoading.value) return 'Memuat daftar guru yang ditugaskan…'
-  if (scopedTeachersError.value) return 'Daftar guru belum dapat dimuat. Pilih ulang data jadwal.'
+  if (scopedTeachersError.value)
+    return 'Daftar guru belum dapat dimuat. Coba lagi tanpa mengubah jadwal.'
   if (!availableTeachers.value.length) {
     return 'Belum ada guru yang dapat dipilih. Minta admin menghubungkan kelas ke lab dan menugaskan guru pada tanggal jadwal.'
   }
   return 'Hanya guru aktif dengan penugasan kelas pada tanggal ini yang ditampilkan.'
 })
 
-async function loadScopedTeachers(): Promise<void> {
+function retryScopedTeachers(): void {
+  if (scopedTeachersLoading.value || !scopedTeachersError.value) return
+  if (formError.value === scopedTeacherHint.value) formError.value = null
+  void loadScopedTeachers(true)
+}
+
+async function loadScopedTeachers(retrying = false): Promise<void> {
+  const previousTeacher = form.value.teacher_user_id
   const request = ++teachersRequest
   scopedTeachers.value = []
   scopedTeachersError.value = false
@@ -140,12 +150,13 @@ async function loadScopedTeachers(): Promise<void> {
     scopedTeachers.value = choices
     if (!availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id)) {
       form.value.teacher_user_id =
-        availableTeachers.value.length === 1 ? (availableTeachers.value[0]?.id ?? '') : ''
+        (!retrying || !previousTeacher) && availableTeachers.value.length === 1
+          ? (availableTeachers.value[0]?.id ?? '')
+          : ''
     }
   } catch {
     if (request === teachersRequest) {
       scopedTeachersError.value = true
-      form.value.teacher_user_id = legacyTeacher.value?.id ?? ''
     }
   } finally {
     if (request === teachersRequest) scopedTeachersLoading.value = false
@@ -177,18 +188,18 @@ const deleteError = ref<string | null>(null)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
 function emptyForm(): ScheduleForm {
-  const now = new Date()
-  const localDate = todayLocalISO()
+  const timezone = 'Asia/Jakarta'
+  const scheduleDay = todayInTimezone(timezone)
   return {
     class_id: '',
     laboratory_id: '',
     teacher_user_id: '',
     subject: '',
-    weekday: (now.getDay() + 6) % 7,
+    weekday: (dateValue(scheduleDay).getUTCDay() + 6) % 7,
     start_time: '09:00',
     end_time: '10:00',
-    timezone_name: 'Asia/Jakarta',
-    effective_from: localDate,
+    timezone_name: timezone,
+    effective_from: scheduleDay,
     effective_through: '',
     is_active: true,
   }
@@ -317,6 +328,12 @@ const duplicateSourceWillEnd = computed(() => {
 })
 
 async function loadRows(): Promise<void> {
+  if (disposed) return
+  const previous = rowsRequest
+  const controller = new AbortController()
+  rowsRequest = controller
+  previous?.abort()
+  const isCurrent = () => rowsRequest === controller && !disposed
   isLoading.value = true
   errorMessage.value = null
   try {
@@ -331,44 +348,113 @@ async function loadRows(): Promise<void> {
         : dayScope.value === 'week'
           ? { starts_on: weekStartDate, ends_on: weekEndDate }
           : {}
-    const result = await listSchedules({
-      limit: pageSize,
-      offset: page.value * pageSize,
-      search: search.value || undefined,
-      weekday: weekdayFilter.value === '' ? undefined : Number(weekdayFilter.value),
-      is_active: statusFilter.value === 'all' ? undefined : statusFilter.value === 'active',
-      ...dateRange,
-    })
+    const result = await listSchedules(
+      {
+        limit: pageSize,
+        offset: page.value * pageSize,
+        search: search.value || undefined,
+        weekday: weekdayFilter.value === '' ? undefined : Number(weekdayFilter.value),
+        is_active: statusFilter.value === 'all' ? undefined : statusFilter.value === 'active',
+        ...dateRange,
+      },
+      controller.signal,
+    )
+    if (!isCurrent()) return
     rows.value = result.items
     total.value = result.pagination.total
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (isCurrent()) errorMessage.value = formatError(error)
   } finally {
-    isLoading.value = false
+    if (isCurrent()) {
+      rowsRequest = null
+      isLoading.value = false
+    }
   }
 }
 
+const OPTION_PAGE_SIZE = 100
+const MAX_OPTION_PAGES = 100
+let optionsRequestPending = false
+
+async function readScheduleOptions<T extends { id: string }>(
+  readPage: (
+    offset: number,
+  ) => Promise<{ items: T[]; pagination: { total: number; offset: number } }>,
+  isCurrent: () => boolean,
+): Promise<T[] | null> {
+  const rows = new Map<string, T>()
+  let offset = 0
+  let expectedTotal: number | undefined
+  // Publish an all-or-nothing option set so missing pages never look like
+  // ineligible classes or labs. Keep each catalog sequential and bounded.
+  for (let index = 0; index < MAX_OPTION_PAGES; index += 1) {
+    if (!isCurrent()) return null
+    const page = await readPage(offset)
+    if (!isCurrent()) return null
+    expectedTotal ??= page.pagination.total
+    if (
+      page.pagination.offset !== offset ||
+      !Number.isSafeInteger(expectedTotal) ||
+      expectedTotal !== page.pagination.total ||
+      page.items.length > OPTION_PAGE_SIZE ||
+      offset + page.items.length > expectedTotal
+    ) {
+      throw new Error('Pilihan jadwal berubah saat dimuat.')
+    }
+    for (const item of page.items) {
+      if (!item.id || rows.has(item.id)) throw new Error('Pilihan jadwal berulang.')
+      rows.set(item.id, item)
+    }
+    offset += page.items.length
+    if (offset === expectedTotal) return [...rows.values()]
+    if (!page.items.length) throw new Error('Pilihan jadwal belum lengkap.')
+  }
+  throw new Error('Pilihan jadwal melebihi batas halaman.')
+}
+
 async function loadOptions(): Promise<void> {
+  if (disposed || optionsRequestPending || !canManageSchedule.value) return
+  optionsRequestPending = true
+  let reading = true
+  const isCurrent = () => !disposed && reading
   optionsState.value = 'loading'
   optionsError.value = null
   try {
-    const [classPage, labPage, teacherOptions] = await Promise.all([
-      listClasses({ limit: 100, offset: 0, is_active: true }),
-      listLaboratories({ limit: 100, offset: 0, is_active: true }),
+    const [classOptions, labOptions, teacherOptions] = await Promise.all([
+      readScheduleOptions(
+        (offset) => listClasses({ limit: OPTION_PAGE_SIZE, offset, is_active: true }),
+        isCurrent,
+      ),
+      readScheduleOptions(
+        (offset) => listLaboratories({ limit: OPTION_PAGE_SIZE, offset, is_active: true }),
+        isCurrent,
+      ),
       isDelegatedScheduler.value ? Promise.resolve([]) : listScheduleTeachers(),
     ])
-    classes.value = classPage.items
-    laboratories.value = labPage.items
+    if (!isCurrent() || !classOptions || !labOptions) return
+    classes.value = classOptions
+    laboratories.value = labOptions
     teachers.value = teacherOptions
     optionsState.value = 'ready'
   } catch (error) {
-    optionsError.value = formatError(error)
-    optionsState.value = 'error'
+    if (isCurrent()) {
+      optionsError.value = formatError(error)
+      optionsState.value = 'error'
+    }
+  } finally {
+    reading = false
+    optionsRequestPending = false
   }
 }
 
 onMounted(async () => {
   await Promise.all([loadRows(), loadOptions()])
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  rowsRequest?.abort()
+  rowsRequest = null
 })
 
 function submitFilters(): void {
@@ -390,6 +476,7 @@ function openCreate(): void {
 }
 
 function openEdit(schedule: Schedule): void {
+  if (optionsState.value !== 'ready') return
   selected.value = null
   originalSchedule.value = schedule
   editingId.value = schedule.id
@@ -454,6 +541,7 @@ async function submitDuplicate(): Promise<void> {
 }
 
 async function submitForm(): Promise<void> {
+  if (optionsState.value !== 'ready' || isSaving.value) return
   formError.value = null
   const missing: string[] = []
   if (!form.value.class_id) missing.push('Kelas')
@@ -463,6 +551,7 @@ async function submitForm(): Promise<void> {
   if (
     isDelegatedScheduler.value &&
     (scopedTeachersLoading.value ||
+      scopedTeachersError.value ||
       !availableTeachers.value.some(({ id }) => id === form.value.teacher_user_id))
   ) {
     formError.value =
@@ -639,7 +728,6 @@ function goToPage(nextPage: number): void {
       <p role="alert">Pilihan jadwal belum dapat dimuat. {{ optionsError }}</p>
       <UiButton variant="secondary" size="sm" @click="loadOptions">Muat ulang pilihan</UiButton>
     </div>
-    <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">{{ errorMessage }}</p>
     <p v-if="successMessage" class="st-alert st-alert--success" role="status">
       {{ successMessage }}
     </p>
@@ -719,9 +807,21 @@ function goToPage(nextPage: number): void {
       >
     </form>
 
-    <p v-if="isLoading" class="st-table__muted">Memuat jadwal…</p>
+    <p v-if="isLoading" class="st-table__muted" role="status">Memuat jadwal…</p>
+    <div v-else-if="errorMessage" class="st-alert st-alert--error">
+      <p role="alert">Jadwal belum dapat dimuat. {{ errorMessage }}</p>
+      <UiButton
+        variant="secondary"
+        size="sm"
+        type="button"
+        data-testid="retry-schedule-list"
+        @click="loadRows"
+      >
+        Muat ulang jadwal
+      </UiButton>
+    </div>
     <UiEmptyState
-      v-else-if="!rows.length && !errorMessage"
+      v-else-if="!rows.length"
       title="Belum ada jadwal yang cocok"
       :description="
         canManageSchedule
@@ -755,6 +855,7 @@ function goToPage(nextPage: number): void {
               v-if="canManageSchedule"
               type="button"
               class="st-rowbtn"
+              :disabled="optionsState !== 'ready'"
               @click="openEdit(schedule)"
             >
               <span class="st-material-icon" aria-hidden="true">edit</span> Ubah
@@ -784,6 +885,7 @@ function goToPage(nextPage: number): void {
     </div>
 
     <UiPagination
+      v-if="!isLoading && !errorMessage"
       :page="page + 1"
       :total-pages="totalPages"
       :total="total"
@@ -838,7 +940,11 @@ function goToPage(nextPage: number): void {
         >
           Duplikasi mingguan
         </UiButton>
-        <UiButton v-if="canManageSchedule" variant="primary" @click="selected && openEdit(selected)"
+        <UiButton
+          v-if="canManageSchedule"
+          variant="primary"
+          :disabled="optionsState !== 'ready'"
+          @click="selected && openEdit(selected)"
           >Ubah Jadwal</UiButton
         >
         <UiButton v-if="canManageSchedule" variant="danger-soft" @click="requestDelete(selected)">
@@ -1053,7 +1159,8 @@ function goToPage(nextPage: number): void {
             required
             :disabled="
               !canAssignTeacher ||
-              (isDelegatedScheduler && (scopedTeachersLoading || !availableTeachers.length))
+              (isDelegatedScheduler &&
+                (scopedTeachersLoading || scopedTeachersError || !availableTeachers.length))
             "
           >
             <option value="" disabled>Pilih guru</option>
@@ -1068,6 +1175,16 @@ function goToPage(nextPage: number): void {
               }}
             </option>
           </UiSelect>
+          <UiButton
+            v-if="isDelegatedScheduler && scopedTeachersError"
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="retry-scoped-teachers"
+            @click="retryScopedTeachers"
+          >
+            Coba lagi muat daftar guru
+          </UiButton>
         </UiField>
         <div class="st-grid2">
           <UiField label="Tanggal Mulai Berlaku" required>
@@ -1093,9 +1210,14 @@ function goToPage(nextPage: number): void {
       </form>
       <template #footer>
         <UiButton variant="secondary" @click="isFormOpen = false">Batal</UiButton>
-        <UiButton variant="primary" :disabled="isSaving" @click="submitForm">{{
-          isSaving ? 'Menyimpan…' : 'Simpan jadwal'
-        }}</UiButton>
+        <UiButton
+          variant="primary"
+          :disabled="
+            isSaving || (isDelegatedScheduler && (scopedTeachersLoading || scopedTeachersError))
+          "
+          @click="submitForm"
+          >{{ isSaving ? 'Menyimpan…' : 'Simpan jadwal' }}</UiButton
+        >
       </template>
     </UiDrawer>
   </div>

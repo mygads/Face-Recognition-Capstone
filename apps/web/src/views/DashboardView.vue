@@ -57,7 +57,9 @@ let attendanceSummaryRequest = 0
 
 const labs = ref<Laboratory[]>([])
 const devices = ref<Device[]>([])
+const deviceInventoryUnavailable = ref(false)
 const activeSessions = ref<AttendanceSession[]>([])
+const activeSessionsIncomplete = ref(false)
 const atRisk = ref<AtRiskStudentRow[]>([])
 const myClasses = ref<SchoolClass[]>([])
 const myLabs = ref<{ laboratory_id: string; code: string | null; name: string | null }[]>([])
@@ -100,9 +102,10 @@ const onlineDevices = computed(
   () => visibleDevices.value.filter((d) => (d.health_status ?? 'unknown') === 'online').length,
 )
 const queue = computed(() => {
+  // The API marks recent devices with queue trouble as warning, not offline.
   const reported = devices.value.filter(
     (device) =>
-      device.health_status === 'online' &&
+      (device.health_status === 'online' || device.health_status === 'warning') &&
       device.pending_events != null &&
       device.dead_letter_events != null,
   )
@@ -179,10 +182,46 @@ function openDatePicker(): void {
   }
 }
 
+const DEVICE_PAGE_SIZE = 100
+const MAX_DEVICE_PAGES = 20
+
+async function readDeviceInventory(): Promise<Device[]> {
+  const rows = new Map<string, Device>()
+  let expectedTotal: number | null = null
+  // Do not present the first slice as a complete inventory. If a changing
+  // device list cannot be read coherently, the operator can retry it.
+  for (let index = 0; index < MAX_DEVICE_PAGES; index += 1) {
+    const page = await listDevices({ limit: DEVICE_PAGE_SIZE, offset: rows.size })
+    const total = page.pagination.total
+    if (
+      !Number.isSafeInteger(total) ||
+      total < 0 ||
+      total > MAX_DEVICE_PAGES * DEVICE_PAGE_SIZE ||
+      (expectedTotal !== null && total !== expectedTotal) ||
+      page.items.length > DEVICE_PAGE_SIZE ||
+      rows.size + page.items.length > total
+    ) {
+      throw new Error('Inventaris kamera belum lengkap.')
+    }
+    expectedTotal = total
+    for (const row of page.items) {
+      if (!row.device_id || rows.has(row.device_id)) {
+        throw new Error('Inventaris kamera berubah saat dimuat.')
+      }
+      rows.set(row.device_id, row)
+    }
+    if (rows.size === total) return [...rows.values()]
+    if (!page.items.length) break
+  }
+  throw new Error('Inventaris kamera belum lengkap.')
+}
+
 async function load(): Promise<void> {
   isLoading.value = true
   pageError.value = null
   partialLoad.value = false
+  activeSessionsIncomplete.value = false
+  deviceInventoryUnavailable.value = false
   function withFallback<T, U>(request: Promise<T>, fallback: U): Promise<T | U> {
     return request.catch(() => {
       partialLoad.value = true
@@ -192,13 +231,12 @@ async function load(): Promise<void> {
   async function runningSessions(): Promise<AttendanceSession[]> {
     const pages = await Promise.all(
       (['active', 'manual_override'] as const).map((status) =>
-        withFallback(listAttendanceSessions({ status, limit: 100, offset: 0 }), {
-          items: [] as AttendanceSession[],
-        }),
+        withFallback(listAttendanceSessions({ status, limit: 100, offset: 0 }), null),
       ),
     )
+    activeSessionsIncomplete.value = pages.some((page) => page === null)
     const sessions = new Map<string, AttendanceSession>()
-    for (const page of pages) for (const item of page.items ?? []) sessions.set(item.id, item)
+    for (const page of pages) for (const item of page?.items ?? []) sessions.set(item.id, item)
     return [...sessions.values()].sort(
       (first, second) => Date.parse(second.opened_at) - Date.parse(first.opened_at),
     )
@@ -207,14 +245,15 @@ async function load(): Promise<void> {
     if (isAdmin.value) {
       const [labPage, devPage, running, riskPage] = await Promise.all([
         withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
-        withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] }),
+        withFallback(readDeviceInventory(), null),
         runningSessions(),
         withFallback(listAtRiskStudents({ limit: 25, offset: 0 }), {
           items: [] as AtRiskStudentRow[],
         }),
       ])
       labs.value = labPage.items ?? []
-      devices.value = devPage.items ?? []
+      deviceInventoryUnavailable.value = devPage === null
+      devices.value = devPage ?? []
       activeSessions.value = running
       atRisk.value = (riskPage.items ?? []) as AtRiskStudentRow[]
       await loadAttendanceSummary()
@@ -242,15 +281,14 @@ async function load(): Promise<void> {
       const [labPage, devPage, running] = await Promise.all([
         withFallback(listLaboratories({ limit: 100, offset: 0 }), { items: [] as Laboratory[] }),
         canOperateDevices.value
-          ? withFallback(listDevices({ limit: 100, offset: 0 }), { items: [] as Device[] })
-          : Promise.resolve({ items: [] as Device[] }),
+          ? withFallback(readDeviceInventory(), null)
+          : Promise.resolve([] as Device[]),
         canViewSessions.value ? runningSessions() : Promise.resolve([] as AttendanceSession[]),
       ])
       labs.value = (labPage.items ?? []).filter((l) => labNames.has(l.name))
       const assignedLabIds = new Set(myLabs.value.map((lab) => lab.laboratory_id))
-      devices.value = (devPage.items ?? []).filter((device) =>
-        assignedLabIds.has(device.laboratory_id),
-      )
+      deviceInventoryUnavailable.value = devPage === null
+      devices.value = (devPage ?? []).filter((device) => assignedLabIds.has(device.laboratory_id))
       activeSessions.value = running.filter((s) => labNames.has(s.laboratory_name))
     }
   } catch (error) {
@@ -332,18 +370,38 @@ onMounted(load)
           <UiCard>
             <p class="st-kpi__label">Sesi Praktikum Aktif</p>
             <p class="st-kpi__value">
-              {{ visibleSessions.length }} Sesi
+              <template v-if="!activeSessionsIncomplete"
+                >{{ visibleSessions.length }} Sesi</template
+              >
+              <template v-else-if="visibleSessions.length">
+                {{ visibleSessions.length }} sesi terverifikasi
+              </template>
               <UiBadge
-                :tone="visibleSessions.length ? 'present' : 'neutral'"
+                :tone="!activeSessionsIncomplete && visibleSessions.length ? 'present' : 'neutral'"
                 data-testid="dashboard-active-session-status"
               >
-                {{ visibleSessions.length ? 'Berjalan' : 'Tidak aktif' }}
+                {{
+                  activeSessionsIncomplete
+                    ? visibleSessions.length
+                      ? 'Data sebagian'
+                      : 'Belum diketahui'
+                    : visibleSessions.length
+                      ? 'Berjalan'
+                      : 'Tidak aktif'
+                }}
               </UiBadge>
             </p>
           </UiCard>
           <UiCard>
             <p class="st-kpi__label">Kesiapan Perangkat Kamera</p>
-            <p class="st-kpi__value">
+            <p
+              v-if="deviceInventoryUnavailable"
+              class="st-kpi__value"
+              data-testid="dashboard-device-kpi"
+            >
+              Belum diketahui
+            </p>
+            <p v-else class="st-kpi__value" data-testid="dashboard-device-kpi">
               {{ onlineDevices }} / {{ visibleDevices.length }}
               <UiBadge :tone="onlineDevices ? 'present' : 'neutral'"
                 >Online
@@ -428,7 +486,10 @@ onMounted(load)
             subtitle="Status sesi saat ini"
           >
             <template #header>
-              <UiBadge :tone="labOnline(lab.name) > 0 ? 'present' : 'neutral'">
+              <UiBadge v-if="deviceInventoryUnavailable" tone="neutral"
+                >Status kamera belum diketahui</UiBadge
+              >
+              <UiBadge v-else :tone="labOnline(lab.name) > 0 ? 'present' : 'neutral'">
                 {{
                   labDeviceCount(lab.name)
                     ? `${labOnline(lab.name)}/${labDeviceCount(lab.name)} Kamera Siap`
@@ -453,8 +514,16 @@ onMounted(load)
               </div>
               <UiEmptyState
                 v-if="!sessionsForLab(lab.name).length"
-                title="Tidak ada sesi aktif"
-                description="Belum ada sesi berjalan di laboratorium ini."
+                :title="
+                  activeSessionsIncomplete
+                    ? 'Status sesi belum dapat dipastikan'
+                    : 'Tidak ada sesi aktif'
+                "
+                :description="
+                  activeSessionsIncomplete
+                    ? 'Sebagian daftar sesi belum dapat dimuat.'
+                    : 'Belum ada sesi berjalan di laboratorium ini.'
+                "
               />
             </div>
           </UiCard>
@@ -529,6 +598,13 @@ onMounted(load)
           >
         </UiPageHeader>
 
+        <p
+          v-if="activeSessionsIncomplete && activeSessions.length"
+          class="st-table__muted"
+          role="status"
+        >
+          Sebagian daftar sesi belum dapat dimuat.
+        </p>
         <UiCard v-if="activeSessions[0]" :title="activeSessions[0].subject">
           <template #header>
             <UiBadge tone="present">Sedang Berlangsung</UiBadge>
@@ -543,8 +619,14 @@ onMounted(load)
         </UiCard>
         <UiEmptyState
           v-else
-          title="Tidak ada sesi aktif"
-          description="Belum ada praktikum berjalan pada kelas penugasan Anda."
+          :title="
+            activeSessionsIncomplete ? 'Status sesi belum dapat dipastikan' : 'Tidak ada sesi aktif'
+          "
+          :description="
+            activeSessionsIncomplete
+              ? 'Sebagian daftar sesi belum dapat dimuat.'
+              : 'Belum ada praktikum berjalan pada kelas penugasan Anda.'
+          "
         />
 
         <div class="st-grid2">
@@ -652,7 +734,13 @@ onMounted(load)
             <UiCard
               v-if="canViewSessions"
               title="Sesi Presensi"
-              :subtitle="`${activeSessions.length} sesi berjalan pada lab penugasan Anda.`"
+              :subtitle="
+                activeSessionsIncomplete
+                  ? activeSessions.length
+                    ? `${activeSessions.length} sesi terverifikasi (data sebagian).`
+                    : 'Status sesi belum dapat dipastikan.'
+                  : `${activeSessions.length} sesi berjalan pada lab penugasan Anda.`
+              "
             >
               <UiButton variant="primary" @click="go('/app/sessions')">Pantau sesi</UiButton>
             </UiCard>
@@ -673,7 +761,7 @@ onMounted(load)
           <UiEmptyState
             v-if="!queue.reported"
             title="Status antrean belum tersedia"
-            description="Perangkat harus online dan mengirim laporan antrean terlebih dahulu."
+            description="Perangkat perlu terhubung dan mengirim laporan antrean lengkap."
           />
           <template v-else>
             <p class="st-kpi__value">

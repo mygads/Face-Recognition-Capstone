@@ -484,18 +484,32 @@ def _kiosk_allowed_origins(preview_raw: object) -> list[str]:
     return origins
 
 
+def _require_setup_complete(config: Path) -> None:
+    marker = config.with_name(f".{config.name}.setup-journal.json")
+    try:
+        marker.lstat()
+    except FileNotFoundError:
+        return
+    raise EdgeConfigError(
+        "Device setup was interrupted or is in progress; stop the agent and "
+        "run the setup helper with --recover-only before starting it."
+    )
+
+
 def load_config(
     path: str | Path,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> EdgeConfig:
     config_path = Path(path).expanduser().resolve()
+    _require_setup_complete(config_path)
     if not config_path.is_file():
         raise EdgeConfigError(f"Configuration file does not exist: {config_path}")
     try:
         loaded = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise EdgeConfigError("Could not read the YAML configuration file.") from exc
+    _require_setup_complete(config_path)
     data = _mapping(loaded, "configuration")
     variables = os.environ if environ is None else environ
     for name, (section, key, _) in _ENVIRONMENT_OVERRIDES.items():

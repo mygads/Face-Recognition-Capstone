@@ -1,6 +1,8 @@
-import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
+import { flushPromises, mount, RouterLinkStub, type VueWrapper } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
+import { ApiError } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import EwsView from './EwsView.vue'
 
@@ -71,7 +73,7 @@ function mountFor(permissions: string[]) {
       permissions,
     },
   })
-  return mount(EwsView, { global: { plugins: [pinia], stubs: { RouterLink: true } } })
+  return mount(EwsView, { global: { plugins: [pinia], stubs: { RouterLink: RouterLinkStub } } })
 }
 
 async function openRow(wrapper: VueWrapper, index: number) {
@@ -83,6 +85,7 @@ beforeEach(() => {
   api.listAtRiskStudents.mockResolvedValue({
     items: [student('a', 'Siswa Alfa'), student('b', 'Siswa Beta')],
     pagination: { total: 2, limit: 20, offset: 0 },
+    generated_at: '2026-11-15T18:00:00Z',
     effective_window_days: 30,
     effective_absence_pct_threshold: 20,
     effective_late_count_threshold: 3,
@@ -92,6 +95,122 @@ beforeEach(() => {
 })
 
 describe('EWS detail isolation', () => {
+  it('recovers an initially failed watchlist without reloading the browser', async () => {
+    api.listAtRiskStudents.mockRejectedValueOnce(new Error('Temporary read failure'))
+    const wrapper = mountFor(['ews_read'])
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('Peringatan dini belum dapat dimuat')
+      expect(wrapper.text()).not.toContain('Belum ada siswa yang perlu perhatian')
+      await wrapper.get('[data-testid="reload-ews-watchlist"]').trigger('click')
+      await flushPromises()
+      expect(api.listAtRiskStudents.mock.calls).toEqual([
+        [{ limit: 20, offset: 0 }],
+        [{ limit: 20, offset: 0 }],
+      ])
+      expect(wrapper.findAll('[data-testid="ews-row"]')).toHaveLength(2)
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('retries the failed page, keeping last successful rows and disabling detail during the read', async () => {
+    const original = await api.listAtRiskStudents()
+    api.listAtRiskStudents.mockReset()
+    const retry = deferred<unknown>()
+    api.listAtRiskStudents
+      .mockResolvedValueOnce({ ...original, pagination: { total: 21, limit: 20, offset: 0 } })
+      .mockRejectedValueOnce(new Error('Page two failed'))
+      .mockReturnValueOnce(retry.promise)
+    const wrapper = mountFor(['ews_read'])
+    try {
+      await flushPromises()
+      await wrapper.get('[aria-label="Halaman 2"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Halaman 2 belum dapat dimuat')
+      expect(wrapper.get('[aria-current="page"]').text()).toBe('1')
+      await wrapper.get('[data-testid="reload-ews-watchlist"]').trigger('click')
+      expect(
+        wrapper.findAll('[data-testid="ews-row"]')[0].get('button').attributes('disabled'),
+      ).toBeDefined()
+      retry.resolve({
+        ...original,
+        items: [student('c', 'Siswa Gamma')],
+        pagination: { total: 21, limit: 20, offset: 20 },
+      })
+      await flushPromises()
+      expect(api.listAtRiskStudents.mock.calls.map(([query]) => query.offset)).toEqual([0, 20, 20])
+      expect(wrapper.get('[aria-current="page"]').text()).toBe('2')
+      expect(wrapper.text()).toContain('Siswa Gamma')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('retries only the failed drawer reads and discards their completion after close', async () => {
+    const lateNotes = deferred<unknown>()
+    api.listEwsFollowUps
+      .mockRejectedValueOnce(new Error('Temporary note read failure'))
+      .mockReturnValueOnce(lateNotes.promise)
+      .mockResolvedValueOnce([note('b1', 'Catatan untuk Beta')])
+    api.listAttendanceReportRows
+      .mockRejectedValueOnce(new Error('Temporary report read failure'))
+      .mockResolvedValue({ items: [trigger('Sesi ditemukan')] })
+    const wrapper = mountFor(['ews_read', 'reports_read', 'ews_follow_up'])
+    try {
+      await flushPromises()
+      await openRow(wrapper, 0)
+      await flushPromises()
+      await wrapper.get('[data-testid="ews-note-input"]').setValue('Belum kirim')
+      expect(wrapper.get('[data-testid="ews-note-save"]').attributes('disabled')).toBeDefined()
+      await wrapper.get('form').trigger('submit.prevent')
+      expect(api.createEwsFollowUp).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="retry-ews-triggers"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="ews-detail"]').text()).toContain('Sesi ditemukan')
+      expect(api.listEwsFollowUps.mock.calls.map(([id]) => id)).toEqual(['a'])
+      await wrapper.get('[data-testid="retry-ews-notes"]').trigger('click')
+      expect(api.listEwsFollowUps.mock.calls.map(([id]) => id)).toEqual(['a', 'a'])
+      expect(api.listAttendanceReportRows).toHaveBeenCalledTimes(4)
+      await wrapper.get('.st-drawer__close').trigger('click')
+      await openRow(wrapper, 1)
+      lateNotes.resolve([note('a1', 'Catatan Alpha terlambat')])
+      await flushPromises()
+      expect(wrapper.get('[data-testid="ews-detail"]').text()).toContain('Catatan untuk Beta')
+      expect(wrapper.text()).not.toContain('Catatan Alpha terlambat')
+      expect(api.createEwsFollowUp).not.toHaveBeenCalled()
+      expect(api.updateEwsFollowUp).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('a failed post-save read can be retried without submitting the note again', async () => {
+    api.createEwsFollowUp.mockResolvedValueOnce({})
+    api.listEwsFollowUps
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('Read after save failed'))
+      .mockResolvedValueOnce([note('a1', 'Catatan tersimpan')])
+    const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+    try {
+      await flushPromises()
+      await openRow(wrapper, 0)
+      await flushPromises()
+      await wrapper.get('[data-testid="ews-note-input"]').setValue('Catatan tersimpan')
+      await wrapper.get('form').trigger('submit.prevent')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Catatan tindak lanjut tersimpan.')
+      await wrapper.get('[data-testid="retry-ews-notes"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.findAll('[data-testid="ews-note"]')).toHaveLength(1)
+      expect(api.createEwsFollowUp).toHaveBeenCalledExactlyOnceWith('a', 'Catatan tersimpan')
+      expect(api.listEwsFollowUps.mock.calls.map(([id]) => id)).toEqual(['a', 'a', 'a'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('does not fetch restricted session details for EWS-only accounts', async () => {
     api.listEwsFollowUps.mockResolvedValueOnce([note('a1', 'Catatan Alfa')])
     const wrapper = mountFor(['ews_read'])
@@ -203,13 +322,30 @@ describe('EWS detail isolation', () => {
     wrapper.unmount()
   })
 
-  it('filters before pagination, merges the five newest triggers, and uses Jakarta dates', async () => {
-    vi.setSystemTime(new Date('2026-11-15T18:00:00Z'))
+  it('shows an unavailable trigger period instead of querying an unrelated day', async () => {
+    const snapshot = await api.listAtRiskStudents()
+    api.listAtRiskStudents.mockResolvedValueOnce({ ...snapshot, generated_at: 'invalid' })
+    const wrapper = mountFor(['ews_read', 'reports_read'])
+    try {
+      await flushPromises()
+      await openRow(wrapper, 0)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="ews-detail"]').text()).toContain(
+        'Waktu daftar pantauan belum tersedia',
+      )
+      expect(api.listAttendanceReportRows).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('filters before pagination and uses the server watchlist day in Jakarta, not the device clock', async () => {
+    vi.setSystemTime(new Date('2026-12-02T03:00:00Z'))
     try {
       api.listAttendanceReportRows.mockImplementation(({ status }) =>
         Promise.resolve({
           items: (status === 'absent' ? [12, 10, 8, 6, 4] : [13, 11, 9, 7, 5]).map((day) =>
-            trigger(`Sesi ${day}`, status, `2026-11-${String(day).padStart(2, '0')}T00:00:00Z`),
+            trigger(`Sesi ${day}`, status, `2026-11-${String(day).padStart(2, '0')}T17:05:00Z`),
           ),
         }),
       )
@@ -221,16 +357,19 @@ describe('EWS detail isolation', () => {
         student_id: 'a',
         starts_on: '2026-10-17',
         ends_on: '2026-11-16',
+        opened_through: '2026-11-15T18:00:00.000Z',
         timezone_name: 'Asia/Jakarta',
         limit: 5,
       }
       expect(api.listAttendanceReportRows.mock.calls).toEqual([
-        [{ ...query, status: 'absent' }],
+        [{ ...query, status: 'absent', closed_through: '2026-11-15T18:00:00.000Z' }],
         [{ ...query, status: 'late' }],
       ])
       expect(
         wrapper.findAll('.st-ewslist__item .st-listrow__title').map((row) => row.text()),
       ).toEqual(['Sesi 13', 'Sesi 12', 'Sesi 11', 'Sesi 10', 'Sesi 9'])
+      expect(wrapper.text()).toContain('00.05')
+      expect(wrapper.text()).toContain('Sesi terkait pemicu EWS (WIB)')
       expect(wrapper.text()).toContain('≥ 3 sesi')
       expect(wrapper.text()).toContain('≥ 20%')
       wrapper.unmount()
@@ -238,4 +377,93 @@ describe('EWS detail isolation', () => {
       vi.useRealTimers()
     }
   })
+})
+
+it.each([false, true])(
+  'keeps a literal student number in the reports link (follow-up=%s)',
+  async (followUp) => {
+    const original = await api.listAtRiskStudents()
+    api.listAtRiskStudents.mockResolvedValueOnce({
+      ...original,
+      items: [{ ...student('a', 'Siswa Sintetis'), student_number: 'LAB+01' }],
+    })
+    const wrapper = mountFor(['ews_read', 'reports_read', ...(followUp ? ['ews_follow_up'] : [])])
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/app/reports', component: { template: '<div />' } }],
+    })
+    try {
+      await flushPromises()
+      await openRow(wrapper, 0)
+      await flushPromises()
+      const link = wrapper.get('[data-testid="ews-detail"]').getComponent(RouterLinkStub)
+      expect(link.text()).toBe('Lihat Laporan Siswa')
+      const resolved = router.resolve(link.props('to'))
+      expect(router.resolve(resolved.fullPath).query).toEqual({ student_number: 'LAB+01' })
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)
+
+it('requires a history read and explicit user choice after an uncertain note creation', async () => {
+  api.createEwsFollowUp.mockRejectedValueOnce(new TypeError('Connection closed after commit'))
+  const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+  try {
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    const input = wrapper.get<HTMLTextAreaElement>('[data-testid="ews-note-input"]')
+    const form = wrapper.get('form:has([data-testid="ews-note-input"])')
+    await input.setValue('Catatan sintetis disimpan')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Catatan mungkin sudah tersimpan')
+    expect(input.element.value).toBe('Catatan sintetis disimpan')
+    expect(wrapper.get('[data-testid="ews-note-save"]').attributes('disabled')).toBeDefined()
+    await form.trigger('submit')
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+    api.listEwsFollowUps.mockRejectedValueOnce(new Error('History not available'))
+    await wrapper.get('[data-testid="check-ews-note-after-unknown"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="allow-ews-note-resend"]').exists()).toBe(false)
+    api.listEwsFollowUps.mockResolvedValueOnce([
+      note('unknown-confirmed', 'Catatan sintetis disimpan'),
+    ])
+    await wrapper.get('[data-testid="retry-ews-notes"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ews-note"]').text()).toContain('Catatan sintetis disimpan')
+    expect(api.listEwsFollowUps).toHaveBeenCalledTimes(3)
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="allow-ews-note-resend"]').trigger('click')
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+    api.createEwsFollowUp.mockResolvedValueOnce({})
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('allows ordinary correction of a definitively rejected note', async () => {
+  api.createEwsFollowUp.mockRejectedValueOnce(
+    Object.assign(new ApiError(422, 'empty_note', 'Catatan ditolak.'), { status: 422 }),
+  )
+  const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+  try {
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    const input = wrapper.get<HTMLInputElement>('[data-testid="ews-note-input"]')
+    await input.setValue('Catatan sintetis ditolak')
+    await wrapper.get('form:has([data-testid="ews-note-input"])').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Catatan mungkin sudah tersimpan')
+    expect(wrapper.get('[data-testid="ews-note-save"]').attributes('disabled')).toBeUndefined()
+    expect(input.element.value).toBe('Catatan sintetis ditolak')
+    expect(api.listEwsFollowUps).toHaveBeenCalledTimes(1)
+  } finally {
+    wrapper.unmount()
+  }
 })

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ApiError,
   createKiosk,
@@ -45,6 +45,9 @@ const isCreatingKiosk = ref(false)
 const registrationError = ref<string | null>(null)
 const editingKioskId = ref<string | null>(null)
 const kioskEditError = ref<string | null>(null)
+const isSavingKioskEdit = ref(false)
+const previousKioskEditError = ref<string | null>(null)
+let kioskEditGeneration = 0
 const editingKiosk = computed(
   () => kiosks.value.find((kiosk) => kiosk.id === editingKioskId.value) ?? null,
 )
@@ -58,9 +61,18 @@ const kioskPendingRevoke = ref<Kiosk | null>(null)
 const isRevoking = ref(false)
 const revokeError = ref<string | null>(null)
 const isLoading = ref(false)
+const hasLoadedRegistry = ref(false)
 const error = ref<string | null>(null)
 const message = ref<string | null>(null)
-const lastPin = ref<string | null>(null)
+const pinIssuingKioskId = ref<string | null>(null)
+const issuedPin = ref<{ kioskId: string; displayName: string; value: string } | null>(null)
+const pinError = ref<string | null>(null)
+const registryRoot = ref<HTMLElement | null>(null)
+const pinReceipt = ref<HTMLElement | null>(null)
+const pinReceiptHeading = ref<HTMLElement | null>(null)
+let pinReceiptTrigger: HTMLButtonElement | null = null
+let loadGeneration = 0
+let disposed = false
 const form = ref({
   device_id: '',
   display_name: '',
@@ -87,38 +99,88 @@ function formatError(err: unknown): string {
   return 'Data layar presensi belum dapat dimuat.'
 }
 
+const REGISTRY_PAGE_SIZE = 100
+const REGISTRY_MAX_PAGES = 100
+
+async function readRegistryPages<T>(
+  readPage: (query: { limit: number; offset: number }) => Promise<{
+    items: T[]
+    pagination: { total: number }
+  }>,
+  keyOf: (item: T) => string,
+  isCurrent: () => boolean,
+): Promise<T[]> {
+  const rows = new Map<string, T>()
+  let offset = 0
+  let expectedTotal: number | undefined
+  // Never publish or act on the first slice as if it were a complete registry.
+  for (let pageNumber = 0; pageNumber < REGISTRY_MAX_PAGES; pageNumber += 1) {
+    if (!isCurrent()) return []
+    const page = await readPage({ limit: REGISTRY_PAGE_SIZE, offset })
+    if (!isCurrent()) return []
+    const total = page.pagination.total
+    if (
+      !Number.isSafeInteger(total) ||
+      total < 0 ||
+      (expectedTotal !== undefined && expectedTotal !== total) ||
+      page.items.length > REGISTRY_PAGE_SIZE ||
+      offset + page.items.length > total
+    ) {
+      throw new Error('Inventaris berubah saat dimuat.')
+    }
+    expectedTotal = total
+    for (const row of page.items) {
+      const key = keyOf(row)
+      if (!key || rows.has(key)) throw new Error('Inventaris berubah saat dimuat.')
+      rows.set(key, row)
+    }
+    offset += page.items.length
+    if (offset === total) return [...rows.values()]
+    if (!page.items.length) throw new Error('Inventaris belum lengkap.')
+  }
+  throw new Error('Inventaris melebihi batas halaman.')
+}
+
 async function load(): Promise<void> {
+  if (disposed) return
+  const generation = ++loadGeneration
+  const isCurrent = () => !disposed && generation === loadGeneration
+  let reading = true
+  const canRead = () => reading && isCurrent()
   isLoading.value = true
   error.value = null
   try {
     const [k, d, l] = await Promise.all([
-      listKiosks({ limit: 100, offset: 0 }),
-      listDevices({ limit: 100, offset: 0 }),
-      listLaboratories({ limit: 100, offset: 0 }),
+      readRegistryPages<Kiosk>(listKiosks, (item) => item.id, canRead),
+      readRegistryPages<Device>(listDevices, (item) => item.device_id, canRead),
+      readRegistryPages<Laboratory>(listLaboratories, (item) => item.id, canRead),
     ])
-    kiosks.value = k.items
-    devices.value = d.items
-    labs.value = l.items
-    if (!form.value.device_id && d.items.length) {
-      form.value.device_id = d.items[0].device_id
+    if (!isCurrent()) return
+    kiosks.value = k
+    devices.value = d
+    labs.value = l
+    hasLoadedRegistry.value = true
+    if (!d.some((item) => item.device_id === form.value.device_id)) {
+      form.value.device_id = d[0]?.device_id ?? ''
     }
   } catch (err) {
-    error.value = formatError(err)
+    reading = false
+    if (isCurrent()) error.value = formatError(err)
   } finally {
-    isLoading.value = false
+    if (isCurrent()) isLoading.value = false
   }
 }
 
 async function submit(): Promise<void> {
+  const device = selectedDevice.value
+  if (isCreatingKiosk.value || isLoading.value || error.value || !device) return
   message.value = null
-  lastPin.value = null
   registrationError.value = null
-  if (isCreatingKiosk.value) return
   isCreatingKiosk.value = true
   try {
     await createKiosk({
       device_id: form.value.device_id,
-      laboratory_id: selectedDevice.value?.laboratory_id ?? '',
+      laboratory_id: device.laboratory_id,
       display_name: form.value.display_name.trim(),
       camera_label: form.value.camera_label.trim() || null,
       token_ttl_hours:
@@ -144,6 +206,7 @@ function closeRegistrationDialog(): void {
 }
 
 function openKioskEdit(kiosk: Kiosk): void {
+  kioskEditGeneration += 1
   editingKioskId.value = kiosk.id
   kioskEditForm.value = {
     display_name: kiosk.display_name,
@@ -154,43 +217,115 @@ function openKioskEdit(kiosk: Kiosk): void {
 }
 
 function closeKioskEdit(): void {
+  kioskEditGeneration += 1
   editingKioskId.value = null
   kioskEditError.value = null
 }
 
 async function saveKioskEdit(): Promise<void> {
   const kiosk = editingKiosk.value
-  if (!kiosk) return
+  if (!kiosk || isSavingKioskEdit.value || disposed) return
+  const generation = kioskEditGeneration
+  const submitted = {
+    display_name: kioskEditForm.value.display_name.trim(),
+    camera_label: kioskEditForm.value.camera_label.trim() || null,
+    token_ttl_hours:
+      kioskEditForm.value.token_ttl_hours === ''
+        ? null
+        : Number(kioskEditForm.value.token_ttl_hours),
+  }
+  isSavingKioskEdit.value = true
   kioskEditError.value = null
+  previousKioskEditError.value = null
   try {
-    await updateKiosk(kiosk.id, {
-      display_name: kioskEditForm.value.display_name.trim(),
-      camera_label: kioskEditForm.value.camera_label.trim() || null,
-      token_ttl_hours:
-        kioskEditForm.value.token_ttl_hours === ''
-          ? null
-          : Number(kioskEditForm.value.token_ttl_hours),
-    })
-    message.value = `Pengaturan layar "${kioskEditForm.value.display_name.trim()}" diperbarui.`
-    closeKioskEdit()
-    await load()
+    await updateKiosk(kiosk.id, submitted)
+    if (disposed) return
+    message.value = `Pengaturan layar "${submitted.display_name}" diperbarui.`
+    if (generation === kioskEditGeneration) closeKioskEdit()
+    void load()
   } catch (err) {
-    kioskEditError.value = formatError(err)
+    if (disposed) return
+    const detail = err instanceof ApiError ? ` ${err.message}` : ''
+    const failure = `Pengaturan layar "${submitted.display_name}" belum terkonfirmasi tersimpan.${detail}`
+    if (generation === kioskEditGeneration) kioskEditError.value = failure
+    else previousKioskEditError.value = failure
+  } finally {
+    isSavingKioskEdit.value = false
   }
 }
 
-async function makePin(k: Kiosk): Promise<void> {
+function pinControlStillOwnsFocus(trigger: Element | null): boolean {
+  return document.activeElement === trigger || document.activeElement === document.body
+}
+
+function restorePinControl(trigger: HTMLButtonElement | null): void {
+  if (trigger?.isConnected && !trigger.disabled) {
+    trigger.focus()
+    return
+  }
+  const reload = registryRoot.value?.querySelector<HTMLButtonElement>(
+    '[data-testid="reload-kiosk-registry"]',
+  )
+  if (reload && !reload.disabled) reload.focus()
+  else registryRoot.value?.focus()
+}
+
+async function dismissIssuedPin(): Promise<void> {
+  const trigger = pinReceiptTrigger
+  const active = document.activeElement
+  const hadFocus = pinReceipt.value?.contains(active)
+  pinReceiptTrigger = null
+  issuedPin.value = null
+  await nextTick()
+  if (!disposed && hadFocus && pinControlStillOwnsFocus(active)) {
+    restorePinControl(trigger)
+  }
+}
+
+async function makePin(k: Kiosk, event: MouseEvent): Promise<void> {
+  if (!isAdmin.value || disposed || pinIssuingKioskId.value || isRevoking.value) return
+  const trigger = event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
+  pinIssuingKioskId.value = k.id
+  pinReceiptTrigger = null
+  issuedPin.value = null
+  pinError.value = null
   try {
-    const res = await resetKioskPin(k.id)
-    lastPin.value = res.temporary_pin
-    message.value = `PIN baru layar "${k.display_name}" (sekali tampil).`
+    const result = await resetKioskPin(k.id)
+    if (disposed || !isAdmin.value) return
+    if (result.id !== k.id || !result.temporary_pin) {
+      throw new Error('Respons PIN tidak cocok dengan layar.')
+    }
+    issuedPin.value = {
+      kioskId: k.id,
+      displayName: k.display_name,
+      value: result.temporary_pin,
+    }
+    pinReceiptTrigger = trigger
+    await nextTick()
+    // Focus only the safe heading, never announce the PIN in a live region.
+    if (!disposed && isAdmin.value && pinControlStillOwnsFocus(trigger)) {
+      pinReceiptHeading.value?.focus()
+    }
     await load()
-  } catch (err) {
-    error.value = formatError(err)
+  } catch {
+    if (!disposed && isAdmin.value) {
+      pinError.value = `PIN untuk “${k.display_name}” belum bisa ditampilkan. Muat ulang status layar sebelum mencoba lagi.`
+    }
+  } finally {
+    if (!disposed) {
+      pinIssuingKioskId.value = null
+      if (pinError.value) {
+        await nextTick()
+        if (!disposed && isAdmin.value && pinControlStillOwnsFocus(trigger)) {
+          restorePinControl(trigger)
+        }
+      }
+    }
   }
 }
 
 async function toggle(k: Kiosk): Promise<void> {
+  if (pinIssuingKioskId.value === k.id) return
   try {
     await updateKiosk(k.id, { is_active: !k.is_active })
     await load()
@@ -200,6 +335,7 @@ async function toggle(k: Kiosk): Promise<void> {
 }
 
 function requestRevoke(kiosk: Kiosk): void {
+  if (pinIssuingKioskId.value === kiosk.id) return
   revokeError.value = null
   kioskPendingRevoke.value = kiosk
 }
@@ -210,10 +346,11 @@ function closeRevoke(): void {
 
 async function confirmRevoke(): Promise<void> {
   const kiosk = kioskPendingRevoke.value
-  if (!kiosk || isRevoking.value) return
+  if (!kiosk || isRevoking.value || pinIssuingKioskId.value === kiosk.id) return
   isRevoking.value = true
   try {
     await revokeKiosk(kiosk.id)
+    if (issuedPin.value?.kioskId === kiosk.id) issuedPin.value = null
     message.value = `Akses layar "${kiosk.display_name}" dicabut.`
     kioskPendingRevoke.value = null
     await load()
@@ -304,10 +441,15 @@ async function saveDisplayPin(labId: string): Promise<void> {
 }
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  disposed = true
+  pinReceiptTrigger = null
+  issuedPin.value = null
+})
 </script>
 
 <template>
-  <div class="st-page" aria-label="Layar presensi">
+  <div ref="registryRoot" class="st-page" aria-label="Layar presensi" tabindex="-1">
     <UiPageHeader
       eyebrow="Infrastruktur · kiosk siswa"
       title="Layar Presensi"
@@ -323,6 +465,7 @@ onMounted(() => void load())
           variant="primary"
           type="button"
           data-testid="open-kiosk-registration"
+          :disabled="isLoading || !!error"
           @click="isRegisterDialogOpen = true"
         >
           <span class="st-material-icon" aria-hidden="true">add</span>
@@ -338,15 +481,56 @@ onMounted(() => void load())
           <span class="st-material-icon" aria-hidden="true">open_in_new</span>
           Buka kiosk di tab baru
         </a>
-        <UiButton variant="secondary" type="button" @click="load">Muat ulang</UiButton>
+        <UiButton
+          variant="secondary"
+          type="button"
+          data-testid="reload-kiosk-registry"
+          :disabled="isLoading"
+          @click="load"
+        >
+          Muat ulang
+        </UiButton>
       </template>
     </UiPageHeader>
     <p v-if="isLoading" class="st-table__muted">Memuat…</p>
-    <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
-    <p v-if="message" class="st-alert st-alert--success" role="status">{{ message }}</p>
-    <p v-if="lastPin" class="st-alert st-alert--success" data-testid="kiosk-pin-once">
-      PIN sementara (sekali tampil): <strong>{{ lastPin }}</strong>
+    <p v-if="error" class="st-alert st-alert--error" role="alert">
+      {{ error }}
+      <span v-if="hasLoadedRegistry">Menampilkan hasil pemuatan sebelumnya.</span>
     </p>
+    <p v-if="previousKioskEditError" class="st-alert st-alert--error" role="alert">
+      {{ previousKioskEditError }}
+    </p>
+    <p v-if="message" class="st-alert st-alert--success" role="status">{{ message }}</p>
+    <p
+      v-if="pinError && isAdmin"
+      class="st-alert st-alert--error"
+      role="alert"
+      data-testid="kiosk-pin-error"
+    >
+      {{ pinError }}
+    </p>
+    <div
+      v-if="issuedPin && isAdmin"
+      ref="pinReceipt"
+      class="st-alert st-alert--success"
+      data-testid="kiosk-pin-once"
+    >
+      <h2 ref="pinReceiptHeading" class="kiosks-view__pin-heading" tabindex="-1">
+        PIN sementara siap ditampilkan
+      </h2>
+      <p>
+        PIN sementara “{{ issuedPin.displayName }}” (sekali tampil):
+        <strong>{{ issuedPin.value }}</strong>
+      </p>
+      <UiButton
+        variant="secondary"
+        type="button"
+        data-testid="dismiss-kiosk-pin"
+        @click="dismissIssuedPin"
+      >
+        Sembunyikan PIN
+      </UiButton>
+    </div>
     <UiCard
       v-if="isAdmin"
       title="PIN publik per laboratorium"
@@ -406,7 +590,15 @@ onMounted(() => void load())
             </td>
           </tr>
           <tr v-if="!labs.length">
-            <td colspan="3" class="master-data__empty st-table__empty">Belum ada laboratorium.</td>
+            <td colspan="3" class="master-data__empty st-table__empty">
+              {{
+                isLoading
+                  ? 'Memuat laboratorium…'
+                  : error
+                    ? 'Daftar laboratorium belum tersedia.'
+                    : 'Belum ada laboratorium.'
+              }}
+            </td>
           </tr>
         </tbody>
       </UiDataTable>
@@ -469,11 +661,24 @@ onMounted(() => void load())
                 :data-testid="`kiosk-pin-action-${k.id}`"
                 title="Buat atau reset PIN kiosk"
                 icon="key"
-                @click="makePin(k)"
+                :disabled="pinIssuingKioskId !== null || isRevoking"
+                :aria-busy="pinIssuingKioskId === k.id"
+                @click="makePin(k, $event)"
               >
-                {{ k.has_pin ? 'Reset PIN' : 'Buat PIN' }}
+                {{
+                  pinIssuingKioskId === k.id
+                    ? 'Memproses PIN…'
+                    : k.has_pin
+                      ? 'Reset PIN'
+                      : 'Buat PIN'
+                }}
               </UiRowAction>
-              <UiRowAction title="Ubah status layar kiosk" icon="toggle" @click="toggle(k)">
+              <UiRowAction
+                title="Ubah status layar kiosk"
+                icon="toggle"
+                :disabled="pinIssuingKioskId === k.id"
+                @click="toggle(k)"
+              >
                 {{ k.is_active ? 'Nonaktifkan' : 'Aktifkan' }}
               </UiRowAction>
               <UiRowAction
@@ -481,6 +686,7 @@ onMounted(() => void load())
                 title="Cabut akses layar kiosk"
                 icon="remove"
                 danger
+                :disabled="pinIssuingKioskId === k.id"
                 @click="requestRevoke(k)"
               >
                 Cabut
@@ -566,7 +772,7 @@ onMounted(() => void load())
           type="submit"
           form="kiosk-registration-form"
           data-testid="kiosk-create"
-          :disabled="isCreatingKiosk || !devices.length"
+          :disabled="isCreatingKiosk || isLoading || !!error || !selectedDevice"
         >
           {{ isCreatingKiosk ? 'Mendaftarkan…' : 'Daftarkan layar' }}
         </UiButton>
@@ -616,9 +822,10 @@ onMounted(() => void load())
           variant="primary"
           type="submit"
           form="kiosk-edit-form"
+          :disabled="isSavingKioskEdit"
           data-testid="save-kiosk-edit"
         >
-          Simpan perubahan
+          {{ isSavingKioskEdit ? 'Menyimpan…' : 'Simpan perubahan' }}
         </UiButton>
       </template>
     </UiModal>
@@ -741,6 +948,11 @@ onMounted(() => void load())
 </template>
 
 <style scoped>
+.kiosks-view__pin-heading {
+  margin: 0;
+  font-size: 1rem;
+}
+
 .kiosks-view__form {
   display: grid;
   gap: 16px;

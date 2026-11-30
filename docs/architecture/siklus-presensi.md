@@ -144,6 +144,16 @@ Sesi masih open (`not_recorded`) tidak dihitung absen agar sesi berjalan tidak
 memflag siswanya; `excused` tidak dihitung absen. Ambang efektif = parameter
 query bila dikirim, bila tidak = kebijakan tersimpan; respons selalu
 menggemakan ambang + revisi policy agar dasar flagging transparan.
+Waktu `generated_at` juga menjadi batas penutupan untuk penghitungan absen
+dan bukti absen di panel detail; sesi yang baru ditutup setelah batas itu
+tidak ikut. Sesi tertutup lama tanpa `closed_at` memakai waktu buka sebagai
+cadangan. `last_absent_at` memakai waktu penutupan sesi absen terakhir,
+termasuk absen yang dikoreksi manual, bukan waktu koreksi disimpan.
+Batas waktu ini tidak memulihkan versi lama catatan presensi yang
+kemudian dikoreksi. Nama, nomor siswa, dan kelas diambil bersama dari
+snapshot roster sesi terbaru yang masuk filter dan cakupan pembaca; riwayat
+roster tidak diubah. Jika hasil memiliki peringkat dan nama yang sama,
+urutan akhir mengikuti ID siswa agar paginasi stabil.
 
 Ambang dikonfigurasi lewat `GET/PUT /api/v1/reports/attendance/at-risk/policy`
 (reuse tabel `runtime_configuration_versions`, TANPA migrasi baru; perubahan

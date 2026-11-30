@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -24,6 +24,17 @@ from presensi_api.db.models import (
 def as_utc(value: datetime) -> datetime:
     """Normalize a database timestamp, including SQLite's naive test values."""
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def elapsed_attendance_minutes(
+    opened_at: datetime, occurred_at: datetime | None
+) -> int | None:
+    """Whole elapsed minutes from session open, not the grace rule's cutoff."""
+    if occurred_at is None:
+        return None
+    opened = as_utc(opened_at).astimezone(UTC)
+    arrival = as_utc(occurred_at).astimezone(UTC)
+    return max(0, int((arrival - opened).total_seconds() // 60))
 
 
 #: Session statuses that count as "running" for duplicate-open guards,
@@ -131,6 +142,36 @@ def close_expired_sessions(
     return closed_count
 
 
+def _due_occurrence(
+    schedule: PracticumSchedule, current_time: datetime, before: int, after: int
+) -> tuple[date, ZoneInfo] | None:
+    try:
+        timezone = ZoneInfo(schedule.timezone_name)
+        local_now = current_time.astimezone(timezone)
+        occurrence_date = local_now.date()
+        if (
+            local_now.weekday() != schedule.weekday
+            or occurrence_date < schedule.effective_from
+            or (
+                schedule.effective_through is not None
+                and occurrence_date > schedule.effective_through
+            )
+        ):
+            return None
+        start = scheduled_start_at(schedule, current_time)
+        end = scheduled_end_at(schedule, current_time)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return None
+    if (
+        start - timedelta(minutes=before)
+        <= current_time
+        <= start + timedelta(minutes=after)
+        and current_time < end
+    ):
+        return occurrence_date, timezone
+    return None
+
+
 def auto_open_due_sessions(
     session: Session,
     *,
@@ -157,7 +198,7 @@ def auto_open_due_sessions(
         return 0
 
     current_time = as_utc(now or datetime.now(UTC))
-    schedules = session.scalars(
+    auto_schedules = (
         select(PracticumSchedule)
         .join(SchoolClass, SchoolClass.id == PracticumSchedule.class_id)
         .join(Laboratory, Laboratory.id == PracticumSchedule.laboratory_id)
@@ -167,8 +208,10 @@ def auto_open_due_sessions(
             SchoolClass.is_active.is_(True),
             Laboratory.is_active.is_(True),
             User.is_active.is_(True),
+            User.opening_mode == "automatic",
         )
-    ).all()
+    )
+    schedules = session.scalars(auto_schedules).all()
     active_schedule_ids = set(
         session.scalars(
             select(AttendanceSession.practicum_schedule_id).where(
@@ -176,50 +219,29 @@ def auto_open_due_sessions(
             )
         ).all()
     )
-    teacher_modes = dict(
-        session.execute(
-            select(PracticumSchedule.teacher_user_id, User.opening_mode)
-            .join(User, User.id == PracticumSchedule.teacher_user_id)
-            .where(
-                PracticumSchedule.is_active.is_(True),
-                User.is_active.is_(True),
-            )
-        ).all()
-    )
     created_count = 0
     for schedule in schedules:
         if schedule.id in active_schedule_ids:
             continue
-        if teacher_modes.get(schedule.teacher_user_id, "manual") != "automatic":
+        occurrence = _due_occurrence(schedule, current_time, before, after)
+        if occurrence is None:
             continue
-        try:
-            timezone = ZoneInfo(schedule.timezone_name)
-            local_now = current_time.astimezone(timezone)
-            occurrence_date = local_now.date()
-            if (
-                local_now.weekday() != schedule.weekday
-                or occurrence_date < schedule.effective_from
-                or (
-                    schedule.effective_through is not None
-                    and occurrence_date > schedule.effective_through
-                )
-            ):
-                continue
-            scheduled_start = datetime.combine(
-                occurrence_date, schedule.start_time, tzinfo=timezone
-            ).astimezone(UTC)
-            schedule_end = datetime.combine(
-                occurrence_date, schedule.end_time, tzinfo=timezone
-            ).astimezone(UTC)
-        except (ZoneInfoNotFoundError, ValueError, TypeError):
+
+        # Do not block the whole worker on a pending archive/edit in one lab.
+        # Only due candidates are locked, and a locked schedule is reconsidered
+        # on the next tick. Refresh after locking to discard stale scan values.
+        current_schedule = session.scalar(
+            auto_schedules.where(PracticumSchedule.id == schedule.id)
+            .with_for_update(read=True, of=PracticumSchedule, skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        if current_schedule is None:
             continue
-        if not (
-            scheduled_start - timedelta(minutes=before)
-            <= current_time
-            <= scheduled_start + timedelta(minutes=after)
-            and current_time < schedule_end
-        ):
+        schedule = current_schedule
+        occurrence = _due_occurrence(schedule, current_time, before, after)
+        if occurrence is None:
             continue
+        occurrence_date, timezone = occurrence
         # Ending a session is terminal for the worker, even when the automatic
         # window is still open. Do not let a session from a prior week suppress
         # this occurrence, and leave explicit/manual reopening to its own path.

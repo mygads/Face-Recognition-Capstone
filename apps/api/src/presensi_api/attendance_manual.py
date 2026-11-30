@@ -34,6 +34,10 @@ from presensi_api.session_lifecycle import (
 )
 
 
+def _audit_timestamp(value: datetime | None) -> str | None:
+    return as_utc(value).isoformat() if value is not None else None
+
+
 def mark_manual_attendance(
     db: Session,
     session_id: object,
@@ -171,11 +175,7 @@ def mark_manual_attendance(
                 else None
             ),
             "note": existing.note,
-            "occurred_at": (
-                as_utc(existing.occurred_at).isoformat()
-                if existing.occurred_at is not None
-                else None
-            ),
+            "occurred_at": _audit_timestamp(existing.occurred_at),
         }
         # Provenance: keputusan akhir di tangan manusia -> sumber menjadi
         # manual dan tautan event DILEPAS (kontrak CHECK: manual -> event
@@ -208,6 +208,7 @@ def mark_manual_attendance(
                     "recognition_event_id": None,
                     "note": note,
                     "recorded_by_user_id": str(principal.id),
+                    "occurred_at": _audit_timestamp(existing.occurred_at),
                     "recorded_at": as_utc(existing.recorded_at).isoformat(),
                 },
             )
@@ -215,7 +216,7 @@ def mark_manual_attendance(
         pg_notify_display_changed(db, schedule.laboratory_id)
         db.commit()
         db.refresh(existing)
-        notify_display_changed()
+        notify_display_changed(schedule.laboratory_id)
         return existing
     record: AttendanceRecord | None = None
     try:
@@ -262,6 +263,7 @@ def mark_manual_attendance(
                 "source": "manual",
                 "recorded_by_user_id": str(principal.id),
                 "note": note,
+                "occurred_at": _audit_timestamp(record.occurred_at),
                 "recorded_at": as_utc(record.recorded_at).isoformat(),
             },
         )
@@ -269,5 +271,5 @@ def mark_manual_attendance(
     pg_notify_display_changed(db, schedule.laboratory_id)
     db.commit()
     db.refresh(record)
-    notify_display_changed()
+    notify_display_changed(schedule.laboratory_id)
     return record

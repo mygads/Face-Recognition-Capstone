@@ -51,6 +51,7 @@ const sessions = ref<AttendanceSession[]>([])
 // Capture the current policy when a teacher asks to open a session.
 const gracePeriodMinutes = ref<number | null>(null)
 const checkingPolicyScheduleId = ref<string | null>(null)
+let openingPolicyRequest: AbortController | null = null
 const openingScheduleId = ref<string | null>(null)
 const closingSessionId = ref<string | null>(null)
 const isLoading = ref(false)
@@ -61,13 +62,20 @@ const selected = ref<AttendanceSession | null>(null)
 const roster = ref<SessionRosterEntry[]>([])
 const isRosterLoading = ref(false)
 const rosterError = ref<string | null>(null)
+const rosterCard = ref<HTMLElement | null>(null)
 const editingRosterStudentId = ref<string | null>(null)
 const editingRosterEntry = computed(
   () => roster.value.find((entry) => entry.student_id === editingRosterStudentId.value) ?? null,
 )
-const markDrafts = reactive<
-  Record<string, { status: string; note: string; saving: boolean; error: string | null }>
->({})
+type AttendanceDraft = {
+  status: string
+  note: string
+  saving: boolean
+  error: string | null
+  noteInvalid: boolean
+}
+const markDrafts = reactive<Record<string, AttendanceDraft>>({})
+const attendanceEditForm = ref<HTMLFormElement | null>(null)
 const manualMarkMessage = ref<string | null>(null)
 const isAdmin = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
 const staffPermissions = computed(() => (auth.account?.permissions ?? []) as string[])
@@ -90,6 +98,16 @@ const canCorrectClosed = computed(
 // (alasan wajib, tercatat audit, butuh izin khusus).
 const isClosedSelected = computed(() => selected.value?.status === 'closed')
 const isCancelledSelected = computed(() => selected.value?.status === 'cancelled')
+const attendanceReasonRequired = computed(
+  () => isClosedSelected.value || Boolean(editingRosterEntry.value?.record_status),
+)
+const attendanceReasonLabel = computed(() =>
+  isClosedSelected.value
+    ? 'Alasan koreksi'
+    : attendanceReasonRequired.value
+      ? 'Alasan perubahan'
+      : 'Alasan atau keterangan',
+)
 const canManualMark = computed(() => {
   if (isCancelledSelected.value) return false
   if (isClosedSelected.value) return canCorrectClosed.value
@@ -132,6 +150,21 @@ function displayTime(value: string): string {
   return value.slice(0, 5)
 }
 
+function sessionTimezoneLabel(timezone: string): string {
+  switch (timezone) {
+    case 'Asia/Jakarta':
+    case 'Asia/Pontianak':
+      return 'WIB'
+    case 'Asia/Makassar':
+    case 'Asia/Ujung_Pandang':
+      return 'WITA'
+    case 'Asia/Jayapura':
+      return 'WIT'
+    default:
+      return timezone
+  }
+}
+
 function sessionOpenTime(item: { opened_at: string; timezone_name: string }): string {
   const parsed = new Date(item.opened_at)
   if (Number.isNaN(parsed.getTime())) return displayTime(item.opened_at.slice(11, 16))
@@ -164,15 +197,10 @@ function displaySessionSubject(subject: string): string {
   return subject.replace(/^(Pertemuan)\s*(\d+)\b/i, '$1 $2')
 }
 
-function draftFor(studentId: string): {
-  status: string
-  note: string
-  saving: boolean
-  error: string | null
-} {
+function draftFor(studentId: string): AttendanceDraft {
   let draft = markDrafts[studentId]
   if (!draft) {
-    draft = { status: 'present', note: '', saving: false, error: null }
+    draft = { status: 'present', note: '', saving: false, error: null, noteInvalid: false }
     markDrafts[studentId] = draft
   }
   return draft
@@ -252,6 +280,7 @@ const historySessions = computed(() =>
 const closingSession = computed(
   () => sessions.value.find((item) => item.id === confirmCloseId.value) ?? null,
 )
+let closeRosterGeneration = 0
 const closeRoster = ref<SessionRosterEntry[] | null>(null)
 const closeRosterLoading = ref(false)
 const closeRosterError = ref<string | null>(null)
@@ -301,13 +330,13 @@ let detailStreamGeneration = 0
 let detailReconnectDelayMs = 1000
 let detailPollInFlight = false
 let detailSnapshotFingerprint = ''
+let detailSocketSnapshotVersion = 0
 
-async function refreshLiveRoster(items: AttendanceSession[]): Promise<void> {
-  const next = { ...liveRoster.value }
-  const activeIds = new Set(items.map((item) => item.id))
-  for (const sessionId of Object.keys(next)) {
-    if (!activeIds.has(sessionId)) delete next[sessionId]
-  }
+async function refreshLiveRoster(
+  items: AttendanceSession[],
+  isCurrent: () => boolean,
+): Promise<void> {
+  const next: typeof liveRoster.value = {}
   await Promise.all(
     items.map(async (item) => {
       try {
@@ -325,32 +354,61 @@ async function refreshLiveRoster(items: AttendanceSession[]): Promise<void> {
       }
     }),
   )
-  liveRoster.value = next
+  if (isCurrent()) liveRoster.value = next
+}
+
+let listRequest = 0
+let detailRequest = 0
+let rosterRequest = 0
+let detailSelectionVersion = 0
+
+function isSelectedSession(sessionId: string): boolean {
+  const routeId = route?.params.sessionId
+  return selected.value?.id === sessionId && (typeof routeId !== 'string' || routeId === sessionId)
+}
+
+function clearDetailSelection(): void {
+  detailSelectionVersion += 1
+  detailRequest += 1
+  rosterRequest += 1
+  stopDetailLiveUpdates()
+  selected.value = null
+  roster.value = []
+  isSessionDetailLoading.value = false
+  isRosterLoading.value = false
+  rosterError.value = null
+  manualMarkMessage.value = null
+  editingRosterStudentId.value = null
+  for (const id of Object.keys(markDrafts)) delete markDrafts[id]
 }
 
 async function reload(): Promise<void> {
+  const rawSessionId = route?.params.sessionId
+  if (typeof rawSessionId === 'string') {
+    await loadSessionDetail(rawSessionId)
+    return
+  }
+
+  const request = ++listRequest
+  const isCurrent = () => request === listRequest && !isSessionDetailRoute.value
   isLoading.value = true
   pageError.value = null
   try {
-    const rawSessionId = route?.params.sessionId
-    if (typeof rawSessionId === 'string') {
-      await loadSessionDetail(rawSessionId)
-      return
-    }
-
     const [available, page] = await Promise.all([
       listOpenableSchedules(),
       listAttendanceSessions({ limit: 50, offset: 0 }),
     ])
+    if (!isCurrent()) return
     schedules.value = available
     sessions.value = page.items
     void refreshLiveRoster(
       page.items.filter((s) => s.status !== 'closed' && s.status !== 'cancelled'),
+      isCurrent,
     )
   } catch (error) {
-    pageError.value = formatError(error)
+    if (isCurrent()) pageError.value = formatError(error)
   } finally {
-    isLoading.value = false
+    if (isCurrent()) isLoading.value = false
   }
 }
 
@@ -369,7 +427,7 @@ function dashboardFingerprint(snapshot: SessionDashboardSnapshot): string {
 }
 
 function applyDashboardSnapshot(snapshot: SessionDashboardSnapshot, sessionId: string): void {
-  if (snapshot.session_id !== sessionId || selected.value?.id !== sessionId) return
+  if (snapshot.session_id !== sessionId || !isSelectedSession(sessionId) || !selected.value) return
   selected.value = {
     ...selected.value,
     status: snapshot.session_status,
@@ -413,18 +471,25 @@ function startDetailPolling(sessionId: string, generation: number): void {
   const poll = async () => {
     if (generation !== detailStreamGeneration || detailPollInFlight) return
     detailPollInFlight = true
+    const socketVersion = detailSocketSnapshotVersion
     try {
       const snapshot = await getSessionDashboardSnapshot(sessionId)
+      // A poll already in flight must not undo a snapshot received after
+      // the WebSocket connection recovered.
+      if (
+        generation !== detailStreamGeneration ||
+        socketVersion !== detailSocketSnapshotVersion ||
+        detailLiveState.value === 'live'
+      )
+        return
       applyDashboardSnapshot(snapshot, sessionId)
-      if (generation === detailStreamGeneration && detailLiveState.value !== 'live') {
-        detailLiveState.value = 'polling'
-      }
+      detailLiveState.value = 'polling'
     } catch {
       if (generation === detailStreamGeneration && !detailSocket) {
         detailLiveState.value = 'reconnecting'
       }
     } finally {
-      detailPollInFlight = false
+      if (generation === detailStreamGeneration) detailPollInFlight = false
     }
   }
   void poll()
@@ -462,7 +527,7 @@ function connectDetailSocket(sessionId: string, generation: number): void {
   }
   detailSocket = socket
   socket.onopen = () => {
-    if (generation !== detailStreamGeneration) {
+    if (generation !== detailStreamGeneration || detailSocket !== socket) {
       socket.close()
       return
     }
@@ -474,9 +539,10 @@ function connectDetailSocket(sessionId: string, generation: number): void {
     socket.send(JSON.stringify({ type: 'authenticate', access_token: token }))
   }
   socket.onmessage = (event: MessageEvent) => {
-    if (generation !== detailStreamGeneration) return
+    if (generation !== detailStreamGeneration || detailSocket !== socket) return
     const snapshot = parseDashboardMessage(event.data, sessionId)
     if (!snapshot) return
+    detailSocketSnapshotVersion += 1
     applyDashboardSnapshot(snapshot, sessionId)
     detailLiveState.value = 'live'
     detailReconnectDelayMs = 1000
@@ -484,14 +550,15 @@ function connectDetailSocket(sessionId: string, generation: number): void {
     detailPollingTimer = null
   }
   socket.onclose = () => {
-    if (generation !== detailStreamGeneration) return
-    if (detailSocket === socket) detailSocket = null
+    if (generation !== detailStreamGeneration || detailSocket !== socket) return
+    detailSocket = null
     detailLiveState.value = 'polling'
     startDetailPolling(sessionId, generation)
     scheduleDetailReconnect(sessionId, generation)
   }
   socket.onerror = () => {
-    if (generation === detailStreamGeneration) detailLiveState.value = 'reconnecting'
+    if (generation !== detailStreamGeneration || detailSocket !== socket) return
+    detailLiveState.value = 'reconnecting'
     socket.close()
   }
 }
@@ -535,25 +602,50 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
-  stopDetailLiveUpdates()
+  dismissCloseDialog()
+  listRequest += 1
+  clearOpenIntent()
+  clearDetailSelection()
 })
 
 watch(
   () => route?.params.sessionId,
   (rawSessionId) => {
-    stopDetailLiveUpdates()
-    editingRosterStudentId.value = null
+    listRequest += 1
+    clearOpenIntent()
+    isLoading.value = false
+    clearDetailSelection()
     if (typeof rawSessionId === 'string') {
       void loadSessionDetail(rawSessionId)
     } else {
-      selected.value = null
-      roster.value = []
+      void reload()
     }
   },
 )
 
+function clearOpenIntent(): void {
+  const previous = openingPolicyRequest
+  openingPolicyRequest = null
+  previous?.abort()
+  checkingPolicyScheduleId.value = null
+  confirmOpenSchedule.value = null
+  gracePeriodMinutes.value = null
+  openScheduleTrigger = null
+}
+
 async function askOpenSession(schedule: OpenableSchedule, event: MouseEvent): Promise<void> {
-  if (checkingPolicyScheduleId.value !== null || openingScheduleId.value !== null) return
+  if (
+    isSessionDetailRoute.value ||
+    !canOperateSessions.value ||
+    isLoading.value ||
+    openingPolicyRequest ||
+    confirmOpenSchedule.value ||
+    openingScheduleId.value !== null
+  )
+    return
+  const controller = new AbortController()
+  openingPolicyRequest = controller
+  const isCurrent = () => openingPolicyRequest === controller && !isSessionDetailRoute.value
   // Disabling the trigger for the policy request can blur it before the dialog mounts.
   openScheduleTrigger =
     event.currentTarget instanceof HTMLButtonElement ? event.currentTarget : null
@@ -561,18 +653,29 @@ async function askOpenSession(schedule: OpenableSchedule, event: MouseEvent): Pr
   pageError.value = null
   gracePeriodMinutes.value = null
   try {
-    const policy = await getSessionOpeningPolicy()
+    const policy = await getSessionOpeningPolicy(controller.signal)
+    if (!isCurrent() || !canOperateSessions.value) return
     const currentGrace = policy.default_grace_period_minutes
     if (!Number.isInteger(currentGrace) || currentGrace < 0 || currentGrace > 1440) {
       throw new Error('Invalid grace period')
     }
+    const currentSchedule = schedules.value.find(({ id }) => id === schedule.id)
+    if (!currentSchedule) {
+      pageError.value = 'Jadwal ini tidak lagi tersedia untuk dibuka. Periksa daftar jadwal.'
+      return
+    }
     gracePeriodMinutes.value = currentGrace
-    confirmOpenSchedule.value = schedule
+    confirmOpenSchedule.value = currentSchedule
   } catch {
-    pageError.value = 'Toleransi dari Kebijakan Presensi belum dapat dimuat. Coba buka sesi lagi.'
+    if (isCurrent()) {
+      pageError.value = 'Toleransi dari Kebijakan Presensi belum dapat dimuat. Coba buka sesi lagi.'
+    }
   } finally {
-    checkingPolicyScheduleId.value = null
-    if (!confirmOpenSchedule.value) void restoreOpenScheduleFocus()
+    if (isCurrent()) {
+      openingPolicyRequest = null
+      checkingPolicyScheduleId.value = null
+      if (!confirmOpenSchedule.value) void restoreOpenScheduleFocus()
+    }
   }
 }
 
@@ -580,11 +683,12 @@ async function restoreOpenScheduleFocus(): Promise<void> {
   const trigger = openScheduleTrigger
   openScheduleTrigger = null
   await nextTick()
-  if (trigger?.isConnected && !trigger.disabled) trigger.focus()
+  if (!isSessionDetailRoute.value && trigger?.isConnected && !trigger.disabled) trigger.focus()
 }
 
 function cancelOpenSession(): void {
   confirmOpenSchedule.value = null
+  gracePeriodMinutes.value = null
   void restoreOpenScheduleFocus()
 }
 
@@ -592,8 +696,15 @@ async function confirmOpenSession(): Promise<void> {
   const schedule = confirmOpenSchedule.value
   const grace = gracePeriodMinutes.value
   confirmOpenSchedule.value = null
+  gracePeriodMinutes.value = null
+  if (!schedule || grace === null || isSessionDetailRoute.value || !canOperateSessions.value) return
+  if (isLoading.value || !schedules.value.some(({ id }) => id === schedule.id)) {
+    pageError.value = 'Periksa daftar jadwal terbaru sebelum mencoba membuka sesi lagi.'
+    void restoreOpenScheduleFocus()
+    return
+  }
   openScheduleTrigger = null
-  if (schedule && grace !== null) await openSession(schedule, grace)
+  await openSession(schedule, grace)
 }
 
 async function openSession(schedule: OpenableSchedule, grace: number): Promise<void> {
@@ -635,17 +746,25 @@ const confirmOpenSchedule = ref<OpenableSchedule | null>(null)
 let openScheduleTrigger: HTMLButtonElement | null = null
 const confirmCloseId = ref<string | null>(null)
 
+function dismissCloseDialog(): void {
+  closeRosterGeneration += 1
+  confirmCloseId.value = null
+}
+
 async function askClose(item: AttendanceSession): Promise<void> {
+  const generation = ++closeRosterGeneration
   confirmCloseId.value = item.id
+  const isCurrent = () => generation === closeRosterGeneration && confirmCloseId.value === item.id
   closeRoster.value = null
   closeRosterError.value = null
   closeRosterLoading.value = true
   try {
-    closeRoster.value = await getSessionRoster(item.id)
+    const freshRoster = await getSessionRoster(item.id)
+    if (isCurrent()) closeRoster.value = freshRoster
   } catch (error) {
-    closeRosterError.value = formatError(error)
+    if (isCurrent()) closeRosterError.value = formatError(error)
   } finally {
-    closeRosterLoading.value = false
+    if (isCurrent()) closeRosterLoading.value = false
   }
 }
 
@@ -656,7 +775,7 @@ function retryCloseRoster(): void {
 async function closeSession(item: AttendanceSession): Promise<void> {
   closingSessionId.value = item.id
   pageError.value = null
-  confirmCloseId.value = null
+  dismissCloseDialog()
   try {
     await closeAttendanceSession(item.id)
     successMessage.value = 'Sesi ' + item.subject + ' telah ditutup.'
@@ -677,20 +796,32 @@ async function showStatus(item: AttendanceSession): Promise<void> {
 }
 
 async function loadSessionDetail(sessionId: string): Promise<void> {
+  if (selected.value?.id !== sessionId) clearDetailSelection()
+  const request = ++detailRequest
+  const isCurrent = () => {
+    const routeId = route?.params.sessionId
+    return request === detailRequest && (typeof routeId !== 'string' || routeId === sessionId)
+  }
+  // Invalidate roster reads started before this refresh.
+  rosterRequest += 1
+  isRosterLoading.value = false
+  stopDetailLiveUpdates()
   isSessionDetailLoading.value = true
   pageError.value = null
   manualMarkMessage.value = null
   editingRosterStudentId.value = null
   try {
-    selected.value = await getAttendanceSessionStatus(sessionId)
+    const status = await getAttendanceSessionStatus(sessionId)
+    if (!isCurrent()) return
+    selected.value = status
     await loadRoster(sessionId)
-    if (isSessionDetailRoute.value && route?.params.sessionId === sessionId) {
+    if (isCurrent() && route?.params.sessionId === sessionId) {
       startDetailLiveUpdates(sessionId)
     }
   } catch (error) {
-    pageError.value = formatError(error)
+    if (isCurrent()) pageError.value = formatError(error)
   } finally {
-    isSessionDetailLoading.value = false
+    if (isCurrent()) isSessionDetailLoading.value = false
   }
 }
 
@@ -698,9 +829,7 @@ async function returnToSessionList(): Promise<void> {
   if (router) {
     await router.push({ name: 'sessions' })
   } else {
-    stopDetailLiveUpdates()
-    selected.value = null
-    roster.value = []
+    clearDetailSelection()
   }
 }
 
@@ -710,6 +839,7 @@ function openAttendanceEditor(entry: SessionRosterEntry): void {
   draft.status = effectiveRosterStatus(entry) ?? 'present'
   draft.note = ''
   draft.error = null
+  draft.noteInvalid = false
   manualMarkMessage.value = null
   editingRosterStudentId.value = entry.student_id
 }
@@ -718,45 +848,96 @@ function closeAttendanceEditor(): void {
   editingRosterStudentId.value = null
 }
 
+function updateAttendanceNote(studentId: string, value: string): void {
+  const draft = draftFor(studentId)
+  draft.note = value
+  if (draft.noteInvalid && value.trim() && value.trim().length <= 500) {
+    draft.error = null
+    draft.noteInvalid = false
+  }
+}
+
 async function submitEditedAttendance(): Promise<void> {
   if (editingRosterEntry.value) await submitManualMark(editingRosterEntry.value)
 }
 
 async function loadRoster(sessionId: string, preserveView = false): Promise<void> {
+  if (!isSelectedSession(sessionId)) return
+  const request = ++rosterRequest
+  const isCurrent = () => request === rosterRequest && isSelectedSession(sessionId)
   isRosterLoading.value = true
   rosterError.value = null
   try {
-    roster.value = await getSessionRoster(sessionId)
+    const result = await getSessionRoster(sessionId)
+    if (!isCurrent()) return
+    roster.value = result
     if (!preserveView) {
       rosterSearch.value = ''
       rosterStatusFilter.value = 'all'
     }
   } catch (error) {
+    if (!isCurrent()) return
     roster.value = []
     rosterError.value = formatError(error)
   } finally {
-    isRosterLoading.value = false
+    if (isCurrent()) isRosterLoading.value = false
+  }
+}
+
+async function retryRoster(event: MouseEvent): Promise<void> {
+  const sessionId = selected.value?.id
+  if (!sessionId || !rosterError.value || isRosterLoading.value) return
+  const scope = detailSelectionVersion
+  const restoreFocus = document.activeElement === event.currentTarget
+  await loadRoster(sessionId, true)
+  await nextTick()
+  if (
+    restoreFocus &&
+    scope === detailSelectionVersion &&
+    isSelectedSession(sessionId) &&
+    document.activeElement === document.body
+  ) {
+    const selector = rosterError.value
+      ? '[data-testid="retry-roster"]'
+      : '[data-testid="roster-search"]'
+    rosterCard.value?.querySelector<HTMLElement>(selector)?.focus()
   }
 }
 
 async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
-  if (!selected.value) return
+  const sessionId = selected.value?.id
+  if (!sessionId || !isSelectedSession(sessionId)) return
+  const scope = detailSelectionVersion
+  const isCurrent = () => scope === detailSelectionVersion && isSelectedSession(sessionId)
   const draft = draftFor(entry.student_id)
+  if (draft.saving) return
+  draft.noteInvalid = false
+  const rejectNote = (message: string): void => {
+    draft.error = message
+    draft.noteInvalid = true
+    void nextTick(() => {
+      if (isCurrent() && editingRosterStudentId.value === entry.student_id) {
+        attendanceEditForm.value
+          ?.querySelector<HTMLInputElement>('#attendance-edit-reason')
+          ?.focus()
+      }
+    })
+  }
   if (!['present', 'late', 'absent', 'excused'].includes(draft.status)) {
     draft.error = 'Pilih status kehadiran yang valid.'
     return
   }
   const trimmedNote = draft.note.trim()
   if (trimmedNote.length > 500) {
-    draft.error = 'Catatan maksimal 500 karakter.'
+    rejectNote('Catatan maksimal 500 karakter.')
     return
   }
   if (isClosedSelected.value && !trimmedNote) {
-    draft.error = 'Sesi sudah ditutup: alasan wajib diisi untuk koreksi pascasesi.'
+    rejectNote('Sesi sudah ditutup: alasan wajib diisi untuk koreksi pascasesi.')
     return
   }
   if (entry.record_status && !trimmedNote) {
-    draft.error = 'Alasan perubahan wajib diisi saat memperbarui catatan.'
+    rejectNote('Alasan perubahan wajib diisi saat memperbarui catatan.')
     return
   }
   draft.saving = true
@@ -768,15 +949,22 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       status: draft.status as ManualMarkRequest['status'],
       ...(trimmedNote ? { note: trimmedNote } : {}),
     }
-    await markManualAttendance(selected.value.id, body)
+    await markManualAttendance(sessionId, body)
+    if (!isCurrent()) return
     manualMarkMessage.value =
       'Kehadiran ' +
       entry.full_name +
       (effectiveRosterStatus(entry) ? ' diperbarui langsung.' : ' ditandai manual.')
-    await loadRoster(selected.value.id)
-    closeAttendanceEditor()
+    if (editingRosterStudentId.value === entry.student_id) closeAttendanceEditor()
+    await loadRoster(sessionId, true)
   } catch (error) {
-    draft.error = manualMarkError(error)
+    if (isCurrent()) {
+      if (error instanceof ApiError && error.code === 'reason_required') {
+        rejectNote(manualMarkError(error))
+      } else {
+        draft.error = manualMarkError(error)
+      }
+    }
   } finally {
     draft.saving = false
   }
@@ -844,7 +1032,10 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           <div class="st-schedule__time">
             <strong>{{ displayTime(schedule.start_time) }}</strong>
             <small>sampai</small>
-            <strong>{{ displayTime(schedule.end_time) }} WIB</strong>
+            <strong
+              >{{ displayTime(schedule.end_time) }}
+              {{ sessionTimezoneLabel(schedule.timezone_name) }}</strong
+            >
           </div>
           <div class="st-schedule__main">
             <div class="st-schedule__tags">
@@ -860,7 +1051,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
               <UiButton
                 variant="primary"
                 :data-testid="'open-session-' + schedule.id"
-                :disabled="openingScheduleId !== null || checkingPolicyScheduleId !== null"
+                :disabled="
+                  isLoading || openingScheduleId !== null || checkingPolicyScheduleId !== null
+                "
                 @click="askOpenSession(schedule, $event)"
               >
                 <span class="st-material-icon" aria-hidden="true">door_open</span
@@ -905,7 +1098,10 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           <div class="st-session-live__main">
             <div class="st-schedule__tags">
               <UiBadge tone="present">Sesi Aktif</UiBadge>
-              <UiBadge tone="neutral">Mulai {{ sessionOpenTime(item) }} WIB</UiBadge>
+              <UiBadge tone="neutral"
+                >Mulai {{ sessionOpenTime(item) }}
+                {{ sessionTimezoneLabel(item.timezone_name) }}</UiBadge
+              >
               <span
                 v-if="item.status === 'manual_override'"
                 class="status-badge status-badge--warning"
@@ -1004,6 +1200,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             >
           </aside>
           <div v-else class="st-schedule__actions">
+            <p class="st-table__muted" role="status">Ringkasan kehadiran belum tersedia.</p>
             <UiButton
               variant="primary"
               :data-testid="'show-status-' + item.id"
@@ -1201,7 +1398,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         </UiCard>
       </div>
 
-      <div class="st-card sessions-view__roster-card">
+      <div ref="rosterCard" class="st-card sessions-view__roster-card">
         <h3 class="st-card__title">Roster sesi</h3>
         <form
           class="st-toolbar st-data-toolbar sessions-view__roster-toolbar"
@@ -1230,9 +1427,19 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           </div>
         </form>
         <p v-if="isRosterLoading" class="st-table__muted">Memuat roster…</p>
-        <p v-else-if="rosterError" class="st-alert st-alert--error" role="alert">
-          {{ rosterError }}
-        </p>
+        <div v-else-if="rosterError">
+          <p class="st-alert st-alert--error" role="alert">
+            Roster belum dapat diperbarui. {{ rosterError }}
+          </p>
+          <UiButton
+            variant="secondary"
+            type="button"
+            data-testid="retry-roster"
+            @click="retryRoster"
+          >
+            Muat ulang roster
+          </UiButton>
+        </div>
         <p v-else-if="filteredRoster.length === 0" class="st-table__muted">
           Tidak ada siswa yang cocok dengan pencarian atau filter.
         </p>
@@ -1264,11 +1471,33 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                 </span>
               </td>
               <td>
-                <span v-if="entry.recorded_at">{{
-                  displayDateTime(entry.recorded_at, selected?.timezone_name ?? 'Asia/Jakarta')
-                }}</span>
+                <template v-if="entry.occurred_at || entry.recorded_at">
+                  <div data-testid="roster-arrival">
+                    Datang:
+                    {{
+                      entry.occurred_at
+                        ? displayDateTime(
+                            entry.occurred_at,
+                            selected?.timezone_name ?? 'Asia/Jakarta',
+                          )
+                        : '-'
+                    }}
+                    <span v-if="entry.minutes_late != null">
+                      · telat {{ entry.minutes_late }} mnt</span
+                    >
+                  </div>
+                  <div
+                    v-if="entry.recorded_at"
+                    class="st-table__muted"
+                    data-testid="roster-recorded"
+                  >
+                    Tercatat:
+                    {{
+                      displayDateTime(entry.recorded_at, selected?.timezone_name ?? 'Asia/Jakarta')
+                    }}
+                  </div>
+                </template>
                 <span v-else class="st-table__muted">-</span>
-                <span v-if="entry.minutes_late != null"> · telat {{ entry.minutes_late }} mnt</span>
               </td>
               <td class="st-table__muted">{{ entry.record_note ?? '-' }}</td>
               <td>
@@ -1330,7 +1559,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     >
       <form
         id="attendance-edit-form"
+        ref="attendanceEditForm"
         class="attendance-edit-form"
+        novalidate
         @submit.prevent="submitEditedAttendance"
       >
         <p class="attendance-edit-form__summary">
@@ -1359,28 +1590,39 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             <option value="excused">Izin</option>
           </UiSelect>
         </UiField>
-        <UiField
-          :label="
-            effectiveRosterStatus(editingRosterEntry)
-              ? 'Alasan perubahan'
-              : 'Alasan atau keterangan'
-          "
-          :required="Boolean(effectiveRosterStatus(editingRosterEntry)) || isClosedSelected"
-          :error="draftFor(editingRosterEntry.student_id).error"
-        >
+        <UiField :label="attendanceReasonLabel" :required="attendanceReasonRequired">
           <UiInput
-            v-model="draftFor(editingRosterEntry.student_id).note"
+            id="attendance-edit-reason"
+            :model-value="draftFor(editingRosterEntry.student_id).note"
             type="text"
             maxlength="500"
+            :required="attendanceReasonRequired"
             :placeholder="
-              effectiveRosterStatus(editingRosterEntry)
-                ? 'Tuliskan alasan perubahan'
-                : 'Opsional untuk sesi aktif'
+              isClosedSelected
+                ? 'Tuliskan alasan koreksi sesi tertutup'
+                : attendanceReasonRequired
+                  ? 'Tuliskan alasan perubahan'
+                  : 'Opsional untuk sesi aktif'
             "
             :disabled="draftFor(editingRosterEntry.student_id).saving"
-            aria-label="Alasan atau keterangan"
+            :invalid="draftFor(editingRosterEntry.student_id).noteInvalid"
+            :aria-label="attendanceReasonLabel"
+            :aria-describedby="
+              draftFor(editingRosterEntry.student_id).noteInvalid
+                ? 'attendance-edit-reason-error'
+                : undefined
+            "
+            @update:model-value="updateAttendanceNote(editingRosterEntry.student_id, $event)"
           />
         </UiField>
+        <p
+          v-if="draftFor(editingRosterEntry.student_id).error"
+          id="attendance-edit-reason-error"
+          class="st-alert st-alert--error"
+          role="alert"
+        >
+          {{ draftFor(editingRosterEntry.student_id).error }}
+        </p>
         <p v-if="manualMarkMessage" class="st-alert st-alert--success" role="status">
           {{ manualMarkMessage }}
         </p>
@@ -1436,7 +1678,8 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             {{ displayTime(confirmOpenSchedule.start_time) }}-{{
               displayTime(confirmOpenSchedule.end_time)
             }}
-            WIB · toleransi {{ gracePeriodMinutes }} menit
+            {{ sessionTimezoneLabel(confirmOpenSchedule.timezone_name) }} · toleransi
+            {{ gracePeriodMinutes }} menit
           </dd>
         </div>
       </dl>
@@ -1456,7 +1699,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       v-if="confirmCloseId && closingSession"
       title="Tutup Sesi Presensi?"
       :subtitle="`Sesi Praktikum ${closingSession.class_name}`"
-      @close="confirmCloseId = null"
+      @close="dismissCloseDialog"
     >
       <p>
         Penutupan menghentikan pemindaian wajah untuk sesi ini. Sistem tidak akan membuka sesi ini
@@ -1497,7 +1740,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         persetujuan admin.
       </p>
       <template #footer>
-        <UiButton variant="secondary" @click="confirmCloseId = null">Batal</UiButton>
+        <UiButton variant="secondary" @click="dismissCloseDialog">Batal</UiButton>
         <UiButton
           variant="danger"
           data-testid="confirm-close-session"

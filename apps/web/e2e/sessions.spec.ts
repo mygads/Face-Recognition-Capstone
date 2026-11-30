@@ -1,7 +1,11 @@
 import { expect, test, type Page } from '@playwright/test'
 import { stubNoActiveBrowserSession } from './session-fixture'
 
-async function loginAsTeacher(page: Page): Promise<void> {
+async function loginAsTeacher(
+  page: Page,
+  redirect = '/app/dashboard',
+  extraPermissions: string[] = [],
+): Promise<void> {
   await stubNoActiveBrowserSession(page)
   await page.route('**/api/v1/auth/login', (route) =>
     route.fulfill({
@@ -31,15 +35,18 @@ async function loginAsTeacher(page: Page): Promise<void> {
           'attendance_manual',
           'attendance_read',
           'reports_read',
+          ...extraPermissions,
         ],
       },
     }),
   )
-  await page.goto('/auth/login')
+  await page.goto(
+    redirect === '/app/dashboard' ? '/auth/login' : '/auth/login?redirect=' + redirect,
+  )
   await page.getByLabel('Email sekolah').fill('teacher@example.test')
   await page.getByLabel('Kata sandi').fill('synthetic-password')
   await page.getByRole('button', { name: 'Masuk' }).click()
-  await expect(page).toHaveURL(/\/app\/dashboard$/)
+  await expect(page).toHaveURL((url) => url.pathname === redirect)
 }
 
 test('teacher opens and manually closes a session with a roster snapshot', async ({ page }) => {
@@ -266,4 +273,181 @@ test('admin can configure the automatic opening window', async ({ page }) => {
     auto_open_minutes_before: 10,
     auto_open_minutes_after: 5,
   })
+})
+
+test('phone correction returns keyboard focus to the mandatory reason before saving', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const id = 'session-correction-fixture'
+  const studentId = 'student-correction-fixture'
+  const when = '2026-10-01T02:00:00Z'
+  const closed = {
+    id,
+    practicum_schedule_id: 'schedule-fixture',
+    status: 'closed',
+    opened_at: when,
+    closed_at: when,
+    student_count: 1,
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas QA',
+    laboratory_name: 'Lab QA',
+    teacher_name: 'Guru Praktikum',
+    weekday: 3,
+    start_time: '09:00:00',
+    end_time: '11:00:00',
+    timezone_name: 'Asia/Jakarta',
+    grace_period_minutes: 15,
+  }
+  let recordStatus: string | null = null
+  let failRead = false
+  const writes: unknown[] = []
+  await page.route('**/api/v1/**', (route) =>
+    route.fulfill({ json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } } }),
+  )
+  await page.route(`**/api/v1/sessions/${id}`, (route) => route.fulfill({ json: closed }))
+  await page.route(`**/api/v1/sessions/${id}/roster`, (route) =>
+    failRead
+      ? route.fulfill({ status: 503 })
+      : route.fulfill({
+          json: [
+            {
+              student_id: studentId,
+              student_number: 'QA-01',
+              full_name: 'Siswa Sintetis',
+              record_status: recordStatus,
+            },
+          ],
+        }),
+  )
+  await page.route(`**/api/v1/attendance/sessions/${id}/manual-marks`, (route) => {
+    const body = route.request().postDataJSON()
+    writes.push(body)
+    recordStatus = body.status
+    failRead = true
+    return route.fulfill({ json: { record: {} } })
+  })
+
+  await loginAsTeacher(page, '/app/sessions/' + id, ['attendance_correct_closed'])
+  await page.getByTestId('roster-search').fill('QA-01')
+  await page.getByTestId('edit-attendance-' + studentId).press('Enter')
+  const drawer = page.getByTestId('attendance-edit-drawer')
+  const note = drawer.getByRole('textbox', { name: 'Alasan koreksi' })
+  const submit = drawer.getByTestId('submit-attendance-edit')
+  await expect(note).toHaveAttribute('required', '')
+  await expect(note).toHaveAttribute('placeholder', 'Tuliskan alasan koreksi sesi tertutup')
+  await drawer.getByRole('combobox', { name: 'Status kehadiran' }).selectOption('present')
+  await note.fill('   ')
+  await submit.press('Enter')
+  await expect(note).toBeFocused()
+  await expect(note).toHaveAttribute('aria-invalid', 'true')
+  await expect(note).toHaveAccessibleDescription(/alasan wajib diisi/)
+  expect(writes).toEqual([])
+
+  await note.fill('  Koreksi catatan sintetis  ')
+  await expect(note).not.toHaveAttribute('aria-invalid', 'true')
+  await submit.press('Enter')
+  await expect(drawer).toHaveCount(0)
+  await expect(
+    page.getByRole('status').filter({ hasText: /ditandai manual|diperbarui langsung/ }),
+  ).toBeVisible()
+  await expect(page.getByTestId('edit-attendance-' + studentId)).toHaveCount(0)
+  const retry = page.getByTestId('retry-roster')
+  await expect(retry).toBeVisible()
+  failRead = false
+  await retry.press('Enter')
+  await expect(page.getByTestId('roster-search')).toHaveValue('QA-01')
+  await expect(page.getByTestId('edit-attendance-' + studentId)).toBeVisible()
+  expect(writes).toEqual([
+    { student_id: studentId, status: 'present', note: 'Koreksi catatan sintetis' },
+  ])
+})
+
+test('phone navigation discards a delayed opening policy and offers only the fresh one', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const id = 'session-qa-history'
+  const when = '2026-10-01T02:00:00Z'
+  const nextSchedule = {
+    id: 'schedule-qa-next',
+    subject: 'Praktikum berikutnya',
+    class_name: 'Kelas QA',
+    laboratory_name: 'Lab QA',
+    teacher_name: 'Guru Praktikum',
+    weekday: 3,
+    start_time: '09:00:00',
+    end_time: '11:00:00',
+    timezone_name: 'Asia/Jakarta',
+  }
+  const previous = {
+    ...nextSchedule,
+    id,
+    practicum_schedule_id: 'schedule-qa-history',
+    subject: 'Praktikum sebelumnya',
+    status: 'closed',
+    opened_at: when,
+    closed_at: when,
+    student_count: 0,
+    grace_period_minutes: 15,
+  }
+  let releaseOld!: () => void
+  const oldRead = new Promise<void>((resolve) => (releaseOld = resolve))
+  let oldCallbackFinished = false
+  let reads = 0
+  let writes = 0
+  const empty = { items: [], pagination: { total: 0, limit: 50, offset: 0 } }
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: empty }))
+  await page.route('**/api/v1/sessions**', (route) => {
+    const path = new URL(route.request().url()).pathname
+    if (route.request().method() !== 'GET') writes += 1
+    if (path.endsWith('/openable-schedules')) return route.fulfill({ json: [nextSchedule] })
+    if (path.endsWith('/' + id)) return route.fulfill({ json: previous })
+    if (path.endsWith('/roster')) return route.fulfill({ json: [] })
+    return route.fulfill({
+      json: { items: [previous], pagination: { ...empty.pagination, total: 1 } },
+    })
+  })
+  await page.route('**/api/v1/sessions/policy', async (route) => {
+    expect(route.request().method()).toBe('GET')
+    reads += 1
+    if (reads > 1) return route.fulfill({ json: { default_grace_period_minutes: 7 } })
+    await oldRead
+    await route.fulfill({ json: { default_grace_period_minutes: 24 } }).catch(() => undefined)
+    oldCallbackFinished = true
+  })
+  try {
+    await loginAsTeacher(page)
+    await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+    await page.getByTestId('sessions-link').press('Enter')
+    const opener = page.getByTestId('open-session-' + nextSchedule.id)
+    await expect(opener).toBeEnabled()
+    await opener.press('Enter')
+    await expect.poll(() => reads).toBe(1)
+    await page.getByTestId('show-status-' + id).press('Enter')
+    await expect(page).toHaveURL(/\/app\/sessions\/session-qa-history$/)
+    releaseOld()
+    await expect.poll(() => oldCallbackFinished).toBe(true)
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    )
+    await expect(page.getByTestId('confirm-open-session')).toHaveCount(0)
+    expect(writes).toBe(0)
+
+    await page.getByRole('button', { name: '← Kembali ke daftar sesi' }).press('Enter')
+    await expect(page).toHaveURL(/\/app\/sessions$/)
+    // Enter on a disabled control is a no-op during the post-navigation reload.
+    await expect(opener).toBeEnabled()
+    await opener.press('Enter')
+    const confirm = page.getByRole('dialog', { name: 'Buka sesi presensi?' })
+    await expect(confirm).toContainText('toleransi 7 menit')
+    await expect(confirm).not.toContainText('toleransi 24 menit')
+    expect(reads).toBe(2)
+    expect(writes).toBe(0)
+  } finally {
+    releaseOld()
+  }
 })

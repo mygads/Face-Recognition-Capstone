@@ -41,7 +41,10 @@ async function signInAsTeacher(page: Page): Promise<void> {
   await expect(page).toHaveURL(/\/app\/dashboard$/)
 }
 
+test.use({ timezoneId: 'UTC' })
+
 test('teacher can filter attendance and download a CSV report', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-11-29T17:05:00Z'))
   // Fallback generik DULU agar request yang belum di-stub tidak jatuh ke API dev lokal (401 -> logout).
   await page.route('**/api/v1/**', async (route) => {
     await route.fulfill({
@@ -66,6 +69,7 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
     status: 'present',
     source: 'manual',
     session_opened_at: '2026-09-15T02:00:00Z',
+    occurred_at: '2026-09-15T02:05:00Z',
     recorded_at: '2026-09-15T02:10:00Z',
   }
   await page.route('**/api/v1/schedules*', async (route) => {
@@ -162,8 +166,9 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   })
   await page.route('**/api/v1/reports/attendance/records?*', async (route) => {
     const requested = new URL(route.request().url())
-    expect(requested.searchParams.get('starts_on')).toBeTruthy()
-    expect(requested.searchParams.get('ends_on')).toBeTruthy()
+    expect(requested.searchParams.get('starts_on')).toBe('2026-11-24')
+    expect(requested.searchParams.get('ends_on')).toBe('2026-11-30')
+    expect(requested.searchParams.get('timezone_name')).toBe('Asia/Jakarta')
     if (requested.searchParams.has('student_number')) {
       expect(requested.searchParams.get('student_number')).toBe('S-001')
     }
@@ -195,6 +200,8 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   await expect(page.getByText('Synthetic Student', { exact: true })).toBeVisible()
   const studentRow = page.getByRole('row', { name: /Synthetic Student/ })
   await expect(studentRow.getByText('Hadir', { exact: true })).toBeVisible()
+  await expect(studentRow.locator('[data-label="Waktu datang"]')).toContainText('09.05')
+  await expect(studentRow.locator('[data-label="Waktu tercatat"]')).toContainText('09.10')
 
   const downloadPromise = page.waitForEvent('download')
   await page.getByTestId('export-csv').click()
@@ -205,4 +212,146 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   let downloadedText = ''
   for await (const chunk of stream!) downloadedText += chunk.toString()
   expect(downloadedText).toContain('Synthetic Student')
+})
+
+for (const width of [320, 390, 480]) {
+  test(`report column controls fit and close with Escape on a ${width}px screen`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 720 })
+    await page.route('**/api/v1/**', (route) =>
+      route.fulfill({ json: { items: [], pagination: { total: 0, limit: 20, offset: 0 } } }),
+    )
+    await page.route('**/api/v1/reports/attendance?*', (route) =>
+      route.fulfill({
+        json: {
+          starts_on: '2026-11-24',
+          ends_on: '2026-11-30',
+          total_rows: 0,
+          present_count: 0,
+          late_count: 0,
+          absent_count: 0,
+          excused_count: 0,
+          not_recorded_count: 0,
+          generated_at: '2026-11-30T10:00:00Z',
+        },
+      }),
+    )
+    await signInAsTeacher(page)
+    await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
+    await page.getByTestId('reports-link').click()
+    await expect(page.getByRole('heading', { name: 'Laporan kehadiran' })).toBeVisible()
+    const toggle = page.locator('.st-coltoggle > summary')
+    await toggle.focus()
+    await toggle.press('Enter')
+    const panel = page.getByRole('group', { name: 'Visibilitas kolom' })
+    await expect(panel).toBeVisible()
+    const metrics = await panel.evaluate((element) => {
+      const box = element.getBoundingClientRect()
+      const tableRegion = element
+        .closest('section')!
+        .querySelector('[role="region"]')!
+        .getBoundingClientRect()
+      return {
+        left: box.left,
+        right: box.right,
+        panelBottom: box.bottom,
+        tableTop: tableRegion.top,
+        viewport: document.documentElement.clientWidth,
+        document: document.documentElement.scrollWidth,
+      }
+    })
+    const checkbox = panel.getByRole('checkbox', { name: 'Waktu sesi' })
+    await checkbox.focus()
+    await checkbox.press('Space')
+    await expect(page.getByRole('columnheader', { name: 'Waktu sesi' })).toHaveCount(0)
+    await checkbox.press('Escape')
+    await expect(toggle).toBeFocused()
+    await expect(panel).toBeHidden()
+    expect(metrics.left).toBeGreaterThanOrEqual(0)
+    expect(metrics.right).toBeLessThanOrEqual(metrics.viewport)
+    expect(metrics.document).toBe(metrics.viewport)
+    expect(metrics.panelBottom).toBeLessThanOrEqual(metrics.tableTop)
+  })
+}
+
+test('phone report exports only the current verified filter after a failed refresh', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const empty = { items: [], pagination: { total: 0, limit: 20, offset: 0 } }
+  let filterReads = 0
+  let release!: () => void
+  const heldRead = new Promise<void>((resolve) => (release = resolve))
+  const exports: string[] = []
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: empty }))
+  await page.route('**/api/v1/reports/attendance?*', (route) =>
+    route.fulfill({
+      json: {
+        total_rows: 0,
+        present_count: 0,
+        late_count: 0,
+        absent_count: 0,
+        excused_count: 0,
+        not_recorded_count: 0,
+      },
+    }),
+  )
+  await page.route('**/api/v1/reports/attendance/records?*', async (route) => {
+    if (new URL(route.request().url()).searchParams.get('student_number') === 'QA-RECORD') {
+      filterReads += 1
+      if (filterReads === 1) {
+        await heldRead
+        return route.fulfill({
+          status: 503,
+          json: { error: { code: 'fixture_unavailable', message: 'Rekap sementara gagal dimuat' } },
+        })
+      }
+    }
+    return route.fulfill({ json: empty })
+  })
+  await page.route('**/api/v1/reports/attendance/export?*', (route) => {
+    const query = new URL(route.request().url()).searchParams
+    exports.push(query.get('student_number') ?? '')
+    expect(query.get('format')).toBe('csv')
+    expect(query.get('offset')).toBe('0')
+    return route.fulfill({
+      body: 'NIS,Nama\r\nQA-RECORD,Siswa Sintetis\r\n',
+      headers: {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': "attachment; filename*=UTF-8''report-fixture.csv",
+      },
+    })
+  })
+
+  try {
+    await signInAsTeacher(page)
+    await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+    await page.getByTestId('reports-link').press('Enter')
+    const csv = page.getByTestId('export-csv')
+    const xlsx = page.getByTestId('export-xlsx')
+    await expect(csv).toBeEnabled()
+    await page.getByLabel('Siswa · NIS/NISN').fill('QA-RECORD')
+    await expect(csv).toBeDisabled()
+    await expect(page.locator('#reports-export-scope')).toContainText('Terapkan perubahan filter')
+    await page.getByRole('button', { name: 'Terapkan filter' }).press('Enter')
+    await expect.poll(() => filterReads).toBe(1)
+    await expect(csv).toBeDisabled()
+    await expect(xlsx).toBeDisabled()
+    expect(exports).toEqual([])
+    release()
+    await expect(page.getByRole('alert')).toContainText('Rekap sementara gagal dimuat')
+    await expect(csv).toBeDisabled()
+
+    await page.getByRole('button', { name: 'Terapkan filter' }).press('Enter')
+    await expect(csv).toBeEnabled()
+    await page.getByRole('searchbox', { name: 'Cari NIS atau nama siswa' }).fill('Cari lokal saja')
+    await expect(csv).toBeEnabled()
+    const download = page.waitForEvent('download')
+    await csv.press('Enter')
+    expect((await download).suggestedFilename()).toBe('report-fixture.csv')
+    expect(exports).toEqual(['QA-RECORD'])
+  } finally {
+    release()
+  }
 })

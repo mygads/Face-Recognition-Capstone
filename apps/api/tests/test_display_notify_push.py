@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Generator
+from uuid import uuid4
 
 import pytest
 
@@ -12,6 +13,7 @@ from presensi_api.display_notify import (
     _drain_pg_notifies,
     current_display_version,
     handle_pg_notification,
+    notify_display_changed,
     sqlalchemy_url_to_psycopg_dsn,
     start_pg_display_listener,
     stop_pg_display_listener,
@@ -39,6 +41,28 @@ def test_handle_pg_notification_wakes_waiter_immediately() -> None:
     worker.join(timeout=5.0)
     assert not worker.is_alive()
     assert done and done[0] != seen
+
+
+def test_scoped_local_and_postgres_updates_and_unscoped_fallback() -> None:
+    lab_a, lab_b = uuid4(), uuid4()
+    seen_a = current_display_version(lab_a)
+    seen_b = current_display_version(lab_b)
+
+    updated_a = notify_display_changed(lab_a)
+    assert wait_for_display_version(seen_a, 0.0, lab_a) == updated_a > seen_a
+    assert wait_for_display_version(seen_b, 0.0, lab_b) == seen_b
+
+    updated_b = handle_pg_notification(str(lab_b))
+    assert wait_for_display_version(updated_a, 0.0, lab_a) == updated_a
+    assert wait_for_display_version(seen_b, 0.0, lab_b) == updated_b > updated_a
+
+    for payload in (None, "", "legacy-without-a-uuid"):
+        broadcast = handle_pg_notification(payload)
+        assert current_display_version(lab_a) == broadcast
+        assert current_display_version(lab_b) == broadcast
+        assert current_display_version() == broadcast
+        assert broadcast > updated_b
+        updated_b = broadcast
 
 
 def test_drain_stub_connection_handles_notifies() -> None:

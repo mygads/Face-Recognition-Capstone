@@ -43,6 +43,10 @@ from presensi_api.device_health import (
     device_health_status,
     heartbeat_timeout_seconds,
 )
+from presensi_api.display_notify import (
+    notify_display_changed,
+    pg_notify_display_changed,
+)
 
 router = APIRouter(tags=["laboratories", "devices"])
 DbSession = Annotated[Session, Depends(get_db_session)]
@@ -402,7 +406,9 @@ def update_device(
     previous_is_active = device.is_active
     for key, value in values.items():
         setattr(device, key, value)
+    moved_labs: tuple[UUID, ...] = ()
     if device.laboratory_id != previous_laboratory_id:
+        moved_labs = (previous_laboratory_id, device.laboratory_id)
         session.add(
             AuditLog(
                 actor_user_id=principal.id,
@@ -436,7 +442,11 @@ def update_device(
                 },
             )
         )
+    for laboratory_id in moved_labs:
+        pg_notify_display_changed(session, laboratory_id)
     _commit(session, "device_update_conflict", "Perangkat tidak dapat diperbarui.")
+    for laboratory_id in moved_labs:
+        notify_display_changed(laboratory_id)
     session.refresh(device)
     return _device_response(device, new_laboratory)
 
@@ -647,11 +657,6 @@ def set_laboratory_display_pin(
 def remove_laboratory_display_pin(
     laboratory_id: UUID, session: DbSession
 ) -> LaboratoryResponse:
-    from presensi_api.display_notify import (
-        notify_display_changed,
-        pg_notify_display_changed,
-    )
-
     laboratory = session.get(Laboratory, laboratory_id)
     if laboratory is None:
         raise _not_found("Laboratory")
@@ -671,7 +676,7 @@ def remove_laboratory_display_pin(
     )
     pg_notify_display_changed(session, laboratory.id)
     session.commit()
-    notify_display_changed()
+    notify_display_changed(laboratory.id)
     session.refresh(laboratory)
     return _laboratory_response(laboratory)
 

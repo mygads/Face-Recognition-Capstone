@@ -111,7 +111,7 @@ def _template_roster(
 ) -> tuple[list[SessionRosterStudentResponse], int]:
     keyring = require_face_template_keyring()
     grouped: dict[UUID, dict[str, object]] = {}
-    template_count = 0
+    seen_template_ids: set[UUID] = set()
     for student_id, student_number, full_name, class_name, template in rows:
         student = grouped.setdefault(
             student_id,
@@ -126,7 +126,9 @@ def _template_roster(
         class_names = student["class_names"]
         assert isinstance(class_names, set)
         class_names.add(class_name)
-        if template is None:
+        # The same student can belong to both adjacent preview rosters.
+        # Keep all class labels, but decrypt and return each stored capture once.
+        if template is None or template.id in seen_template_ids:
             continue
         if (
             template.embedding_ciphertext is None
@@ -160,7 +162,7 @@ def _template_roster(
                 normalized=True,
             )
         )
-        template_count += 1
+        seen_template_ids.add(template.id)
     return (
         [
             SessionRosterStudentResponse(
@@ -172,7 +174,7 @@ def _template_roster(
             )
             for item in grouped.values()
         ],
-        template_count,
+        len(seen_template_ids),
     )
 
 

@@ -2,20 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import os
 from collections.abc import Generator
-from datetime import UTC, date, datetime, time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, time, timedelta
 from io import BytesIO, StringIO
-from uuid import UUID
+from threading import Event
+from typing import cast
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from openpyxl import load_workbook
-from sqlalchemy import create_engine, select
+from sqlalchemy import Connection, Engine, create_engine, event, select
+from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
-from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
+from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceRecord,
@@ -48,12 +55,25 @@ SESSION_B_ID = UUID("00000000-0000-0000-0000-000000000052")
 
 
 @pytest.fixture
-def report_database() -> Generator[sessionmaker[Session], None, None]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+def report_database(
+    request: pytest.FixtureRequest,
+) -> Generator[sessionmaker[Session], None, None]:
+    namespace_engine = None
+    schema = f"staged_report_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -110,6 +130,11 @@ def report_database() -> Generator[sessionmaker[Session], None, None]:
                 ),
                 Laboratory(id=LAB_A_ID, code="LAB-A", name="Lab A"),
                 Laboratory(id=LAB_B_ID, code="LAB-B", name="Lab B"),
+            ]
+        )
+        db.flush()
+        db.add_all(
+            [
                 PracticumSchedule(
                     id=SCHEDULE_A_ID,
                     class_id=CLASS_A_ID,
@@ -136,6 +161,11 @@ def report_database() -> Generator[sessionmaker[Session], None, None]:
                     effective_from=date(2026, 1, 1),
                     is_active=True,
                 ),
+            ]
+        )
+        db.flush()
+        db.add_all(
+            [
                 AttendanceSession(
                     id=SESSION_A_ID,
                     practicum_schedule_id=SCHEDULE_A_ID,
@@ -182,6 +212,11 @@ def report_database() -> Generator[sessionmaker[Session], None, None]:
                     student_number_snapshot="S-004",
                     full_name_snapshot="Student D",
                 ),
+            ]
+        )
+        db.flush()
+        db.add_all(
+            [
                 AttendanceRecord(
                     session_id=SESSION_A_ID,
                     student_id=STUDENT_A_ID,
@@ -198,9 +233,15 @@ def report_database() -> Generator[sessionmaker[Session], None, None]:
                 ),
             ]
         )
-    yield factory
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield factory
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def principal(role: RoleCode, user_id: UUID) -> AuthenticatedUser:
@@ -212,14 +253,20 @@ def principal(role: RoleCode, user_id: UUID) -> AuthenticatedUser:
     )
 
 
-def request(path: str, user: AuthenticatedUser) -> httpx.Response:
+def request(
+    path: str,
+    user: AuthenticatedUser,
+    *,
+    method: str = "GET",
+    json_body: dict[str, object] | None = None,
+) -> httpx.Response:
     app.dependency_overrides[get_current_user] = lambda: user
 
     async def send() -> httpx.Response:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
         ) as client:
-            return await client.get(path)
+            return await client.request(method, path, json=json_body)
 
     return asyncio.run(send())
 
@@ -257,6 +304,64 @@ def test_report_filters_and_database_pagination(
         admin,
     ).json()
     assert outside_range["pagination"]["total"] == 0
+
+
+@pytest.mark.parametrize("legacy_close_without_time", [False, True])
+def test_closed_through_filters_absences_before_report_pagination(
+    report_database: sessionmaker[Session], legacy_close_without_time: bool
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    cutoff = datetime(2026, 9, 24, 3, tzinfo=UTC)
+    with report_database.begin() as db:
+        active = db.get(AttendanceSession, SESSION_A_ID)
+        finalized = db.get(AttendanceSession, SESSION_B_ID)
+        assert active is not None and finalized is not None
+        active.opened_at = cutoff - timedelta(minutes=10)
+        assert finalized.closed_at is not None
+        if legacy_close_without_time:
+            finalized.closed_at = None
+        later_close = AttendanceSession(
+            practicum_schedule_id=SCHEDULE_B_ID,
+            opened_by_user_id=TEACHER_B_ID,
+            status="closed",
+            opened_at=cutoff - timedelta(minutes=15),
+            closed_at=cutoff + timedelta(seconds=1),
+            grace_period_minutes=15,
+        )
+        db.add(later_close)
+        db.flush()
+        db.add_all(
+            [
+                AttendanceRecord(
+                    session_id=SESSION_A_ID,
+                    student_id=STUDENT_B_ID,
+                    status="absent",
+                    source="manual",
+                    recorded_at=active.opened_at + timedelta(minutes=5),
+                ),
+                SessionStudent(
+                    session_id=later_close.id,
+                    student_id=STUDENT_C_ID,
+                    student_number_snapshot="S-003",
+                    full_name_snapshot="Student C",
+                ),
+            ]
+        )
+    query = "starts_on=2026-09-01&ends_on=2026-09-30&status=absent&limit=1"
+    base = "/api/v1/reports/attendance"
+    ordinary = request(f"{base}/records?{query}", admin)
+    assert ordinary.status_code == 200, ordinary.text
+    assert ordinary.json()["pagination"]["total"] == 3
+    assert ordinary.json()["items"][0]["student_id"] == str(STUDENT_B_ID)
+
+    closed_query = f"{query}&closed_through=2026-09-24T10:00:00%2B07:00"
+    result = request(f"{base}/records?{closed_query}", admin)
+    assert result.status_code == 200, result.text
+    assert result.json()["pagination"] == {"total": 1, "limit": 1, "offset": 0}
+    assert result.json()["items"][0]["student_id"] == str(STUDENT_D_ID)
+    counts = request(f"{base}?{closed_query}", admin)
+    assert counts.status_code == 200, counts.text
+    assert counts.json()["absent_count"] == 1
 
 
 def test_teacher_report_is_limited_to_owned_schedules(
@@ -323,24 +428,68 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
     assert any(str(row[xlsx_name_column]).startswith("'=") for row in workbook_rows[1:])
 
 
+def test_xlsx_export_can_write_pasted_page_break_without_losing_rows(
+    report_database: sessionmaker[Session],
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    note = "Catatan êtes\fHalaman 2\nSurat dari TU"
+    with report_database.begin() as db:
+        record = db.scalar(
+            select(AttendanceRecord).where(
+                AttendanceRecord.session_id == SESSION_A_ID,
+                AttendanceRecord.student_id == STUDENT_A_ID,
+            )
+        )
+        assert record is not None
+        record.note = note
+
+    path = "/api/v1/reports/attendance/export?starts_on=2026-09-01&ends_on=2026-09-30"
+    csv_response = request(f"{path}&format=csv", admin)
+    assert csv_response.status_code == 200, csv_response.text
+    csv_rows = list(csv.DictReader(StringIO(csv_response.text.lstrip("\ufeff"))))
+    assert len(csv_rows) == 4
+    assert (
+        next(row["Catatan"] for row in csv_rows if row["NIS/NISN"] == "S-001") == note
+    )
+
+    xlsx_response = request(f"{path}&format=xlsx", admin)
+    assert xlsx_response.status_code == 200, xlsx_response.text
+    workbook = load_workbook(BytesIO(xlsx_response.content), read_only=True)
+    try:
+        sheet = workbook.active
+        assert sheet is not None
+        headers, *rows = list(sheet.iter_rows(values_only=True))
+        assert len(rows) == 4
+        by_number = {row[headers.index("NIS/NISN")]: row for row in rows}
+        saved_note = by_number["S-001"][headers.index("Catatan")]
+        assert saved_note == note.replace("\f", "\ufffd")
+    finally:
+        workbook.close()
+
+
 def test_export_rejects_over_cap_without_scanning_everything(
     report_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The 413 guard must trigger from a single capped query.
 
-    With the cap lowered to 1 the fixture's 4 rows exceed it; the endpoint
-    must answer 413 instead of building a file.
+    With the cap lowered to 3 the fixture's 4 rows exceed it by one.
+    The endpoint must answer 413 without creating any export models.
     """
     from presensi_api.api.v1.routers import reports as reports_router
 
-    monkeypatch.setattr(reports_router, "MAX_EXPORT_ROWS", 1)
+    monkeypatch.setattr(reports_router, "MAX_EXPORT_ROWS", 3)
     admin = principal(RoleCode.ADMIN, ADMIN_ID)
-    response = request(
-        "/api/v1/reports/attendance/export?"
-        "starts_on=2026-09-01&ends_on=2026-09-30&format=csv",
-        admin,
-    )
+    with patch.object(
+        reports_router, "_report_row", wraps=reports_router._report_row
+    ) as convert:
+        response = request(
+            "/api/v1/reports/attendance/export?"
+            "starts_on=2026-09-01&ends_on=2026-09-30&format=csv",
+            admin,
+        )
     assert response.status_code == 413
+    assert response.json()["error"]["code"] == "report_export_too_large"
+    convert.assert_not_called()
 
 
 def test_export_at_cap_still_succeeds(
@@ -351,12 +500,17 @@ def test_export_at_cap_still_succeeds(
 
     monkeypatch.setattr(reports_router, "MAX_EXPORT_ROWS", 4)
     admin = principal(RoleCode.ADMIN, ADMIN_ID)
-    response = request(
-        "/api/v1/reports/attendance/export?"
-        "starts_on=2026-09-01&ends_on=2026-09-30&format=csv",
-        admin,
-    )
+    with patch.object(
+        reports_router, "_report_row", wraps=reports_router._report_row
+    ) as convert:
+        response = request(
+            "/api/v1/reports/attendance/export?"
+            "starts_on=2026-09-01&ends_on=2026-09-30&format=csv",
+            admin,
+        )
     assert response.status_code == 200
+    assert convert.call_count == 4
+    assert len(list(csv.DictReader(StringIO(response.text.lstrip("\ufeff"))))) == 4
 
 
 def test_report_rows_and_exports_surface_teacher_note(
@@ -413,3 +567,288 @@ def test_report_rows_expose_verified_arrival_time(
     by_student = {row["student_id"]: row for row in rows.json()["items"]}
     assert by_student[str(STUDENT_A_ID)]["occurred_at"] == "2026-09-15T02:05:00Z"
     assert by_student[str(STUDENT_C_ID)]["occurred_at"] is None
+
+
+@pytest.mark.parametrize("export_format", ["csv", "xlsx"])
+@pytest.mark.parametrize(
+    ("region", "utc_hour"), [("Jakarta", 17), ("Makassar", 16), ("Jayapura", 15)]
+)
+def test_export_distinguishes_arrival_and_write_time_and_uses_local_date(
+    report_database: sessionmaker[Session],
+    export_format: str,
+    region: str,
+    utc_hour: int,
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    # Indonesia’s three local date boundaries fall on the previous UTC date.
+    first = datetime(2026, 9, 14, utc_hour, tzinfo=UTC)
+    next_day = first + timedelta(days=1)
+    with report_database.begin() as db:
+        included = db.get(AttendanceSession, SESSION_A_ID)
+        excluded = db.get(AttendanceSession, SESSION_B_ID)
+        assert included is not None and excluded is not None
+        included.opened_at = first
+        excluded.opened_at = next_day
+        excluded.closed_at = next_day + timedelta(hours=1)
+        record = db.scalar(
+            select(AttendanceRecord).where(
+                AttendanceRecord.session_id == SESSION_A_ID,
+                AttendanceRecord.student_id == STUDENT_A_ID,
+            )
+        )
+        assert record is not None
+        record.occurred_at = first + timedelta(minutes=4)
+        record.recorded_at = first + timedelta(minutes=10)
+
+    common = f"starts_on=2026-09-15&ends_on=2026-09-15&timezone_name=Asia%2F{region}"
+    records_endpoint = f"/api/v1/reports/attendance/records?{common}"
+    response = request(f"{records_endpoint}&limit=1&offset=1", admin)
+    assert response.status_code == 200, response.text
+    assert response.json()["pagination"] == {"total": 2, "limit": 1, "offset": 1}
+    assert response.json()["items"][0]["student_id"] == str(STUDENT_B_ID)
+
+    download = request(
+        f"/api/v1/reports/attendance/export?{common}&limit=1&offset=1"
+        f"&format={export_format}",
+        admin,
+    )
+    assert download.status_code == 200
+    raw: list[list[object]]
+    if export_format == "csv":
+        raw = [
+            list(row) for row in csv.reader(StringIO(download.text.lstrip("\ufeff")))
+        ]
+        blank = ""
+    else:
+        with BytesIO(download.content) as data:
+            workbook = load_workbook(data, read_only=True)
+            sheet = workbook.active
+            assert sheet is not None
+            # Read-only XLSX omits trailing blank cells from some rows.
+            xlsx_header = next(sheet.iter_rows(values_only=True))
+            raw = [
+                list(row)
+                for row in sheet.iter_rows(max_col=len(xlsx_header), values_only=True)
+            ]
+            workbook.close()
+        blank = None
+    header, *rows = raw
+    by_id = {row[header.index("ID siswa")]: row for row in rows}
+    assert set(by_id) == {str(STUDENT_A_ID), str(STUDENT_B_ID)}
+    arrived = header.index("Waktu datang")
+    recorded = header.index("Waktu tercatat")
+    known = by_id[str(STUDENT_A_ID)]
+    missing = by_id[str(STUDENT_B_ID)]
+    assert known[header.index("Waktu sesi")] == first.isoformat()
+    assert known[arrived] == (first + timedelta(minutes=4)).isoformat()
+    assert known[recorded] == (first + timedelta(minutes=10)).isoformat()
+    assert missing[arrived] == blank
+
+
+def test_report_cutoff_filters_same_day_sessions_before_pagination(
+    report_database: sessionmaker[Session],
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    cutoff = datetime(2026, 9, 15, 2, tzinfo=UTC)
+    with report_database.begin() as db:
+        earlier = db.get(AttendanceSession, SESSION_A_ID)
+        later = db.get(AttendanceSession, SESSION_B_ID)
+        assert earlier is not None and later is not None
+        earlier.opened_at = cutoff
+        later.opened_at = cutoff + timedelta(minutes=1)
+        later.closed_at = cutoff + timedelta(hours=1)
+    common = "starts_on=2026-09-15&ends_on=2026-09-15&limit=1"
+    endpoint = f"/api/v1/reports/attendance/records?{common}"
+    unrestricted = request(endpoint, admin)
+    assert unrestricted.json()["items"][0]["session_id"] == str(SESSION_B_ID)
+    bounded = request(endpoint + "&opened_through=2026-09-15T02%3A00%3A00Z", admin)
+    assert bounded.status_code == 200
+    assert bounded.json()["pagination"] == {"total": 2, "limit": 1, "offset": 0}
+    assert bounded.json()["items"][0]["session_id"] == str(SESSION_A_ID)
+    assert (
+        request(endpoint + "&opened_through=2026-09-15T02%3A00%3A00", admin).status_code
+        == 422
+    )
+
+
+@pytest.mark.parametrize("report_database", ["postgresql"], indirect=True)
+def test_report_page_rows_and_total_share_snapshot_during_closed_correction(
+    report_database: sessionmaker[Session],
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    teacher = AuthenticatedUser(
+        id=TEACHER_B_ID,
+        email="teacher-b@example.test",
+        full_name="Teacher B",
+        roles=frozenset({RoleCode.TEACHER}),
+        extra_permissions=frozenset({Permission.ATTENDANCE_CORRECT_CLOSED}),
+    )
+    base = "/api/v1/reports/attendance"
+    filters = (
+        "starts_on=2026-09-24&ends_on=2026-09-24"
+        "&timezone_name=Asia%2FJakarta&status=absent"
+    )
+    received_count = Event()
+    continue_read = Event()
+    engine = cast(Engine, report_database.kw["bind"])
+
+    def hold_report_result(
+        _connection: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        if "count(" in statement and "FROM session_students" in statement:
+            received_count.set()
+            assert continue_read.wait(10)
+
+    event.listen(engine, "after_cursor_execute", hold_report_result)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            in_flight = pool.submit(request, f"{base}/records?{filters}", admin)
+            try:
+                assert received_count.wait(5), "report query did not execute"
+                corrected = request(
+                    f"/api/v1/attendance/sessions/{SESSION_B_ID}/manual-marks",
+                    teacher,
+                    method="POST",
+                    json_body={
+                        "student_id": str(STUDENT_D_ID),
+                        "status": "present",
+                        "note": "Corrected after checking the attendance sheet.",
+                    },
+                )
+                assert corrected.status_code == 201, corrected.text
+            finally:
+                continue_read.set()
+            initial = in_flight.result(timeout=5)
+    finally:
+        event.remove(engine, "after_cursor_execute", hold_report_result)
+
+    assert initial.status_code == 200, initial.text
+    snapshot = initial.json()
+    assert snapshot["pagination"]["total"] == 1
+    assert len(snapshot["items"]) == 1
+    assert snapshot["items"][0]["student_id"] == str(STUDENT_D_ID)
+    assert snapshot["items"][0]["status"] == "absent"
+    # A new report, summary and export do see the committed correction.
+    assert (
+        request(f"{base}/records?{filters}", admin).json()["pagination"]["total"] == 0
+    )
+    assert request(f"{base}?{filters}", admin).json()["absent_count"] == 0
+    exported = request(f"{base}/export?{filters}&format=csv", admin)
+    assert exported.status_code == 200, exported.text
+    assert len(list(csv.reader(StringIO(exported.text.lstrip("\ufeff"))))) == 1
+
+
+@pytest.mark.parametrize("report_database", ["sqlite", "postgresql"], indirect=True)
+def test_empty_page_past_range_keeps_filter_total(
+    report_database: sessionmaker[Session],
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    response = request(
+        "/api/v1/reports/attendance/records?"
+        "starts_on=2026-09-15&ends_on=2026-09-15&limit=1&offset=99",
+        admin,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "items": [],
+        "pagination": {"total": 2, "limit": 1, "offset": 99},
+    }
+
+
+@pytest.mark.parametrize("report_database", ["postgresql"], indirect=True)
+def test_report_page_and_csv_share_order_for_tied_snapshot_numbers(
+    report_database: sessionmaker[Session],
+) -> None:
+    with report_database.begin() as db:
+        row = db.get(
+            SessionStudent, {"session_id": SESSION_A_ID, "student_id": STUDENT_B_ID}
+        )
+        assert row is not None
+        row.student_number_snapshot = "S-001"
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    base = "/api/v1/reports/attendance"
+    filters = "starts_on=2026-09-15&ends_on=2026-09-15&limit=1"
+    expected = [str(STUDENT_A_ID), str(STUDENT_B_ID)]
+    for offset, student_id in enumerate(expected):
+        response = request(f"{base}/records?{filters}&offset={offset}", admin)
+        assert response.status_code == 200, response.text
+        assert response.json()["pagination"]["total"] == 2
+        assert [row["student_id"] for row in response.json()["items"]] == [student_id]
+    exported = request(f"{base}/export?{filters}&offset=10&format=csv", admin)
+    assert exported.status_code == 200, exported.text
+    rows = list(csv.DictReader(StringIO(exported.text.lstrip("\ufeff"))))
+    assert [row["ID siswa"] for row in rows] == expected
+
+
+@pytest.mark.parametrize("report_database", ["postgresql"], indirect=True)
+def test_late_duration_matches_roster_report_and_both_exports(
+    report_database: sessionmaker[Session],
+) -> None:
+    teacher = principal(RoleCode.TEACHER, TEACHER_A_ID)
+    with report_database.begin() as db:
+        active_session = db.get(AttendanceSession, SESSION_A_ID)
+        assert active_session is not None
+        opened_at = active_session.opened_at
+        known = db.scalar(
+            select(AttendanceRecord).where(
+                AttendanceRecord.session_id == SESSION_A_ID,
+                AttendanceRecord.student_id == STUDENT_A_ID,
+            )
+        )
+        assert known is not None
+        known.status = "late"
+        known.occurred_at = opened_at + timedelta(minutes=17, seconds=59)
+        known.recorded_at = opened_at + timedelta(minutes=26)
+        db.add(
+            AttendanceRecord(
+                session_id=SESSION_A_ID,
+                student_id=STUDENT_B_ID,
+                status="late",
+                source="manual",
+                recorded_at=opened_at + timedelta(minutes=29),
+            )
+        )
+
+    roster = request(f"/api/v1/sessions/{SESSION_A_ID}/roster", teacher)
+    assert roster.status_code == 200, roster.text
+    roster_minutes = {
+        row["student_id"]: row.get("minutes_late") for row in roster.json()
+    }
+    assert roster_minutes == {str(STUDENT_A_ID): 17, str(STUDENT_B_ID): None}
+
+    base = "/api/v1/reports/attendance"
+    filters = "starts_on=2026-09-01&ends_on=2026-09-30&status=late"
+    page = request(f"{base}/records?{filters}", teacher)
+    assert page.status_code == 200, page.text
+    assert page.json()["pagination"]["total"] == 2
+    assert {
+        row["student_id"]: row.get("minutes_late") for row in page.json()["items"]
+    } == roster_minutes
+
+    csv_download = request(f"{base}/export?{filters}&format=csv", teacher)
+    assert csv_download.status_code == 200, csv_download.text
+    csv_rows = list(csv.DictReader(StringIO(csv_download.text.lstrip("\ufeff"))))
+    assert {row["ID siswa"]: row["Terlambat (menit)"] for row in csv_rows} == {
+        str(STUDENT_A_ID): "17",
+        str(STUDENT_B_ID): "",
+    }
+
+    xlsx_download = request(f"{base}/export?{filters}&format=xlsx", teacher)
+    assert xlsx_download.status_code == 200, xlsx_download.text
+    workbook = load_workbook(BytesIO(xlsx_download.content), read_only=True)
+    try:
+        sheet = workbook.active
+        assert sheet is not None
+        xlsx_rows = sheet.iter_rows(values_only=True)
+        header = next(xlsx_rows)
+        assert {
+            row[header.index("ID siswa")]: row[header.index("Terlambat (menit)")]
+            for row in sheet.iter_rows(min_row=2, max_col=len(header), values_only=True)
+        } == {str(STUDENT_A_ID): 17, str(STUDENT_B_ID): None}
+    finally:
+        workbook.close()

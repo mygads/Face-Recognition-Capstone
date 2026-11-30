@@ -3,6 +3,7 @@ import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
 import UiPagination from '../components/ui/UiPagination.vue'
 import UiSearchInput from '../components/ui/UiSearchInput.vue'
+import DeviceCredentialDialog from '../devices/DeviceCredentialDialog.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { shouldPausePolling } from '../utils/visibility'
 import { useAuthStore } from '../stores/auth'
@@ -64,12 +65,21 @@ const auth = useAuthStore()
 const canManage = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
 const devices = ref<Device[]>([])
 const laboratories = ref<Laboratory[]>([])
+const labOptionsState = ref<'loading' | 'ready' | 'error'>('loading')
+let labOptionsGeneration = 0
+const currentBinding = ref<{ id: string; label: string } | null>(null)
+const retainedBinding = computed(() => {
+  const binding = currentBinding.value
+  return binding && !laboratories.value.some(({ id }) => id === binding.id) ? binding : null
+})
 const aiReadiness = ref<AiReadiness | null>(null)
 const edgeSetupDevice = ref<Device | null>(null)
 const edgeSetupRuntime = ref<DeviceRuntimeConfiguration | null>(null)
 const isProfileLoading = ref(true)
 const hasResolvedInitialProfile = ref(false)
 const edgeDeviceCount = ref(0)
+const edgeRegistryState = ref<'unknown' | 'ready' | 'error'>('unknown')
+const edgeRegistryChecking = ref(false)
 const total = ref(0)
 const page = ref(0)
 const pageSize = 10
@@ -131,7 +141,10 @@ const canRegisterDevice = computed(() => {
   if (!canManage.value || isProfileLoading.value || !activeProfile.value) return false
   return (
     activeProfile.value === 'AI_CENTRAL' ||
-    (edgeDeviceCount.value === 0 && enrollmentModelVersion.value.length > 0)
+    (edgeRegistryState.value === 'ready' &&
+      !edgeRegistryChecking.value &&
+      edgeDeviceCount.value === 0 &&
+      enrollmentModelVersion.value.length > 0)
   )
 })
 const edgeCameraReady = computed(() => {
@@ -484,12 +497,15 @@ async function toggleDeviceCamera(device: Device): Promise<void> {
   errorMessage.value = null
   try {
     const updated = await setDeviceCameraEnabled(device.device_id, !device.camera_enabled)
+    if (disposed) return
     devices.value = devices.value.map((item) =>
       item.device_id === updated.device_id ? updated : item,
     )
     if (edgeSetupDevice.value?.device_id === updated.device_id) {
       edgeSetupDevice.value = updated
     }
+    // A pending pre-write list/wizard read must not replace the acknowledged state.
+    void loadDevices({ refreshTableOnly: true })
   } catch (error) {
     errorMessage.value = formatError(error)
   } finally {
@@ -498,10 +514,52 @@ async function toggleDeviceCamera(device: Device): Promise<void> {
 }
 
 const loadDevicesEpoch = createRefreshEpoch()
+let disposed = false
 
-async function loadDevices(): Promise<void> {
+const edgeRegistryEpoch = createRefreshEpoch()
+
+async function loadEdgeSetupRegistry(): Promise<void> {
+  if (disposed || activeProfile.value !== 'AI_EDGE') return
+  const epoch = edgeRegistryEpoch.next()
+  const isCurrent = () =>
+    !disposed && activeProfile.value === 'AI_EDGE' && edgeRegistryEpoch.isCurrent(epoch)
+  edgeRegistryChecking.value = true
+  try {
+    const page = await listDevices({
+      limit: 1,
+      offset: 0,
+      deployment_profile: 'AI_EDGE',
+      is_active: true,
+    })
+    if (!isCurrent()) return
+    edgeDeviceCount.value = page.pagination.total
+    edgeSetupDevice.value = page.items[0] ?? null
+    edgeSetupRuntime.value = null
+    edgeRegistryState.value = 'ready'
+  } catch {
+    if (isCurrent()) edgeRegistryState.value = 'error'
+    return
+  } finally {
+    if (isCurrent()) edgeRegistryChecking.value = false
+  }
+
+  const deviceId = edgeSetupDevice.value?.device_id
+  if (!deviceId) return
+  const ownsRuntime = () => isCurrent() && edgeSetupDevice.value?.device_id === deviceId
+  try {
+    const runtime = await getDeviceRuntimeConfiguration(deviceId)
+    if (ownsRuntime() && runtime.device_id === deviceId) edgeSetupRuntime.value = runtime
+  } catch {
+    if (ownsRuntime()) edgeSetupRuntime.value = null
+  }
+}
+
+async function loadDevices({ refreshTableOnly = false } = {}): Promise<void> {
+  if (disposed) return
   const epoch = loadDevicesEpoch.next()
-  isLoading.value = true
+  edgeRegistryEpoch.next()
+  edgeRegistryChecking.value = false
+  isLoading.value = !refreshTableOnly
   errorMessage.value = null
   try {
     const result = await listDevices({
@@ -519,27 +577,11 @@ async function loadDevices(): Promise<void> {
     if (!loadDevicesEpoch.isCurrent(epoch)) return
     devices.value = result.items
     total.value = result.pagination.total
+    if (refreshTableOnly) return
     if (activeProfile.value === 'AI_EDGE') {
-      const edgeDevices = await listDevices({
-        limit: 1,
-        offset: 0,
-        deployment_profile: 'AI_EDGE',
-        is_active: true,
-      })
-      if (!loadDevicesEpoch.isCurrent(epoch)) return
-      edgeDeviceCount.value = edgeDevices.pagination.total
-      edgeSetupDevice.value = edgeDevices.items[0] ?? null
-      edgeSetupRuntime.value = null
-      if (edgeSetupDevice.value) {
-        try {
-          edgeSetupRuntime.value = await getDeviceRuntimeConfiguration(
-            edgeSetupDevice.value.device_id,
-          )
-        } catch {
-          edgeSetupRuntime.value = null
-        }
-      }
+      await loadEdgeSetupRegistry()
     } else {
+      edgeRegistryState.value = 'unknown'
       edgeDeviceCount.value = 0
       edgeSetupDevice.value = null
       edgeSetupRuntime.value = null
@@ -578,14 +620,20 @@ async function loadAiReadiness(): Promise<void> {
 }
 
 async function loadLaboratories(): Promise<void> {
+  if (!isFormOpen.value) return
+  const generation = ++labOptionsGeneration
+  const isCurrent = () => isFormOpen.value && generation === labOptionsGeneration
+  labOptionsState.value = 'loading'
   try {
     const result = await listLaboratories({ limit: 100, offset: 0, is_active: true })
+    if (!isCurrent()) return
     laboratories.value = result.items
     if (!form.value.laboratory_id && result.items.length > 0) {
       form.value.laboratory_id = result.items[0].id
     }
-  } catch (error) {
-    errorMessage.value = formatError(error)
+    labOptionsState.value = 'ready'
+  } catch {
+    if (isCurrent()) labOptionsState.value = 'error'
   }
 }
 
@@ -598,6 +646,8 @@ function submitSearch(): void {
 function openCreate(): void {
   if (!canRegisterDevice.value || !activeProfile.value) return
   editingDeviceId.value = null
+  currentBinding.value = null
+  laboratories.value = []
   form.value = emptyForm(activeProfile.value === 'AI_CENTRAL' ? 'STB_GATEWAY' : 'AI_EDGE')
   formError.value = null
   isFormOpen.value = true
@@ -606,12 +656,18 @@ function openCreate(): void {
 
 function closeDeviceForm(): void {
   if (isSaving.value) return
+  labOptionsGeneration += 1
   isFormOpen.value = false
   formError.value = null
 }
 
 function openEdit(device: Device): void {
   editingDeviceId.value = device.device_id
+  currentBinding.value = {
+    id: device.laboratory_id,
+    label: device.laboratory_name || device.laboratory_code || device.laboratory_id,
+  }
+  laboratories.value = []
   form.value = {
     name: device.name,
     laboratory_id: device.laboratory_id,
@@ -624,7 +680,7 @@ function openEdit(device: Device): void {
 }
 
 async function submitForm(): Promise<void> {
-  if (isSaving.value) return
+  if (isSaving.value || labOptionsState.value !== 'ready') return
   formError.value = null
   if (!activeProfile.value) {
     formError.value = 'Profil server belum dapat dipastikan. Muat ulang halaman lalu coba lagi.'
@@ -634,7 +690,11 @@ async function submitForm(): Promise<void> {
     formError.value = 'Nama perangkat wajib diisi.'
     return
   }
-  if (!form.value.laboratory_id) {
+  if (
+    !form.value.laboratory_id ||
+    (form.value.laboratory_id !== currentBinding.value?.id &&
+      !laboratories.value.some(({ id }) => id === form.value.laboratory_id))
+  ) {
     formError.value = 'Pilih laboratorium untuk perangkat ini.'
     return
   }
@@ -644,7 +704,10 @@ async function submitForm(): Promise<void> {
     if (editingDeviceId.value) {
       await updateDevice(editingDeviceId.value, {
         name: form.value.name.trim(),
-        laboratory_id: form.value.laboratory_id,
+        // Unchanged bindings do not need a reassignment (the current lab may be inactive).
+        ...(form.value.laboratory_id === currentBinding.value?.id
+          ? {}
+          : { laboratory_id: form.value.laboratory_id }),
         is_active: form.value.is_active,
       })
     } else {
@@ -731,12 +794,8 @@ function closeCredential(): void {
   isRotationOpen.value = false
 }
 
-function handleCredentialBackdropClick(): void {
+function dismissCredentialDialog(): void {
   if (!issuedCredential.value) closeCredential()
-}
-
-function handleCredentialKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && !issuedCredential.value) closeCredential()
 }
 
 async function issueCredential(action: 'provision' | 'rotate'): Promise<void> {
@@ -1015,7 +1074,7 @@ watch([coreApiUrl, centralAiUrl, connectionMode], () => {
 onMounted(() => {
   void (async () => {
     await loadAiReadiness()
-    await Promise.all([loadDevices(), loadLaboratories()])
+    await loadDevices()
   })()
   refreshTimer = setInterval(() => {
     if (shouldPausePolling()) return
@@ -1026,6 +1085,8 @@ onMounted(() => {
   }, 15_000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  loadDevicesEpoch.next()
   if (refreshTimer) clearInterval(refreshTimer)
   if (wizardRefreshTimer) clearInterval(wizardRefreshTimer)
   issuedCredential.value = null
@@ -1060,9 +1121,22 @@ onBeforeUnmount(() => {
       subtitle="Daftarkan PC kamera, pasang agent AI_EDGE, lalu periksa kamera dan kesiapan pengenalan wajah."
       data-testid="edge-setup-progress"
     >
-      <p v-if="isProfileLoading" class="st-table__muted" role="status">
+      <p v-if="isProfileLoading || edgeRegistryChecking" class="st-table__muted" role="status">
         Memeriksa kesiapan model dan perangkat…
       </p>
+      <div v-else-if="edgeRegistryState !== 'ready'">
+        <p class="st-alert st-alert--error" role="alert">
+          Status registrasi AI_EDGE belum dapat dipastikan.
+        </p>
+        <UiButton
+          type="button"
+          variant="secondary"
+          data-testid="retry-edge-setup-registry"
+          @click="loadEdgeSetupRegistry"
+        >
+          Muat ulang status setup
+        </UiButton>
+      </div>
       <template v-else>
         <p v-if="edgeSetupDevice" class="devices-view__setup-device">
           <strong>{{ edgeSetupDevice.name }}</strong> · {{ edgeSetupDevice.laboratory_name }}
@@ -1172,7 +1246,12 @@ onBeforeUnmount(() => {
       </template>
     </UiCard>
     <p
-      v-if="canManage && activeProfile === 'AI_EDGE' && edgeDeviceCount > 0"
+      v-if="
+        canManage &&
+        activeProfile === 'AI_EDGE' &&
+        edgeRegistryState === 'ready' &&
+        edgeDeviceCount > 0
+      "
       class="devices-view__profile-note"
       role="status"
     >
@@ -1405,13 +1484,37 @@ onBeforeUnmount(() => {
         </label>
         <label>
           Laboratorium
-          <UiSelect v-model="form.laboratory_id" required data-testid="register-device-lab">
+          <UiSelect
+            v-model="form.laboratory_id"
+            required
+            data-testid="register-device-lab"
+            :disabled="labOptionsState !== 'ready'"
+          >
             <option value="" disabled>Pilih laboratorium</option>
+            <option v-if="retainedBinding" :value="retainedBinding.id">
+              {{ retainedBinding.label }} · Lab perangkat saat ini
+            </option>
             <option v-for="lab in laboratories" :key="lab.id" :value="lab.id">
               {{ lab.code }} · {{ lab.name }}
             </option>
           </UiSelect>
         </label>
+        <p v-if="labOptionsState === 'loading'" class="st-table__muted" role="status">
+          Memuat daftar laboratorium…
+        </p>
+        <div v-else-if="labOptionsState === 'error'">
+          <p class="st-alert st-alert--error" role="alert">
+            Daftar laboratorium belum dapat dimuat.
+          </p>
+          <UiButton
+            variant="secondary"
+            type="button"
+            data-testid="retry-device-labs"
+            @click="loadLaboratories"
+          >
+            Muat ulang daftar laboratorium
+          </UiButton>
+        </div>
         <p class="devices-view__profile-note">
           Profil instalasi: {{ profileLabel(form.deployment_profile) }}
         </p>
@@ -1437,7 +1540,7 @@ onBeforeUnmount(() => {
         <UiButton
           variant="primary"
           type="button"
-          :disabled="isSaving"
+          :disabled="isSaving || labOptionsState !== 'ready'"
           form="device-registration-form"
           data-testid="submit-device-registration"
           @click="submitForm"
@@ -1630,21 +1733,11 @@ onBeforeUnmount(() => {
       @update:page="goToPage($event - 1)"
     />
 
-    <div
+    <DeviceCredentialDialog
       v-if="credentialDevice && !isEdgeSetupMinimized"
-      class="devices-view__modal-backdrop"
-      role="presentation"
-      @click.self="handleCredentialBackdropClick"
-      @keydown="handleCredentialKeydown"
+      @dismiss="dismissCredentialDialog"
     >
-      <section
-        class="devices-view__credential-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="device-credential-title"
-        tabindex="-1"
-        data-testid="device-credential-dialog"
-      >
+      <template #default>
         <header class="devices-view__credential-heading">
           <div>
             <p class="master-data__eyebrow">Akses agent perangkat</p>
@@ -2131,8 +2224,8 @@ onBeforeUnmount(() => {
             </UiButton>
           </div>
         </template>
-      </section>
-    </div>
+      </template>
+    </DeviceCredentialDialog>
 
     <UiModal
       v-if="devicePendingDeletion"

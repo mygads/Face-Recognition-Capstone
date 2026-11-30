@@ -397,6 +397,36 @@ def test_master_data_rejects_empty_patch_and_unknown_resources(
     )
 
 
+def test_moving_device_notifies_previous_and_next_lab_only(
+    api_database: sessionmaker[Session],
+) -> None:
+    from presensi_api.display_notify import current_display_version
+
+    with api_database.begin() as db:
+        left = Laboratory(code="MOVE-A", name="Origin Lab")
+        right = Laboratory(code="MOVE-B", name="Destination Lab")
+        unrelated = Laboratory(code="MOVE-C", name="Unrelated Lab")
+        db.add_all([left, right, unrelated])
+        db.flush()
+        device = Device(
+            laboratory_id=left.id, name="Moving Edge", device_type="edge_pc"
+        )
+        db.add(device)
+        db.flush()
+        laboratory_ids = left.id, right.id, unrelated.id
+        path = f"/api/v1/devices/{device.id}"
+
+    left_id, right_id, unrelated_id = laboratory_ids
+    versions_before = tuple(
+        current_display_version(lab_id) for lab_id in laboratory_ids
+    )
+    moved = request("PATCH", path, {"laboratory_id": str(right_id)})
+    assert moved.status_code == 200, moved.text
+    assert current_display_version(left_id) > versions_before[0]
+    assert current_display_version(right_id) > versions_before[1]
+    assert current_display_version(unrelated_id) == versions_before[2]
+
+
 def test_device_health_filters_match_response_badges(
     api_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:

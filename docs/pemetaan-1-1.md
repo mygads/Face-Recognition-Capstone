@@ -148,8 +148,10 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
 ## 4. Alur bisnis (server sebagai otoritas)
 
 1. **Sesi**: guru/admin buka sesi dari jadwal yang boleh dibuka hari itu
-   (`session_can_open_today`) → snapshot roster `session_students` → status
-   `present` bila `occurred_at <= awal_efektif + grace` (default 15 mnt,
+   (`session_can_open_today`) → snapshot roster `session_students`. Presensi
+   wajah hanya diproses saat sesi berjalan dan waktu tangkap tidak lebih awal
+   dari pembukaan sesi; event pra-pembukaan tetap tercatat sebagai diagnostik.
+   Status `present` bila `occurred_at <= awal_efektif + grace` (default 15 mnt,
    configurable), selain itu `late`. Sesi auto-open memakai awal jadwal,
    manual memakai `opened_at`. Menit tampil = sejak awal efektif; detail
    memuat selisih terhadap toleransi. Angka detik untuk perbandingan,
@@ -163,7 +165,8 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
 3. **Pembaruan langsung** (pengganti alur koreksi berjenjang yang dihapus):
    guru/aslab berwenang memperbarui catatan sesi kewenangannya langsung dari
    roster/laporan tanpa antrean admin; setiap perubahan tercatat di audit
-   sebelum/sesudah. Tanpa record = absen turunan hanya untuk sesi tertutup
+   sebelum/sesudah, termasuk waktu datang yang diketahui, terpisah dari
+   waktu catatan disimpan. Tanpa record = absen turunan hanya untuk sesi tertutup
    (sesi aktif memakai tandai manual).
 
 4. **Kiosk**: admin pairing device+lab + PIN sekali tampil → layar `/presensi`
@@ -213,7 +216,9 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
    perangkat offline tetap terdaftar dengan statusnya.
 9. **Laporan**: filter tanggal/lab/kelas/sesi/status + ringkasan + tabel
    (Waktu Datang, Terlambat/menit, Sumber, Catatan) + ekspor CSV/XLSX
-   memakai filter sama (tampilkan bila hasil terlalu besar). Filter dapat
+   memakai filter sama (tampilkan bila hasil terlalu besar). Tabel dan ekspor
+   membedakan waktu datang terverifikasi dari waktu tercatat di server;
+   bila jam datang tidak diketahui, kolom kedatangan dibiarkan kosong. Filter dapat
    dipulihkan dari URL (tautan EWS→laporan membawa `student_number` +
    periode; hanya tampil bila kedua izin ada
    (`v-if=canViewReports`). Badge tunggal (tanpa ganda

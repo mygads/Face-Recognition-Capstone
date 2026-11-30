@@ -1,23 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, time, timedelta
-from uuid import UUID
+from threading import Barrier
+from typing import cast
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, event, select
+from sqlalchemy import Connection, Engine, create_engine, event, select
+from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
-from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
+from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
+from presensi_api.api.v1.routers import reports
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceRecord,
     AttendanceSession,
     AuditLog,
+    EwsFollowUp,
     Laboratory,
     PracticumSchedule,
     RuntimeConfigurationVersion,
@@ -47,17 +55,30 @@ SCHEDULE_B_ID = UUID("00000000-0000-0000-0000-000000000042")
 
 
 @pytest.fixture
-def at_risk_database() -> Generator[dict[str, object], None, None]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
-    event.listen(
-        engine,
-        "connect",
-        lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"),
-    )
+def at_risk_database(
+    request: pytest.FixtureRequest,
+) -> Generator[dict[str, object], None, None]:
+    namespace_engine = None
+    schema = f"staged_ews_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        event.listen(
+            engine,
+            "connect",
+            lambda connection, _: connection.execute("PRAGMA foreign_keys=ON"),
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -356,12 +377,18 @@ def at_risk_database() -> Generator[dict[str, object], None, None]:
             "absent",
             now - timedelta(days=9) + timedelta(minutes=30),
         )
-    yield {
-        "factory": factory,
-        "a3_closed_at": a3_open + timedelta(hours=1),
-    }
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield {
+            "factory": factory,
+            "a3_closed_at": a3_open + timedelta(hours=1),
+        }
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def principal(role: RoleCode, user_id: UUID) -> AuthenticatedUser:
@@ -424,6 +451,21 @@ def test_absent_rate_flags_student_with_counts(
     assert datetime.fromisoformat(last_absent_at) == a3_closed_at
 
 
+def test_watchlist_generated_at_reuses_exact_query_cutoff(
+    at_risk_database: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cutoff = datetime(2026, 11, 29, 16, 59, 59, tzinfo=UTC)
+    start = cutoff - timedelta(days=30)
+    monkeypatch.setattr(reports, "_at_risk_window", lambda *_: (start, cutoff))
+
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    response = request("GET", "/api/v1/reports/attendance/at-risk", admin)
+
+    assert response.status_code == 200
+    assert datetime.fromisoformat(response.json()["generated_at"]) == cutoff
+
+
 def test_repeated_lateness_flags_student(
     at_risk_database: dict[str, object],
 ) -> None:
@@ -473,6 +515,89 @@ def test_open_sessions_not_counted_as_absent(
     assert response.status_code == 200, response.text
     row = rows_by_student(response.json())[str(STUDENT_A1_ID)]
     assert row["absent_count"] == 3
+
+
+@pytest.mark.parametrize("status", ["active", "manual_override"])
+def test_explicit_absence_flags_only_after_session_closes(
+    at_risk_database: dict[str, object], status: str
+) -> None:
+    factory = at_risk_database["factory"]
+    assert isinstance(factory, sessionmaker)
+    session_id = UUID("00000000-0000-0000-0000-000000000105")
+    with factory.begin() as db:
+        attendance_session = db.get(AttendanceSession, session_id)
+        assert attendance_session is not None
+        attendance_session.status = status
+        db.add(
+            AttendanceRecord(
+                session_id=session_id,
+                student_id=STUDENT_A3_ID,
+                status="absent",
+                source="manual",
+                recorded_at=attendance_session.opened_at + timedelta(minutes=30),
+            )
+        )
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    path = "/api/v1/reports/attendance/at-risk"
+    while_open = request("GET", path, admin)
+    assert while_open.status_code == 200, while_open.text
+    assert str(STUDENT_A3_ID) not in rows_by_student(while_open.json())
+
+    with factory.begin() as db:
+        attendance_session = db.get(AttendanceSession, session_id)
+        assert attendance_session is not None
+        attendance_session.status = "closed"
+        attendance_session.closed_at = attendance_session.opened_at + timedelta(hours=1)
+    after_close = request("GET", path, admin)
+    assert after_close.status_code == 200, after_close.text
+    row = rows_by_student(after_close.json())[str(STUDENT_A3_ID)]
+    assert row["total_sessions"] == 5
+    assert row["absent_count"] == 1
+    assert row["absence_pct"] == 20.0
+    assert row["reasons"] == ["tingkat_absen"]
+
+
+@pytest.mark.parametrize("explicit_absence", [False, True])
+def test_watchlist_only_counts_sessions_closed_by_snapshot_cutoff(
+    at_risk_database: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+    explicit_absence: bool,
+) -> None:
+    factory = at_risk_database["factory"]
+    assert isinstance(factory, sessionmaker)
+    cutoff = datetime.now(UTC).replace(microsecond=0)
+    final_at = cutoff + timedelta(seconds=1)
+    session_id = UUID("00000000-0000-0000-0000-000000000105")
+    with factory.begin() as db:
+        attendance_session = db.get(AttendanceSession, session_id)
+        assert attendance_session is not None
+        attendance_session.status = "closed"
+        attendance_session.closed_at = final_at
+        if explicit_absence:
+            db.add(
+                AttendanceRecord(
+                    session_id=session_id,
+                    student_id=STUDENT_A3_ID,
+                    status="absent",
+                    source="manual",
+                    recorded_at=attendance_session.opened_at + timedelta(minutes=10),
+                )
+            )
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    path = "/api/v1/reports/attendance/at-risk"
+    start = cutoff - timedelta(days=30)
+    monkeypatch.setattr(reports, "_at_risk_window", lambda *_: (start, cutoff))
+    before_close = request("GET", path, admin)
+    assert before_close.status_code == 200, before_close.text
+    assert str(STUDENT_A3_ID) not in rows_by_student(before_close.json())
+
+    monkeypatch.setattr(reports, "_at_risk_window", lambda *_: (start, final_at))
+    at_close = request("GET", path, admin)
+    assert at_close.status_code == 200, at_close.text
+    row = rows_by_student(at_close.json())[str(STUDENT_A3_ID)]
+    assert row["total_sessions"] == 5
+    assert row["absent_count"] == 1
+    assert row["absence_pct"] == 20.0
 
 
 def test_sessions_outside_window_ignored(
@@ -734,6 +859,93 @@ def test_query_thresholds_capped_like_policy(
         assert response.json()["error"]["code"] == "validation_error"
 
 
+def test_watchlist_name_and_number_follow_latest_eligible_roster_snapshot(
+    at_risk_database: dict[str, object],
+) -> None:
+    factory = cast(sessionmaker[Session], at_risk_database["factory"])
+    with factory.begin() as db:
+        newest_a = db.get(
+            AttendanceSession, UUID("00000000-0000-0000-0000-000000000105")
+        )
+        newest_b = db.get(
+            AttendanceSession, UUID("00000000-0000-0000-0000-000000000108")
+        )
+        assert newest_a is not None and newest_b is not None
+        latest_roster_a = db.scalars(
+            select(SessionStudent).where(
+                SessionStudent.session_id == newest_a.id,
+                SessionStudent.student_id == STUDENT_A1_ID,
+            )
+        ).one()
+        latest_roster_a.full_name_snapshot = "Nama Revisi A"
+        latest_roster_a.student_number_snapshot = "A-REVISI"
+        newest_b.opened_at = newest_a.opened_at + timedelta(days=1)
+        newest_b.closed_at = newest_b.opened_at + timedelta(hours=1)
+        db.add(
+            SessionStudent(
+                session_id=newest_b.id,
+                student_id=STUDENT_A1_ID,
+                full_name_snapshot="Nama Revisi B",
+                student_number_snapshot="B-REVISI",
+            )
+        )
+        closed_b = newest_b.closed_at.replace(tzinfo=UTC)
+
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    path = "/api/v1/reports/attendance/at-risk"
+    in_lab = request("GET", f"{path}?laboratory_id={LAB_A_ID}", admin)
+    whole = request("GET", path, admin)
+    assert in_lab.status_code == whole.status_code == 200
+    a = rows_by_student(in_lab.json())[str(STUDENT_A1_ID)]
+    b = rows_by_student(whole.json())[str(STUDENT_A1_ID)]
+    assert (a["full_name"], a["student_number"], a["class_name"]) == (
+        "Nama Revisi A",
+        "A-REVISI",
+        "Class A",
+    )
+    assert (b["full_name"], b["student_number"], b["class_name"]) == (
+        "Nama Revisi B",
+        "B-REVISI",
+        "Class B",
+    )
+    assert (a["total_sessions"], a["absent_count"], a["late_count"]) == (5, 3, 0)
+    assert (b["total_sessions"], b["absent_count"], b["late_count"]) == (6, 4, 0)
+    assert (
+        datetime.fromisoformat(str(a["last_absent_at"]))
+        == at_risk_database["a3_closed_at"]
+    )
+    assert datetime.fromisoformat(str(b["last_absent_at"])) == closed_b
+
+
+def test_watchlist_identical_rank_and_name_paginate_by_stable_student_id(
+    at_risk_database: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    same_rank = {
+        "full_name": "Nama Sama",
+        "class_name": "Class A",
+        "total_sessions": 1,
+        "absent_count": 1,
+        "late_count": 0,
+        "last_absent_at": None,
+    }
+    # Model the database returning similarly ranked students in reverse order.
+    monkeypatch.setattr(
+        reports,
+        "_aggregate_at_risk_rows",
+        lambda *_args, **_kwargs: [
+            {**same_rank, "student_id": STUDENT_A2_ID, "student_number": "S-A2"},
+            {**same_rank, "student_id": STUDENT_A1_ID, "student_number": "S-A1"},
+        ],
+    )
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    path = "/api/v1/reports/attendance/at-risk?limit=1"
+    for offset, student in enumerate((STUDENT_A1_ID, STUDENT_A2_ID)):
+        response = request("GET", f"{path}&offset={offset}", admin)
+        assert response.status_code == 200
+        assert list(rows_by_student(response.json())) == [str(student)]
+        assert response.json()["pagination"]["total"] == 2
+
+
 def test_watchlist_sorted_by_absence_then_paginated(
     at_risk_database: dict[str, object],
 ) -> None:
@@ -855,3 +1067,150 @@ def test_ews_follow_up_scoped_to_reader(
     )
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "done"
+
+
+@pytest.mark.parametrize("at_risk_database", ["sqlite", "postgresql"], indirect=True)
+def test_ews_follow_up_status_retry_preserves_resolution_and_audit(
+    at_risk_database: dict[str, object],
+) -> None:
+    teacher = principal(RoleCode.TEACHER, TEACHER_A_ID)
+    base = f"/api/v1/reports/attendance/at-risk/{STUDENT_A1_ID}/follow-ups"
+    created = request("POST", base, teacher, {"note": "Follow-up test."})
+    assert created.status_code == 200, created.text
+    follow_up_id = UUID(created.json()["id"])
+    path = f"{base}/{follow_up_id}"
+    factory = cast(sessionmaker[Session], at_risk_database["factory"])
+
+    def resolution() -> datetime | None:
+        with factory() as db:
+            row = db.get(EwsFollowUp, follow_up_id)
+            assert row is not None
+            return row.resolved_at
+
+    def set_status(value: str) -> None:
+        response = request("PATCH", path, teacher, {"status": value})
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == value
+
+    set_status("done")
+    first_resolution = resolution()
+    assert first_resolution is not None
+    set_status("done")
+    assert resolution() == first_resolution
+    set_status("open")
+    set_status("open")
+    assert resolution() is None
+    set_status("done")
+    second_resolution = resolution()
+    assert second_resolution is not None and second_resolution > first_resolution
+    with factory() as db:
+        audit = db.scalars(
+            select(AuditLog).where(
+                AuditLog.entity_id == follow_up_id,
+                AuditLog.action == "ews.follow_up_updated",
+            )
+        ).all()
+        assert len(audit) == 3
+        assert [row.after_state for row in audit].count({"status": "done"}) == 2
+        assert [row.after_state for row in audit].count({"status": "open"}) == 1
+        assert [row.before_state for row in audit].count({"status": "open"}) == 2
+        assert [row.before_state for row in audit].count({"status": "done"}) == 1
+
+
+@pytest.mark.parametrize("at_risk_database", ["postgresql"], indirect=True)
+def test_ews_double_submit_records_one_resolution_transition(
+    at_risk_database: dict[str, object],
+) -> None:
+    teacher = principal(RoleCode.TEACHER, TEACHER_A_ID)
+    base = f"/api/v1/reports/attendance/at-risk/{STUDENT_A1_ID}/follow-ups"
+    created = request("POST", base, teacher, {"note": "Follow-up test."})
+    assert created.status_code == 200, created.text
+    follow_up_id = UUID(created.json()["id"])
+    path = f"{base}/{follow_up_id}"
+    factory = cast(sessionmaker[Session], at_risk_database["factory"])
+    engine = cast(Engine, factory.kw["bind"])
+    both_loaded = Barrier(2)
+
+    def synchronize_reads(
+        _connection: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        if "FROM ews_follow_ups" in statement and "FOR UPDATE" not in statement:
+            both_loaded.wait(5)
+
+    event.listen(engine, "after_cursor_execute", synchronize_reads)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = [
+                pool.submit(request, "PATCH", path, teacher, {"status": "done"})
+                for _ in range(2)
+            ]
+            results = [future.result(timeout=10) for future in (first, second)]
+    finally:
+        event.remove(engine, "after_cursor_execute", synchronize_reads)
+
+    for response in results:
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "done"
+
+    with factory() as db:
+        row = db.get(EwsFollowUp, follow_up_id)
+        assert row is not None and row.resolved_at is not None
+        audit = db.scalars(
+            select(AuditLog).where(
+                AuditLog.entity_id == follow_up_id,
+                AuditLog.action == "ews.follow_up_updated",
+            )
+        ).all()
+        assert len(audit) == 1
+
+
+@pytest.mark.parametrize("at_risk_database", ["postgresql"], indirect=True)
+@pytest.mark.parametrize(
+    ("corrected_ordinal", "latest_ordinal", "expected_absence_count"),
+    [(101, 103, 3), (104, 104, 4)],
+    ids=["older-absence-note", "newly-corrected-latest-absence"],
+)
+def test_ews_last_absence_uses_session_finalization_not_correction_write_time(
+    at_risk_database: dict[str, object],
+    corrected_ordinal: int,
+    latest_ordinal: int,
+    expected_absence_count: int,
+) -> None:
+    factory = cast(sessionmaker[Session], at_risk_database["factory"])
+    operator = AuthenticatedUser(
+        id=TEACHER_A_ID,
+        email="teacher-a@example.test",
+        full_name="Teacher A",
+        roles=frozenset({RoleCode.TEACHER}),
+        extra_permissions=frozenset({Permission.ATTENDANCE_CORRECT_CLOSED}),
+    )
+    corrected_id = UUID(f"00000000-0000-0000-0000-{corrected_ordinal:012d}")
+    latest_id = UUID(f"00000000-0000-0000-0000-{latest_ordinal:012d}")
+    with factory() as db:
+        finalized = db.get(AttendanceSession, latest_id)
+        assert finalized is not None and finalized.closed_at is not None
+        expected_latest = finalized.closed_at
+
+    correction = request(
+        "POST",
+        f"/api/v1/attendance/sessions/{corrected_id}/manual-marks",
+        operator,
+        {
+            "student_id": str(STUDENT_A1_ID),
+            "status": "absent",
+            "note": "Riwayat sesi diverifikasi dari daftar presensi.",
+        },
+    )
+    assert correction.status_code == 201, correction.text
+    written_at = datetime.fromisoformat(correction.json()["record"]["recorded_at"])
+    assert written_at > expected_latest
+    watchlist = request("GET", "/api/v1/reports/attendance/at-risk", operator)
+    assert watchlist.status_code == 200, watchlist.text
+    item = rows_by_student(watchlist.json())[str(STUDENT_A1_ID)]
+    assert item["absent_count"] == expected_absence_count
+    assert datetime.fromisoformat(cast(str, item["last_absent_at"])) == expected_latest

@@ -41,6 +41,7 @@ const devices = ref<Device[]>([])
 const selectedDeviceId = ref('')
 const deviceConfiguration = ref<DeviceRuntimeConfiguration | null>(null)
 const isLoading = ref(false)
+const isLoadingDeviceConfiguration = ref(false)
 const isSaving = ref(false)
 const errorMessage = ref<string | null>(null)
 const successMessage = ref<string | null>(null)
@@ -77,6 +78,7 @@ const enrollmentForm = ref<EnrollmentQualityConfiguration>({
   min_brightness: 25,
   max_brightness: 235,
 })
+const savedEnrollmentQuality = ref<EnrollmentQualityConfiguration>({ ...enrollmentForm.value })
 const centralForm = ref<RecognitionConfiguration>(recognitionDefaults())
 const edgeForm = ref<RecognitionConfiguration>(recognitionDefaults())
 const gatewayForm = ref<StbGatewayConfiguration>({
@@ -109,6 +111,21 @@ function syncThresholdTexts(): void {
 const selectedDevice = computed(
   () => devices.value.find((device) => device.device_id === selectedDeviceId.value) ?? null,
 )
+const hasCurrentDeviceConfiguration = computed(
+  () =>
+    !isLoadingDeviceConfiguration.value &&
+    selectedDevice.value !== null &&
+    deviceConfiguration.value?.device_id === selectedDevice.value.device_id &&
+    deviceConfiguration.value?.deployment_profile === selectedDevice.value.deployment_profile,
+)
+const canSaveEnrollmentQuality = computed(
+  () =>
+    !isLoading.value &&
+    !isSaving.value &&
+    (readiness.value?.deployment_profile !== 'AI_EDGE' ||
+      !selectedDevice.value ||
+      hasCurrentDeviceConfiguration.value),
+)
 const edgeThresholdsConfigured = computed(
   () => edgeTop1Text.value !== '' && edgeMarginText.value !== '',
 )
@@ -135,6 +152,12 @@ function applyFactoryDefaults(): void {
 }
 
 function openConfigModal(modal: 'quality' | 'edge'): void {
+  if (
+    isSaving.value ||
+    isLoading.value ||
+    (modal === 'edge' && !hasCurrentDeviceConfiguration.value)
+  )
+    return
   activeConfigModal.value = modal
   errorMessage.value = null
   successMessage.value = null
@@ -143,24 +166,41 @@ function openConfigModal(modal: 'quality' | 'edge'): void {
 
 function closeConfigModal(): void {
   if (isSaving.value) return
+  if (activeConfigModal.value === 'quality') {
+    enrollmentForm.value = { ...savedEnrollmentQuality.value }
+  } else if (activeConfigModal.value === 'edge' && deviceConfiguration.value) {
+    loadEdgeForm(deviceConfiguration.value)
+  }
   activeConfigModal.value = null
   presetMessage.value = null
 }
 
 async function selectDevice(deviceId: string): Promise<void> {
+  if (isSaving.value || isLoading.value || activeConfigModal.value) return
+  if (deviceId === selectedDeviceId.value && hasCurrentDeviceConfiguration.value) return
   selectedDeviceId.value = deviceId
-  deviceConfiguration.value = null
   await loadDeviceConfiguration(deviceId)
 }
 
-function copyEnrollmentQualityToEdge(): void {
-  edgeForm.value = {
-    ...edgeForm.value,
-    min_face_pixels: enrollmentForm.value.min_face_pixels,
-    min_laplacian_variance: enrollmentForm.value.min_sharpness,
-    min_brightness: enrollmentForm.value.min_brightness,
-    max_brightness: enrollmentForm.value.max_brightness,
+function withEnrollmentQuality(
+  settings: RecognitionConfiguration,
+  quality: EnrollmentQualityConfiguration,
+): RecognitionConfiguration {
+  return {
+    ...settings,
+    min_face_pixels: quality.min_face_pixels,
+    min_laplacian_variance: quality.min_sharpness,
+    min_brightness: quality.min_brightness,
+    max_brightness: quality.max_brightness,
   }
+}
+
+function loadEdgeForm(configuration: DeviceRuntimeConfiguration): void {
+  edgeForm.value = withEnrollmentQuality(
+    recognitionFrom(configuration.settings as UnknownSettings),
+    savedEnrollmentQuality.value,
+  )
+  syncThresholdTexts()
 }
 
 function updateSavedDevice(saved: DeviceRuntimeConfiguration): void {
@@ -191,6 +231,7 @@ function gatewayFrom(settings: UnknownSettings): StbGatewayConfiguration {
 }
 
 const readinessEpoch = createRefreshEpoch()
+const deviceConfigurationEpoch = createRefreshEpoch()
 
 async function refreshReadiness(forceSettings = false): Promise<void> {
   const epoch = readinessEpoch.next()
@@ -228,6 +269,7 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
         min_brightness: numeric(enrollmentSettings, 'min_brightness', 25),
         max_brightness: numeric(enrollmentSettings, 'max_brightness', 235),
       }
+      savedEnrollmentQuality.value = { ...enrollmentForm.value }
       loadedEnrollmentSettings = true
     }
     if (central) {
@@ -239,17 +281,14 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
       selectedDeviceId.value = devices.value[0]?.device_id ?? ''
       deviceConfiguration.value = null
     }
-    if (
-      selectedDeviceId.value &&
-      (!deviceConfiguration.value || deviceConfiguration.value.device_id !== selectedDeviceId.value)
-    ) {
+    if (selectedDeviceId.value && (forceSettings || !hasCurrentDeviceConfiguration.value)) {
       await loadDeviceConfiguration(selectedDeviceId.value)
     } else if (selectedDevice.value && deviceConfiguration.value) {
       deviceConfiguration.value.applied_revision = selectedDevice.value.config_applied_revision
       deviceConfiguration.value.apply_status = selectedDevice.value.config_apply_status
       deviceConfiguration.value.error_code = selectedDevice.value.config_error_code
     } else if (!selectedDeviceId.value) {
-      deviceConfiguration.value = null
+      await loadDeviceConfiguration('')
     }
   } catch (error) {
     if (readinessEpoch.isCurrent(epoch)) {
@@ -264,46 +303,65 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
 }
 
 async function loadDeviceConfiguration(deviceId: string): Promise<void> {
-  if (!deviceId) {
-    deviceConfiguration.value = null
+  const epoch = deviceConfigurationEpoch.next()
+  const device = selectedDevice.value
+  deviceConfiguration.value = null
+  if (!device || device.device_id !== deviceId) {
+    isLoadingDeviceConfiguration.value = false
     return
   }
+  const isCurrent = () =>
+    deviceConfigurationEpoch.isCurrent(epoch) && selectedDeviceId.value === deviceId
+  isLoadingDeviceConfiguration.value = true
+  errorMessage.value = null
   try {
     const result = await getDeviceRuntimeConfiguration(deviceId)
+    if (!isCurrent()) return
+    if (result.device_id !== deviceId || result.deployment_profile !== device.deployment_profile)
+      throw new Error('Device configuration did not match the current selection')
     deviceConfiguration.value = result
     if (result.deployment_profile === 'AI_EDGE') {
-      edgeForm.value = recognitionFrom(result.settings as UnknownSettings)
-      copyEnrollmentQualityToEdge()
-      syncThresholdTexts()
+      loadEdgeForm(result)
     } else {
       gatewayForm.value = gatewayFrom(result.settings as UnknownSettings)
     }
   } catch (error) {
+    if (!isCurrent()) return
     errorMessage.value =
       error instanceof ApiError
         ? error.message
         : 'Konfigurasi perangkat tidak dapat dimuat. Pilih ulang perangkat atau muat ulang.'
+  } finally {
+    if (isCurrent()) isLoadingDeviceConfiguration.value = false
   }
 }
 
 async function saveEnrollment(): Promise<void> {
-  // Sinkronkan ketikan threshold edge sebelum ikut tersimpan bersama kualitas enrollment.
-  edgeForm.value.min_top1_similarity = parseThresholdText(edgeTop1Text.value)
-  edgeForm.value.min_top1_top2_margin = parseThresholdText(edgeMarginText.value)
+  if (!canSaveEnrollmentQuality.value) return
+  const quality = { ...enrollmentForm.value }
+  const isEdge = readiness.value?.deployment_profile === 'AI_EDGE'
+  const device = isEdge ? selectedDevice.value : null
+  const baseline = device ? deviceConfiguration.value : null
+  const message = device
+    ? `Kualitas capture tersimpan. Konfigurasi ${device.name} akan diterapkan saat tersambung.`
+    : isEdge
+      ? 'Kualitas capture tersimpan di Core API. Tidak ada PC AI_EDGE dipilih untuk sinkronisasi.'
+      : 'Kualitas capture tersimpan di Core API.'
   await saveSettings(async () => {
-    const saved = await saveEnrollmentQualityConfiguration(enrollmentForm.value)
+    const saved = await saveEnrollmentQualityConfiguration(quality)
+    savedEnrollmentQuality.value = { ...quality }
+    enrollmentForm.value = { ...quality }
     if (readiness.value) readiness.value.enrollment_quality_revision = saved.revision
-    if (
-      readiness.value?.deployment_profile === 'AI_EDGE' &&
-      selectedDevice.value?.deployment_profile === 'AI_EDGE'
-    ) {
-      copyEnrollmentQualityToEdge()
+    if (device && baseline) {
+      // Quality publication must not include unsaved recognition edits.
+      const settings = withEnrollmentQuality(
+        recognitionFrom(baseline.settings as UnknownSettings),
+        quality,
+      )
       try {
-        const deviceSaved = await saveEdgeDeviceConfiguration(
-          selectedDeviceId.value,
-          edgeForm.value,
-        )
+        const deviceSaved = await saveEdgeDeviceConfiguration(device.device_id, settings)
         updateSavedDevice(deviceSaved)
+        loadEdgeForm(deviceSaved)
       } catch (error) {
         const detail = error instanceof Error ? ` ${error.message}` : ''
         throw new Error(
@@ -312,7 +370,7 @@ async function saveEnrollment(): Promise<void> {
         )
       }
     }
-  }, 'Kualitas capture tersimpan. Perangkat AI_EDGE terpilih akan menerapkannya saat tersambung.')
+  }, message)
   if (successMessage.value) closeConfigModal()
 }
 
@@ -331,30 +389,36 @@ async function saveCentral(): Promise<void> {
 }
 
 async function saveDevice(): Promise<void> {
-  if (!selectedDevice.value) return
-  if (selectedDevice.value.deployment_profile === 'AI_EDGE') {
-    edgeForm.value.min_top1_similarity = parseThresholdText(edgeTop1Text.value)
-    edgeForm.value.min_top1_top2_margin = parseThresholdText(edgeMarginText.value)
-    const invalid = sanitizeRecognitionForm(edgeForm.value)
+  const device = selectedDevice.value
+  if (!device || !hasCurrentDeviceConfiguration.value || isSaving.value || isLoading.value) return
+  const edgeSettings = withEnrollmentQuality(
+    {
+      ...edgeForm.value,
+      min_top1_similarity: parseThresholdText(edgeTop1Text.value),
+      min_top1_top2_margin: parseThresholdText(edgeMarginText.value),
+    },
+    savedEnrollmentQuality.value,
+  )
+  const gatewaySettings = { ...gatewayForm.value }
+  if (device.deployment_profile === 'AI_EDGE') {
+    const invalid = sanitizeRecognitionForm(edgeSettings)
     if (invalid) {
       errorMessage.value = invalid
       return
     }
   }
   await saveSettings(async () => {
-    let saved: DeviceRuntimeConfiguration
-    if (selectedDevice.value?.deployment_profile === 'AI_EDGE') {
-      copyEnrollmentQualityToEdge()
-      saved = await saveEdgeDeviceConfiguration(selectedDeviceId.value, edgeForm.value)
-    } else {
-      saved = await saveGatewayDeviceConfiguration(selectedDeviceId.value, gatewayForm.value)
-    }
+    const saved =
+      device.deployment_profile === 'AI_EDGE'
+        ? await saveEdgeDeviceConfiguration(device.device_id, edgeSettings)
+        : await saveGatewayDeviceConfiguration(device.device_id, gatewaySettings)
     updateSavedDevice(saved)
   }, 'Konfigurasi perangkat diterbitkan. Perangkat menerapkannya saat tersambung.')
   if (successMessage.value) closeConfigModal()
 }
 
 async function saveSettings(action: () => Promise<void>, message: string): Promise<void> {
+  if (isSaving.value || isLoading.value) return
   isSaving.value = true
   errorMessage.value = null
   successMessage.value = null
@@ -412,13 +476,22 @@ function configStatusLabel(status: Device['config_apply_status']): string {
 onMounted(() => {
   void refreshReadiness(true)
   refreshTimer = setInterval(() => {
-    if (shouldPausePolling()) return
+    if (
+      shouldPausePolling() ||
+      isLoading.value ||
+      isLoadingDeviceConfiguration.value ||
+      isSaving.value ||
+      activeConfigModal.value
+    )
+      return
     void refreshReadiness()
   }, 30_000)
 })
 
 onBeforeUnmount(() => {
   if (refreshTimer) clearInterval(refreshTimer)
+  readinessEpoch.next()
+  deviceConfigurationEpoch.next()
 })
 </script>
 
@@ -433,7 +506,7 @@ onBeforeUnmount(() => {
         <UiButton
           variant="secondary"
           type="button"
-          :disabled="isLoading"
+          :disabled="isLoading || isSaving || activeConfigModal !== null"
           @click="refreshReadiness(true)"
         >
           <span class="st-material-icon" aria-hidden="true">refresh</span>
@@ -520,6 +593,7 @@ onBeforeUnmount(() => {
                 variant="outlined"
                 type="button"
                 data-testid="edit-capture-quality"
+                :disabled="isLoading || isSaving"
                 @click="openConfigModal('quality')"
               >
                 <span class="st-material-icon" aria-hidden="true">edit</span> Atur kualitas kamera
@@ -539,6 +613,7 @@ onBeforeUnmount(() => {
               <UiSelect
                 :model-value="selectedDeviceId"
                 aria-label="Pilih perangkat AI_EDGE"
+                :disabled="isLoading || isSaving || activeConfigModal !== null"
                 @update:model-value="selectDevice"
               >
                 <option value="">Pilih perangkat aktif</option>
@@ -548,7 +623,11 @@ onBeforeUnmount(() => {
               </UiSelect>
             </label>
 
-            <template v-if="selectedDevice?.deployment_profile === 'AI_EDGE'">
+            <template
+              v-if="
+                selectedDevice?.deployment_profile === 'AI_EDGE' && hasCurrentDeviceConfiguration
+              "
+            >
               <aside class="ai-setup-view__preview" aria-label="Pratinjau konfigurasi AI_EDGE">
                 <div class="ai-setup-view__preview-heading">
                   <h3>Ringkasan konfigurasi</h3>
@@ -601,9 +680,13 @@ onBeforeUnmount(() => {
             </template>
             <p v-else class="master-data__empty">
               {{
-                devices.length
-                  ? 'Pilih PC kamera untuk melihat ringkasan konfigurasinya.'
-                  : 'Belum ada PC AI_EDGE aktif.'
+                selectedDevice
+                  ? isLoadingDeviceConfiguration
+                    ? 'Memuat konfigurasi PC terpilih…'
+                    : 'Konfigurasi PC terpilih belum dapat dibaca. Muat ulang sebelum menerbitkan perubahan.'
+                  : devices.length
+                    ? 'Pilih PC kamera untuk melihat ringkasan konfigurasinya.'
+                    : 'Belum ada PC AI_EDGE aktif.'
               }}
             </p>
 
@@ -611,7 +694,7 @@ onBeforeUnmount(() => {
               <UiButton
                 variant="outlined"
                 type="button"
-                :disabled="!selectedDevice || isLoading"
+                :disabled="!hasCurrentDeviceConfiguration || isLoading || isSaving"
                 data-testid="edit-edge-recognition"
                 @click="openConfigModal('edge')"
               >
@@ -628,8 +711,18 @@ onBeforeUnmount(() => {
           @close="closeConfigModal"
         >
           <p class="ai-setup-view__note">
-            Nilai ini berlaku untuk pendaftaran wajah dan PC AI_EDGE terpilih. Sesuaikan berdasarkan
-            hasil pengukuran kamera, bukan untuk menggantikan fokus atau pencahayaan yang buruk.
+            Nilai ini berlaku untuk pendaftaran wajah.
+            {{
+              selectedDevice
+                ? `Konfigurasi juga akan dikirim ke ${selectedDevice.name}.`
+                : 'Tidak ada PC AI_EDGE dipilih untuk sinkronisasi.'
+            }}
+            Sesuaikan berdasarkan hasil pengukuran kamera, bukan untuk menggantikan fokus atau
+            pencahayaan yang buruk.
+          </p>
+          <p v-if="selectedDevice && !hasCurrentDeviceConfiguration" class="st-alert" role="status">
+            Konfigurasi PC terpilih belum terbaca. Tutup dialog dan muat ulang, atau kosongkan
+            pilihan PC untuk menyimpan pengaturan Core API saja.
           </p>
           <p v-if="errorMessage" class="st-alert st-alert--error" role="alert">
             {{ errorMessage }}
@@ -694,7 +787,7 @@ onBeforeUnmount(() => {
               variant="primary"
               type="submit"
               form="capture-quality-form"
-              :disabled="isSaving"
+              :disabled="!canSaveEnrollmentQuality"
             >
               {{ isSaving ? 'Menyimpan…' : 'Simpan kualitas' }}
             </UiButton>
@@ -883,7 +976,7 @@ onBeforeUnmount(() => {
               variant="primary"
               type="submit"
               form="edge-recognition-form"
-              :disabled="isSaving"
+              :disabled="!hasCurrentDeviceConfiguration || isLoading || isSaving"
             >
               {{ isSaving ? 'Menyimpan…' : 'Terapkan ke perangkat' }}
             </UiButton>
@@ -990,8 +1083,9 @@ onBeforeUnmount(() => {
           <label class="ai-setup-view__device-picker">
             Perangkat
             <UiSelect
-              v-model="selectedDeviceId"
-              @change="loadDeviceConfiguration(selectedDeviceId)"
+              :model-value="selectedDeviceId"
+              :disabled="isLoading || isSaving"
+              @update:model-value="selectDevice"
             >
               <option value="">Pilih perangkat aktif</option>
               <option v-for="device in devices" :key="device.device_id" :value="device.device_id">
@@ -1000,7 +1094,9 @@ onBeforeUnmount(() => {
             </UiSelect>
           </label>
 
-          <template v-if="selectedDevice?.deployment_profile === 'AI_EDGE'">
+          <template
+            v-if="selectedDevice?.deployment_profile === 'AI_EDGE' && hasCurrentDeviceConfiguration"
+          >
             <h3>AI_EDGE · kebijakan pengenalan</h3>
             <p class="ai-setup-view__preset-note" data-testid="edge-preset-note">
               <strong>Mulai cepat:</strong> gunakan preset uji lokal di bawah, lalu sesuaikan
@@ -1210,7 +1306,11 @@ onBeforeUnmount(() => {
             </aside>
           </template>
 
-          <template v-else-if="selectedDevice?.deployment_profile === 'STB_GATEWAY'">
+          <template
+            v-else-if="
+              selectedDevice?.deployment_profile === 'STB_GATEWAY' && hasCurrentDeviceConfiguration
+            "
+          >
             <h3>STB_GATEWAY · capture dan burst</h3>
             <form class="master-data__form ai-setup-view__form" @submit.prevent="saveDevice">
               <label
@@ -1301,9 +1401,13 @@ onBeforeUnmount(() => {
           </template>
           <p v-else class="master-data__empty">
             {{
-              devices.length
-                ? 'Pilih STB_GATEWAY untuk melihat pengaturannya.'
-                : 'Belum ada STB_GATEWAY aktif. Daftarkan atau aktifkan perangkat di halaman Perangkat.'
+              selectedDevice
+                ? isLoadingDeviceConfiguration
+                  ? 'Memuat konfigurasi perangkat…'
+                  : 'Konfigurasi perangkat belum dapat dibaca. Muat ulang sebelum menerbitkan perubahan.'
+                : devices.length
+                  ? 'Pilih STB_GATEWAY untuk melihat pengaturannya.'
+                  : 'Belum ada STB_GATEWAY aktif. Daftarkan atau aktifkan perangkat di halaman Perangkat.'
             }}
           </p>
 

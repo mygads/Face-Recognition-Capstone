@@ -76,3 +76,406 @@ test('kiosk shows the current schedule and opens true browser fullscreen', async
   await expect(page.getByTestId('display-board')).toBeVisible()
   await expect(page.getByTestId('display-pin-input')).toHaveCount(0)
 })
+
+test('active kiosk guides one person using agent data without a browser model', async ({
+  page,
+  baseURL,
+}) => {
+  if (!baseURL) throw new Error('Kiosk fixture requires a baseURL')
+  const origin = new URL(baseURL).origin
+  let crowded = false
+  let freshObservation = true
+  const snapshot = {
+    laboratory_id: 'lab-kiosk-test',
+    laboratory_name: 'Lab Kimia 1',
+    session_id: 'session-test',
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas Uji',
+    status: 'active',
+    opened_at: new Date().toISOString(),
+    present_count: 0,
+    late_count: 0,
+    total_roster: 20,
+    students: [],
+  }
+  const workers: string[] = []
+  const modelRequests: string[] = []
+  page.on('worker', (worker) => workers.push(worker.url()))
+  page.on('request', (request) => {
+    if (/face_landmarker\.task|vision_wasm/.test(request.url())) modelRequests.push(request.url())
+  })
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({ json: [{ id: 'lab-kiosk-test', code: 'K-1', name: 'Lab Kimia 1' }] }),
+  )
+  await page.route('**/api/v1/public/kiosk-screens**', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/public/display/session', (route) =>
+    route.fulfill({
+      json: { display_token: 'synthetic-kiosk', expires_in_seconds: 3600, snapshot },
+    }),
+  )
+  await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/display/stream', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: snapshot\ndata: ${JSON.stringify({ ...snapshot, server_time: new Date().toISOString(), spotlight: null })}\n\n`,
+    }),
+  )
+  await page.route('http://127.0.0.1:8765/**', (route) => {
+    const headers = { 'Access-Control-Allow-Origin': origin, 'Cache-Control': 'no-store' }
+    if (route.request().url().includes('/kiosk-hint')) {
+      const face = { x: 0.2, y: 0.1, width: 0.4, height: 0.5, acceptable: true, role: 'primary' }
+      return route.fulfill({
+        headers,
+        json: {
+          camera_open: true,
+          frame_fresh: true,
+          observation_fresh: freshObservation,
+          attendance_result: crowded ? null : 'pending',
+          session_active: true,
+          face_present: true,
+          face_count: crowded ? 2 : 1,
+          faces: crowded ? [face, { ...face, x: 0.6, role: 'background' }] : [face],
+        },
+      })
+    }
+    return route.fulfill({
+      headers,
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nAAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    })
+  })
+  await page.goto('/presensi')
+  await page.getByTestId('display-pin-input').fill('1234')
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
+  await expect(page.getByTestId('display-agent-video')).toBeVisible()
+  await expect(page.getByText('1 wajah', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('display-recognition-title')).toHaveText('Memeriksa kehadiran')
+  await expect(page.locator('.face-overlay__coarse-box')).toHaveCount(1)
+  await expect(page.locator('canvas.face-overlay__mesh')).toHaveCount(0)
+  crowded = true
+  await expect(page.getByText('2 wajah', { exact: true })).toBeVisible()
+  await expect(page.getByText('Satu siswa di depan kamera.', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('face-overlay')).toHaveCount(0)
+  freshObservation = false
+  await expect(page.getByText('Status wajah belum tersedia', { exact: true })).toBeVisible()
+  await expect(page.getByText('2 wajah', { exact: true })).toHaveCount(0)
+  expect(workers).toEqual([])
+  expect(modelRequests).toEqual([])
+})
+
+test('a confirmed result clears locally so the next person sees the queue instruction', async ({
+  page,
+  baseURL,
+}) => {
+  if (!baseURL) throw new Error('Kiosk fixture requires a baseURL')
+  const origin = new URL(baseURL).origin
+  const now = new Date()
+  const snapshot = {
+    laboratory_id: 'lab-timed-kiosk',
+    laboratory_name: 'Lab Uji',
+    session_id: 'session-timed-kiosk',
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas Uji',
+    status: 'active',
+    opened_at: now.toISOString(),
+    present_count: 1,
+    late_count: 0,
+    total_roster: 3,
+    students: [],
+  }
+  const liveUpdate = {
+    ...snapshot,
+    waiting_count: 2,
+    grace_period_minutes: 15,
+    server_time: now.toISOString(),
+    spotlight: {
+      full_name: 'Peserta Sintetis',
+      status: 'present',
+      source: 'face_recognition',
+      recognition_event_id: 'event-synthetic',
+      recorded_at: new Date(now.getTime() - 1000).toISOString(),
+    },
+  }
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({ json: [{ id: snapshot.laboratory_id, code: 'K1', name: 'Lab Uji' }] }),
+  )
+  await page.route('**/api/v1/public/kiosk-screens**', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/public/display/session', (route) =>
+    route.fulfill({
+      json: { display_token: 'synthetic-kiosk', expires_in_seconds: 3600, snapshot },
+    }),
+  )
+  await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/display/stream', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: snapshot\ndata: ${JSON.stringify(liveUpdate)}\n\n`,
+    }),
+  )
+  await page.route('http://127.0.0.1:8765/**', (route) => {
+    const headers = { 'Access-Control-Allow-Origin': origin, 'Cache-Control': 'no-store' }
+    if (route.request().url().includes('/kiosk-hint')) {
+      const box = { x: 0.2, y: 0.1, width: 0.4, height: 0.5, acceptable: false, role: 'ambiguous' }
+      return route.fulfill({
+        headers,
+        json: {
+          camera_open: true,
+          frame_fresh: true,
+          observation_fresh: true,
+          attendance_result: null,
+          session_active: true,
+          face_present: true,
+          face_count: 2,
+          faces: [box, { ...box, x: 0.25 }],
+        },
+      })
+    }
+    return route.fulfill({
+      headers,
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScL/nAAAAABJRU5ErkJggg==',
+        'base64',
+      ),
+    })
+  })
+  await page.goto('/presensi')
+  await page.getByTestId('display-pin-input').fill('1234')
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
+  const receipt = page.getByTestId('display-spotlight')
+  await expect(receipt).toContainText('Peserta S.')
+  const liveStatus = page.getByTestId('display-live-status')
+  await expect(liveStatus).toHaveAttribute('role', 'status')
+  await expect(liveStatus).toContainText('Presensi dikonfirmasi')
+  await expect(receipt).toHaveCount(0, { timeout: 3900 })
+  await expect(page.getByText('Peserta S.', { exact: true })).toHaveCount(0)
+  await expect(page.getByTestId('display-recognition-title')).toHaveText(
+    'Satu siswa di depan kamera',
+  )
+  await expect(liveStatus).toHaveText('Satu siswa di depan kamera')
+  await expect(page.getByTestId('display-session-stats')).toContainText('Hadir 1')
+})
+
+test('activation retries the kiosk list without sending a PIN to the lab endpoint', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 720 })
+  let screenReads = 0
+  let kioskStarts = 0
+  let publicStarts = 0
+  const snapshot = {
+    laboratory_id: 'lab-kiosk-test',
+    laboratory_name: 'Lab Kimia Uji',
+    session_id: null,
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas QA',
+    status: 'scheduled',
+    opened_at: null,
+    present_count: 0,
+    late_count: 0,
+    total_roster: 0,
+    students: [],
+  }
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({ json: [{ id: 'lab-kiosk-test', code: 'K-1', name: 'Lab Kimia Uji' }] }),
+  )
+  await page.route('**/api/v1/public/kiosk-screens**', (route) => {
+    expect(new URL(route.request().url()).searchParams.get('laboratory_id')).toBe('lab-kiosk-test')
+    screenReads += 1
+    return screenReads === 1
+      ? route.fulfill({
+          status: 503,
+          json: { error: { code: 'fixture_unavailable', message: 'Gangguan sementara' } },
+        })
+      : route.fulfill({
+          json: [{ device_id: 'screen-fixture', display_name: 'Kiosk Uji', camera_label: null }],
+        })
+  })
+  await page.route('**/api/v1/public/display/session', (route) => {
+    publicStarts += 1
+    return route.fulfill({ status: 409, json: {} })
+  })
+  await page.route('**/api/v1/public/kiosk-display/session', (route) => {
+    kioskStarts += 1
+    expect(route.request().postDataJSON()).toMatchObject({ device_id: 'screen-fixture' })
+    return route.fulfill({
+      json: { display_token: 'synthetic-screen-fixture-token', expires_in_seconds: 3600, snapshot },
+    })
+  })
+  await page.route('**/api/v1/public/kiosk-display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/kiosk-display/stream', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`,
+    }),
+  )
+  await page.route('http://127.0.0.1:8765/**', (route) => route.abort())
+
+  await page.goto('/presensi')
+  await expect(page.getByRole('alert')).toContainText('Daftar layar belum dapat dimuat')
+  await expect(page.getByRole('button', { name: 'Mulai Layar Presensi' })).toBeDisabled()
+  await expect(page.getByTestId('display-pin-input')).toBeDisabled()
+  await expect(page.getByRole('radio', { name: /Otomatis/ })).toHaveCount(0)
+  expect(publicStarts).toBe(0)
+  await page.getByTestId('retry-display-kiosks').press('Enter')
+  await expect(page.getByRole('radio', { name: /Kiosk Uji/ })).toBeChecked()
+  await page.getByTestId('display-pin-input').fill('1234')
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
+  await expect(page.getByTestId('display-board')).toBeVisible()
+  expect(screenReads).toBe(2)
+  expect(kioskStarts).toBe(1)
+  expect(publicStarts).toBe(0)
+})
+
+test('stored kiosk session reconnects after a startup 503 without asking for a PIN', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 720 })
+  const token = 'synthetic-stored-kiosk-token'
+  await page.addInitScript(
+    ({ token }) => {
+      sessionStorage.setItem(
+        'presensi.display_session.v1',
+        JSON.stringify({
+          token,
+          laboratoryId: 'lab-restore-fixture',
+          deviceId: 'screen-restore-fixture',
+          expiresAt: Date.now() + 3600000,
+        }),
+      )
+    },
+    { token },
+  )
+  const snapshot = {
+    laboratory_id: 'lab-restore-fixture',
+    laboratory_name: 'Lab Pemulihan Uji',
+    session_id: null,
+    subject: null,
+    class_name: null,
+    status: null,
+    opened_at: null,
+    present_count: 0,
+    late_count: 0,
+    total_roster: 0,
+    students: [],
+  }
+  const writes: string[] = []
+  let screenReads = 0
+  let streamConnections = 0
+  page.on('request', (request) => {
+    if (request.method() === 'POST' && request.url().includes('/api/v1/public/')) {
+      writes.push(new URL(request.url()).pathname)
+    }
+  })
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({
+      json: [{ id: 'lab-restore-fixture', code: 'UJI', name: 'Lab Pemulihan Uji' }],
+    }),
+  )
+  await page.route('**/api/v1/public/kiosk-screens**', (route) => route.fulfill({ json: [] }))
+  await page.route('**/api/v1/public/kiosk-display?*', (route) => {
+    expect(route.request().method()).toBe('GET')
+    expect(route.request().headers()['authorization']).toBe(`Bearer ${token}`)
+    screenReads += 1
+    return screenReads === 1
+      ? route.fulfill({
+          status: 503,
+          json: { error: { code: 'fixture_unavailable', message: 'Gangguan sementara' } },
+        })
+      : route.fulfill({ json: snapshot })
+  })
+  await page.route('**/api/v1/public/kiosk-display/stream', (route) => {
+    expect(route.request().headers()['authorization']).toBe(`Bearer ${token}`)
+    streamConnections += 1
+    return route.fulfill({ contentType: 'text/event-stream', body: ': synthetic stream\n\n' })
+  })
+  await page.route('http://127.0.0.1:8765/**', (route) => route.abort())
+
+  await page.goto('/presensi')
+  await expect(page.getByRole('alert')).toContainText('Koneksi layar belum pulih')
+  await expect(page.getByTestId('display-pin-input')).toHaveCount(0)
+  expect(await page.evaluate(() => !!sessionStorage.getItem('presensi.display_session.v1'))).toBe(
+    true,
+  )
+  await page.getByTestId('retry-display-restore').press('Enter')
+  await expect(page.getByTestId('display-board')).toBeVisible()
+  await expect.poll(() => streamConnections).toBe(1)
+  expect(screenReads).toBe(2)
+  expect(writes).toEqual([])
+})
+
+test('kiosk expires on time when rotation remains pending', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.clock.install()
+  await page.route('**/api/v1/auth/refresh', (route) =>
+    route.fulfill({
+      status: 401,
+      json: { error: { code: 'unauthorized', message: 'No session' } },
+    }),
+  )
+  const lab = { id: 'synthetic-expiry-lab', code: 'T-EXP', name: 'Lab Uji' }
+  const snapshot = {
+    laboratory_id: lab.id,
+    laboratory_name: lab.name,
+    session_id: null,
+    subject: 'Jadwal Sintetis',
+    class_name: 'Kelas Uji',
+    status: 'scheduled',
+    opened_at: null,
+    present_count: 0,
+    late_count: 0,
+    total_roster: 0,
+    students: [],
+  }
+  await page.route('**/api/v1/public/laboratories', (route) => route.fulfill({ json: [lab] }))
+  await page.route('**/api/v1/public/kiosk-screens**', (route) => route.fulfill({ json: [] }))
+  let opens = 0
+  await page.route('**/api/v1/public/display/session', (route) => {
+    opens += 1
+    return route.fulfill({
+      json: { display_token: 'synthetic-stalled-rotation', expires_in_seconds: 12, snapshot },
+    })
+  })
+  await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/display/stream', (route) =>
+    route.fulfill({ contentType: 'text/event-stream', body: ': waiting\n\n' }),
+  )
+  let rotated = 0
+  let releaseRotation!: () => void
+  const waitForLateResponse = new Promise<void>((resolve) => (releaseRotation = resolve))
+  await page.route('**/api/v1/public/display/rotate', async (route) => {
+    rotated += 1
+    await waitForLateResponse
+    await route
+      .fulfill({
+        json: {
+          display_token: 'synthetic-late-rotation',
+          expires_in_seconds: 3600,
+          snapshot: { ...snapshot, subject: 'Balasan Terlambat' },
+        },
+      })
+      .catch(() => undefined)
+  })
+  await page.route('http://127.0.0.1:8765/**', (route) => route.abort())
+
+  try {
+    await page.goto('/presensi')
+    await page.getByTestId('display-pin-input').fill('1234')
+    await page.getByRole('button', { name: 'Mulai Layar Presensi' }).press('Enter')
+    await expect(page.getByTestId('display-board')).toBeVisible()
+    await page.clock.runFor(6500)
+    await expect.poll(() => rotated).toBe(1)
+    await expect(page.getByTestId('display-board')).toBeVisible()
+    await page.clock.runFor(6000)
+    await expect(page.getByTestId('display-board')).toHaveCount(0)
+    await expect(page.getByText(/Minta petugas memasukkan PIN/)).toBeVisible()
+    releaseRotation()
+    await expect(page.getByText('Balasan Terlambat')).toHaveCount(0)
+    expect(opens).toBe(1)
+  } finally {
+    releaseRotation()
+  }
+})

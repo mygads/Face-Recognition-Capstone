@@ -85,7 +85,9 @@ def list_kiosks(
             query = query.where(KioskScreen.id.is_(None))
     total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
     rows = session.scalars(
-        query.order_by(KioskScreen.display_name).limit(limit).offset(offset)
+        query.order_by(KioskScreen.display_name, KioskScreen.id)
+        .limit(limit)
+        .offset(offset)
     ).all()
     return PageResponse(
         items=[_to_response(r) for r in rows],

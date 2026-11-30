@@ -11,6 +11,14 @@ import {
   type AuthenticatedAccount,
 } from '../api/client'
 
+const REFRESH_RETRY_DELAY_MS = 5_000
+
+function isTemporaryRefreshFailure(error: unknown): boolean {
+  return (
+    error instanceof ApiError && (error.status === 0 || error.status === 408 || error.status >= 500)
+  )
+}
+
 export const useAuthStore = defineStore('auth', () => {
   const accessToken = ref<string | null>(null)
   const expiresAt = ref<number | null>(null)
@@ -19,11 +27,22 @@ export const useAuthStore = defineStore('auth', () => {
   const isLoading = ref(false)
   const errorMessage = ref<string | null>(null)
   let expiryTimer: ReturnType<typeof setTimeout> | undefined
+  let recoveryDeadline: ReturnType<typeof setTimeout> | undefined
   let restoreAttempted = false
   let refreshPromise: Promise<boolean> | undefined
+  let sessionGeneration = 0
   let onSessionExpired: () => void = () => undefined
 
+  function clearRecoveryDeadline(): void {
+    if (recoveryDeadline !== undefined) clearTimeout(recoveryDeadline)
+    recoveryDeadline = undefined
+  }
+
   function clearSession(): void {
+    // Logout, explicit login and password changes supersede an older renewal.
+    sessionGeneration += 1
+    refreshPromise = undefined
+    clearRecoveryDeadline()
     if (expiryTimer !== undefined) clearTimeout(expiryTimer)
     expiryTimer = undefined
     accessToken.value = null
@@ -36,16 +55,45 @@ export const useAuthStore = defineStore('auth', () => {
     onSessionExpired = handler
   }
 
-  function setAccessToken(token: AccessToken): void {
+  function endExpiredSession(notifyFailure: boolean): void {
+    clearSession()
+    restoreAttempted = true
+    if (notifyFailure) onSessionExpired()
+  }
+
+  function scheduleRefresh(delay: number, retry = false): void {
     if (expiryTimer !== undefined) clearTimeout(expiryTimer)
+    const generation = sessionGeneration
+    expiryTimer = setTimeout(() => {
+      if (generation !== sessionGeneration) return
+      expiryTimer = undefined
+      if (retry && !hasActiveSession()) {
+        endExpiredSession(true)
+        return
+      }
+      void refreshSession(true)
+    }, delay)
+  }
+
+  function retryRefreshWithin(remaining: number): void {
+    if (recoveryDeadline === undefined) {
+      const generation = sessionGeneration
+      // A retry may hang past expiry. The original token lifetime, not the
+      // request timeout, limits how long the old authenticated view remains.
+      recoveryDeadline = setTimeout(() => {
+        if (generation === sessionGeneration) endExpiredSession(true)
+      }, remaining)
+    }
+    scheduleRefresh(Math.min(REFRESH_RETRY_DELAY_MS, remaining), true)
+  }
+
+  function setAccessToken(token: AccessToken): void {
+    clearRecoveryDeadline()
     restoreAttempted = false
     accessToken.value = token.access_token
     expiresAt.value = Date.now() + token.expires_in_seconds * 1000
     passwordChangeRequired.value = Boolean(token.password_change_required)
-    const refreshDelay = Math.max(1_000, token.expires_in_seconds * 1000 - 30_000)
-    expiryTimer = setTimeout(() => {
-      void refreshSession(true)
-    }, refreshDelay)
+    scheduleRefresh(Math.max(1_000, token.expires_in_seconds * 1000 - 30_000))
   }
 
   function getValidAccessToken(): string | null {
@@ -73,23 +121,40 @@ export const useAuthStore = defineStore('auth', () => {
 
   async function refreshSession(notifyFailure = false): Promise<boolean> {
     if (refreshPromise) return refreshPromise
+    const generation = sessionGeneration
     refreshPromise = (async () => {
+      let renewalReceived = false
       try {
         const token = await refreshOperatorSession()
+        if (generation !== sessionGeneration) return false
+        renewalReceived = true
         setAccessToken(token)
         if (passwordChangeRequired.value) {
           account.value = null
         } else {
-          account.value = await getCurrentAccount()
+          const nextAccount = await getCurrentAccount()
+          if (generation !== sessionGeneration) return false
+          account.value = nextAccount
         }
         return true
-      } catch {
-        clearSession()
-        restoreAttempted = true
-        if (notifyFailure) onSessionExpired()
+      } catch (error) {
+        if (generation !== sessionGeneration) return false
+        const remaining = (expiresAt.value ?? 0) - Date.now()
+        if (
+          notifyFailure &&
+          !renewalReceived &&
+          remaining > 0 &&
+          isTemporaryRefreshFailure(error)
+        ) {
+          // The previous access token is unchanged; a failure is not proof the
+          // session ended. Do not retry after its original expiry.
+          retryRefreshWithin(remaining)
+        } else {
+          endExpiredSession(notifyFailure)
+        }
         return false
       } finally {
-        refreshPromise = undefined
+        if (generation === sessionGeneration) refreshPromise = undefined
       }
     })()
     return refreshPromise

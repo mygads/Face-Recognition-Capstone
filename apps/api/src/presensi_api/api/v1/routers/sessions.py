@@ -4,9 +4,10 @@ from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.dependencies import require_permissions
@@ -55,6 +56,7 @@ from presensi_api.session_lifecycle import (
     RUNNING_SESSION_STATUSES,
     as_utc,
     close_expired_sessions,
+    elapsed_attendance_minutes,
     scheduled_end_at,
     scheduled_start_at,
     session_can_open_today,
@@ -94,6 +96,19 @@ def _schedule_for_open(
     if schedule is None or not schedule.is_active:
         raise ApiProblem(404, "schedule_not_found", "Jadwal aktif tidak ditemukan.")
     ensure_schedule_operate(session, principal, schedule)
+    scope = (schedule.class_id, schedule.laboratory_id, schedule.teacher_user_id)
+    # Archive/delete takes an exclusive lock on this row. A running session
+    # and its roster may only be created after re-reading the active schedule.
+    schedule = session.get(
+        PracticumSchedule,
+        schedule_id,
+        with_for_update={"read": True},
+        populate_existing=True,
+    )
+    if schedule is None or not schedule.is_active:
+        raise ApiProblem(404, "schedule_not_found", "Jadwal aktif tidak ditemukan.")
+    if scope != (schedule.class_id, schedule.laboratory_id, schedule.teacher_user_id):
+        ensure_schedule_operate(session, principal, schedule)
     school_class = session.get(SchoolClass, schedule.class_id)
     laboratory = session.get(Laboratory, schedule.laboratory_id)
     teacher = session.get(User, schedule.teacher_user_id)
@@ -196,7 +211,18 @@ def list_openable_schedules(
 ) -> list[OpenableScheduleResponse]:
     # Manual open is always available as the override path, regardless of any
     # global automatic policy or the teacher's own opening mode.
+    if Permission.SESSION_OPERATE not in principal.permissions:
+        return []
     now = datetime.now(UTC)
+    has_active_roster = (
+        select(ClassStudent.student_id)
+        .join(Student, Student.id == ClassStudent.student_id)
+        .where(
+            ClassStudent.class_id == PracticumSchedule.class_id,
+            Student.is_active.is_(True),
+        )
+        .exists()
+    )
     query = (
         select(PracticumSchedule)
         .join(SchoolClass, SchoolClass.id == PracticumSchedule.class_id)
@@ -207,24 +233,25 @@ def list_openable_schedules(
             SchoolClass.is_active.is_(True),
             Laboratory.is_active.is_(True),
             User.is_active.is_(True),
+            has_active_roster,
         )
     )
     if RoleCode.ADMIN not in principal.roles:
+        # Opening choices follow operator scope, not the broader history/read
+        # scope. Only a current substitute can open for another class teacher.
+        scopes: list[ColumnElement[bool]] = []
         if RoleCode.TEACHER in principal.roles:
-            classes = teacher_class_ids(session, principal.id)
+            scopes.append(PracticumSchedule.teacher_user_id == principal.id)
+            classes = teacher_class_ids(session, principal.id, substitutes_only=True)
             if classes:
-                query = query.where(
-                    (PracticumSchedule.class_id.in_(classes))
-                    | (PracticumSchedule.teacher_user_id == principal.id)
-                )
-            else:
-                query = query.where(PracticumSchedule.teacher_user_id == principal.id)
-        elif RoleCode.LABORANT in principal.roles:
+                scopes.append(PracticumSchedule.class_id.in_(classes))
+        if RoleCode.LABORANT in principal.roles:
             labs = laborant_lab_ids(session, principal.id)
             if labs:
-                query = query.where(PracticumSchedule.laboratory_id.in_(labs))
-            else:
-                query = query.where(PracticumSchedule.id.is_(None))
+                scopes.append(PracticumSchedule.laboratory_id.in_(labs))
+        if not scopes:
+            return []
+        query = query.where(or_(*scopes))
     running_schedule_ids = set(
         session.scalars(
             select(AttendanceSession.practicum_schedule_id).where(
@@ -455,7 +482,7 @@ def open_session(
             "Sesi untuk jadwal ini masih terbuka.",
         ) from exc
     session.refresh(attendance_session)
-    notify_display_changed()
+    notify_display_changed(schedule.laboratory_id)
     return _session_response(session, attendance_session)
 
 
@@ -570,8 +597,21 @@ def close_session(
     ensure_schedule_operate(session, principal, schedule)
     if attendance_session.status in RUNNING_SESSION_STATUSES:
         before_status = attendance_session.status
-        attendance_session.status = "closed"
-        attendance_session.closed_at = now
+        # Another manual request or the automatic closer may have closed the
+        # session after our read. Only the first transition owns its audit and
+        # notification; the second response must use that recorded timestamp.
+        closed = session.execute(
+            update(AttendanceSession)
+            .where(
+                AttendanceSession.id == session_id,
+                AttendanceSession.status.in_(RUNNING_SESSION_STATUSES),
+            )
+            .values(status="closed", closed_at=now)
+            .returning(AttendanceSession.id)
+        ).scalar_one_or_none()
+        if closed is None:
+            session.refresh(attendance_session)
+            return _session_response(session, attendance_session)
         session.add(
             AuditLog(
                 actor_user_id=principal.id,
@@ -584,7 +624,7 @@ def close_session(
         )
         pg_notify_display_changed(session, schedule.laboratory_id)
         session.commit()
-        notify_display_changed()
+        notify_display_changed(schedule.laboratory_id)
         session.refresh(attendance_session)
     return _session_response(session, attendance_session)
 
@@ -627,11 +667,6 @@ def get_session_roster(
         .where(SessionStudent.session_id == attendance_session.id)
         .order_by(SessionStudent.student_number_snapshot, SessionStudent.student_id)
     ).all()
-    opened_at = attendance_session.opened_at
-    if opened_at is not None and opened_at.tzinfo is None:
-        from datetime import UTC as _UTC
-
-        opened_at = opened_at.replace(tzinfo=_UTC)
     items: list[SessionRosterEntry] = []
     for (
         student_id,
@@ -658,13 +693,10 @@ def get_session_roster(
             from presensi_api.session_lifecycle import as_utc as _as_utc2
 
             arrival_out = _as_utc2(occurred_at)
-        if (
-            record_status == "late"
-            and opened_at is not None
-            and arrival_out is not None
-        ):
-            delta_s = (arrival_out - opened_at).total_seconds()
-            minutes_late = max(0, int(delta_s // 60))
+        if record_status == "late":
+            minutes_late = elapsed_attendance_minutes(
+                attendance_session.opened_at, arrival_out
+            )
         items.append(
             SessionRosterEntry(
                 student_id=student_id,
@@ -673,6 +705,7 @@ def get_session_roster(
                 record_status=cast(AttendanceStatus | None, record_status),
                 record_note=record_note,
                 recorded_at=recorded_out,
+                occurred_at=arrival_out,
                 minutes_late=minutes_late,
                 attendance_record_id=attendance_record_id,
             )

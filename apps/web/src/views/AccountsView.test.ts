@@ -59,6 +59,7 @@ async function openDrawer(
     is_substitute: boolean
   }[] = [],
   permissionLoadFails = false,
+  configure?: () => void,
 ) {
   api.listAccounts.mockResolvedValue({
     items: [account('akun-1', detailRoles)],
@@ -80,6 +81,7 @@ async function openDrawer(
     api.listPermissionGrants.mockResolvedValue(grantList)
   }
   api.listTeacherAssignments.mockResolvedValue({ items: teacherAssignments })
+  configure?.()
   const wrapper = mount(AccountsView)
   await flushPromises()
   if (openManagement) {
@@ -117,6 +119,237 @@ describe('drawer kelola staf per role', () => {
       wrapper.unmount()
     }
   })
+
+  it.each([
+    ['TEACHER', 'listTeacherAssignments', 'Pilih kelas untuk guru', 'Belum ada penugasan kelas.'],
+    [
+      'LABORANT',
+      'listLaborantAssignments',
+      'Pilih lab untuk laboran',
+      'Belum ada penugasan laboratorium.',
+    ],
+  ] as const)(
+    'separates a failed %s assignment GET from no assignments and from grants',
+    async (role, endpoint, selectLabel, emptyText) => {
+      const assignmentRead = api[endpoint]
+      const w = await openDrawer(
+        [role],
+        true,
+        { ...emptyGrantList, base_permissions: ['roster_read'] },
+        [],
+        [],
+        false,
+        () => {
+          assignmentRead
+            .mockClear()
+            .mockRejectedValueOnce(new Error('fixture assignment GET unavailable'))
+          api.listPermissionGrants.mockClear()
+          api.addTeacherAssignment.mockClear()
+          api.addLaborantAssignment.mockClear()
+        },
+      )
+      try {
+        expect(w.get('[data-testid="staff-assignment-read-error"]').text()).toContain(
+          'Daftar penugasan belum dapat dimuat',
+        )
+        expect(w.text()).not.toContain(emptyText)
+        expect(w.get('[data-testid="base-permissions"]').text()).not.toContain(
+          'Tidak ada akses bawaan',
+        )
+        expect(w.get(`select[aria-label="${selectLabel}"]`).attributes('disabled')).toBeDefined()
+        await w.get('[data-testid="retry-staff-assignment-read"]').trigger('click')
+        await flushPromises()
+        expect(w.text()).toContain(emptyText)
+        expect(assignmentRead.mock.calls).toEqual([['akun-1'], ['akun-1']])
+        expect(api.listPermissionGrants).toHaveBeenCalledExactlyOnceWith('akun-1')
+        expect(api.addTeacherAssignment).not.toHaveBeenCalled()
+        expect(api.addLaborantAssignment).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+      }
+    },
+  )
+
+  it('retries only the assignment read after a successful write and failed refresh', async () => {
+    const option = { id: 'new-class', code: 'X-QA', name: 'Kelas uji', academic_year: '2026-2027' }
+    const w = await openDrawer(['TEACHER'], true, emptyGrantList, [option], [], false, () => {
+      api.addTeacherAssignment.mockClear().mockResolvedValue(undefined)
+      api.listTeacherAssignments.mockClear()
+    })
+    try {
+      api.listTeacherAssignments
+        .mockRejectedValueOnce(new Error('fixture read failed after saved assignment'))
+        .mockResolvedValueOnce({
+          items: [
+            {
+              class_id: option.id,
+              code: option.code,
+              name: option.name,
+              starts_on: null,
+              ends_on: null,
+              is_substitute: false,
+            },
+          ],
+        })
+      const select = w.get('select[aria-label="Pilih kelas untuk guru"]')
+      await select.setValue(option.id)
+      const form = w
+        .findAll('form')
+        .find((candidate) =>
+          candidate.find('select[aria-label="Pilih kelas untuk guru"]').exists(),
+        )!
+      await form.trigger('submit')
+      await flushPromises()
+      expect(w.text()).toContain('Perubahan sudah disimpan')
+      expect(w.text()).not.toContain('Belum ada penugasan kelas.')
+      await w.get('[data-testid="retry-staff-assignment-read"]').trigger('click')
+      await flushPromises()
+      expect(w.text()).toContain('Perubahan disimpan dan penugasan terbaru sudah dimuat.')
+      expect(w.text()).not.toContain('Muat ulang daftar untuk melihat')
+      expect(w.get('.accounts-view__assignments').text()).toContain(option.name)
+      expect(api.addTeacherAssignment).toHaveBeenCalledTimes(1)
+      expect(api.listTeacherAssignments.mock.calls).toEqual([['akun-1'], ['akun-1'], ['akun-1']])
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it.each(['write', 'follow-up GET'] as const)(
+    'does not publish account A assignment after opening account B during the %s',
+    async (timing) => {
+      const accounts = [account('akun-1', ['TEACHER']), account('akun-2', ['TEACHER'])]
+      const option = {
+        id: 'class-option',
+        code: 'OPTION',
+        name: 'Kelas Opsi',
+        academic_year: '2026-2027',
+      }
+      const studentClass = (name: string) => ({
+        class_id: `class-${name}`,
+        code: 'QA',
+        name,
+        starts_on: null,
+        ends_on: null,
+        is_substitute: false,
+      })
+      let resolveWrite!: () => void
+      let resolveRead!: (value: { items: ReturnType<typeof studentClass>[] }) => void
+      const heldWrite = new Promise<void>((resolve) => {
+        resolveWrite = resolve
+      })
+      const heldRead = new Promise<{ items: ReturnType<typeof studentClass>[] }>((resolve) => {
+        resolveRead = resolve
+      })
+      let accountAReads = 0
+      const w = await openDrawer(['TEACHER'], true, emptyGrantList, [option], [], false, () => {
+        api.listAccounts.mockResolvedValue({ items: accounts, pagination: { total: 2 } })
+        api.getStaffAccount.mockImplementation(async (id) =>
+          accounts.find((item) => item.id === id),
+        )
+        api.addTeacherAssignment
+          .mockClear()
+          .mockImplementation(() => (timing === 'write' ? heldWrite : Promise.resolve()))
+        api.listTeacherAssignments.mockClear().mockImplementation(async (id) => {
+          if (id === 'akun-2') return { items: [studentClass('Kelas untuk B')] }
+          accountAReads += 1
+          return timing === 'follow-up GET' && accountAReads > 1 ? heldRead : { items: [] }
+        })
+      })
+      try {
+        await w.get('select[aria-label="Pilih kelas untuk guru"]').setValue(option.id)
+        await w
+          .get('select[aria-label="Pilih kelas untuk guru"]')
+          .element.closest('form')
+          ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+        await flushPromises()
+        expect(api.addTeacherAssignment).toHaveBeenCalledExactlyOnceWith('akun-1', {
+          class_id: option.id,
+          is_substitute: false,
+        })
+        await w.get('[data-testid="account-manage"] button[aria-label="Tutup"]').trigger('click')
+        await w.get('[data-testid="manage-akun-2"]').trigger('click')
+        await flushPromises()
+        expect(w.get('[data-testid="account-manage"]').text()).toContain('Kelas untuk B')
+        resolveWrite()
+        resolveRead({ items: [studentClass('Kelas lama A')] })
+        await flushPromises()
+        const drawer = w.get('[data-testid="account-manage"]')
+        expect(drawer.text()).toContain('Kelas untuk B')
+        expect(drawer.text()).not.toContain('Kelas lama A')
+        expect(drawer.text()).not.toContain('Penugasan guru diperbarui')
+        expect(api.listTeacherAssignments.mock.calls.map(([id]) => id)).toEqual(
+          timing === 'write' ? ['akun-1', 'akun-2'] : ['akun-1', 'akun-1', 'akun-2'],
+        )
+        expect(api.addTeacherAssignment).toHaveBeenCalledTimes(1)
+      } finally {
+        resolveWrite()
+        resolveRead({ items: [] })
+        w.unmount()
+      }
+    },
+  )
+
+  it.each([
+    ['TEACHER', 'listClasses', 'Pilih kelas untuk guru', 'kelas'],
+    ['LABORANT', 'listLaboratories', 'Pilih lab untuk laboran', 'laboratorium'],
+  ] as const)(
+    'memuat ulang semua pilihan penugasan %s setelah halaman kedua gagal',
+    async (role, endpoint, selectLabel, entity) => {
+      const option = (index: number) => ({
+        id: `id-${index}`,
+        code: `CODE-${index}`,
+        name: `Nama ${index}`,
+      })
+      const listOptions = api[endpoint]
+      let rejectSecondPage = true
+      const wrapper = await openDrawer([role], true, emptyGrantList, [], [], false, () => {
+        listOptions.mockClear()
+        api.addTeacherAssignment.mockClear().mockResolvedValue(undefined)
+        api.addLaborantAssignment.mockClear().mockResolvedValue(undefined)
+        listOptions.mockImplementation(async ({ offset }: { offset: number }) => {
+          if (offset === 100 && rejectSecondPage) throw new Error('halaman kedua gagal')
+          return {
+            items: offset === 0 ? Array.from({ length: 100 }, (_, i) => option(i)) : [option(100)],
+            pagination: { total: 101, limit: 100, offset },
+          }
+        })
+      })
+      try {
+        const locator = `select[aria-label="${selectLabel}"]`
+        const select = wrapper.get(locator)
+        expect(select.attributes('disabled')).toBeDefined()
+        expect(select.find('option[value="id-0"]').exists()).toBe(false)
+        expect(wrapper.get('[role="alert"]').text()).toContain(
+          `Pilihan ${entity} belum dapat dimuat`,
+        )
+        expect(listOptions.mock.calls.map(([args]) => args.offset)).toEqual([0, 100])
+        rejectSecondPage = false
+        await wrapper.get(`button[data-testid="retry-${entity}-options"]`).trigger('click')
+        await flushPromises()
+        expect(listOptions.mock.calls.map(([args]) => args.offset)).toEqual([0, 100, 0, 100])
+        expect(select.attributes('disabled')).toBeUndefined()
+        expect(select.find('option[value="id-100"]').text()).toContain('CODE-100')
+        expect(api.addTeacherAssignment).not.toHaveBeenCalled()
+        expect(api.addLaborantAssignment).not.toHaveBeenCalled()
+        await select.setValue('id-100')
+        if (role === 'TEACHER') {
+          const assignmentForm = wrapper.findAll('form').find((form) => form.find(locator).exists())
+          expect(assignmentForm).toBeDefined()
+          await assignmentForm!.trigger('submit')
+          await flushPromises()
+          expect(api.addTeacherAssignment).toHaveBeenCalledWith('akun-1', {
+            class_id: 'id-100',
+            is_substitute: false,
+          })
+        } else {
+          await flushPromises()
+          expect(api.addLaborantAssignment).toHaveBeenCalledWith('akun-1', 'id-100')
+        }
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
 
   it('guru: hanya seksi guru + mode sesi, tanpa seksi laboran', async () => {
     const wrapper = await openDrawer(['TEACHER'], true, {
@@ -373,3 +606,102 @@ describe('drawer kelola staf per role', () => {
     }
   })
 })
+
+it('shows teacher assignment date bounds without offering an existing class again', async () => {
+  const schoolClasses = ['past', 'start', 'end', 'always', 'new'].map((id) => ({
+    id,
+    code: id,
+    name: 'Kelas ' + id,
+    academic_year: '2026-2027',
+  }))
+  const bounds = [
+    ['2025-01-01', '2025-12-31'],
+    ['2027-02-04', null],
+    [null, '2026-11-30'],
+    [null, null],
+  ]
+  const wrapper = await openDrawer(
+    ['TEACHER'],
+    true,
+    emptyGrantList,
+    schoolClasses,
+    bounds.map(([starts_on, ends_on], index) => ({
+      class_id: schoolClasses[index].id,
+      code: schoolClasses[index].code,
+      name: schoolClasses[index].name,
+      starts_on,
+      ends_on,
+      is_substitute: index === 0,
+    })),
+  )
+  try {
+    const dates = wrapper
+      .findAll('[data-testid="teacher-assignment-period"]')
+      .map((node) => node.text())
+    expect(dates).toEqual([
+      'Masa penugasan: 1 Januari 2025 s.d. 31 Desember 2025',
+      'Masa penugasan: mulai 4 Februari 2027',
+      'Masa penugasan: s.d. 30 November 2026',
+      'Masa penugasan: tanpa batas tanggal',
+    ])
+    expect(wrapper.text()).toContain(
+      'Kelas dengan penugasan yang sudah tercatat tidak muncul di pilihan',
+    )
+    expect(
+      wrapper
+        .findAll('select[aria-label="Pilih kelas untuk guru"] option')
+        .map((node) => node.attributes('value')),
+    ).toEqual(['', 'new'])
+    expect(api.addTeacherAssignment).not.toHaveBeenCalled()
+    expect(api.removeTeacherAssignment).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each(['success', 'error'])(
+  'isolates a previous same-account save %s from a reopened drawer',
+  async (outcome) => {
+    const wrapper = await openDrawer(['LABORANT'])
+    let complete!: () => void
+    api.updateStaffAccount.mockClear().mockImplementationOnce(
+      () =>
+        new Promise((resolve, reject) => {
+          complete = () =>
+            outcome === 'success'
+              ? resolve(account('akun-1', ['TEACHER']))
+              : reject(new Error('Previous drawer error'))
+        }),
+    )
+    try {
+      await wrapper.get('[data-testid="edit-role"]').setValue('TEACHER')
+      await wrapper
+        .get('section[aria-labelledby="account-settings-heading"] form')
+        .trigger('submit')
+      expect(api.updateStaffAccount).toHaveBeenCalledTimes(1)
+      await wrapper.get('[aria-label="Tutup"]').trigger('click')
+      await wrapper.get('[data-testid="manage-akun-1"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('section[aria-labelledby="teacher-assignments-heading"]').exists()).toBe(
+        false,
+      )
+      expect(wrapper.get('[data-testid="edit-role"]').element).toHaveProperty('value', 'LABORANT')
+      const readsBeforeAck = api.listAccounts.mock.calls.length
+      complete()
+      await flushPromises()
+      expect(wrapper.find('section[aria-labelledby="teacher-assignments-heading"]').exists()).toBe(
+        false,
+      )
+      expect(wrapper.get('[data-testid="edit-role"]').element).toHaveProperty('value', 'LABORANT')
+      expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Pengaturan akun disimpan.')
+      expect(api.updateStaffAccount).toHaveBeenCalledTimes(1)
+      expect(api.listAccounts.mock.calls.length).toBe(
+        readsBeforeAck + (outcome === 'success' ? 1 : 0),
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)

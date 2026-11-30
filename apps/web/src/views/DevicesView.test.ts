@@ -13,6 +13,7 @@ const api = vi.hoisted(() => ({
   rotateDeviceCredential: vi.fn(),
   createDevice: vi.fn(),
   updateDevice: vi.fn(),
+  setDeviceCameraEnabled: vi.fn(),
   deleteDevice: vi.fn(),
 }))
 
@@ -111,6 +112,52 @@ describe('device installation setup', () => {
         pagination: { total: 0, limit: 10, offset: 0 },
       })
     })
+  })
+
+  it('recovers the edit laboratory catalogue without trusting stale options or changing the binding', async () => {
+    const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
+    const findButton = (name: string) =>
+      wrapper.findAll('button').find((button) => button.text().trim() === name)!
+    let resolveOld!: (value: unknown) => void
+    try {
+      await flushPromises()
+      api.listLaboratories
+        .mockReturnValueOnce(new Promise((resolve) => (resolveOld = resolve)))
+        .mockRejectedValueOnce(new Error('Catalogue offline'))
+        .mockResolvedValueOnce({
+          items: [{ id: 'lab-active', code: 'ACT', name: 'Lab aktif' }],
+          pagination: { total: 1 },
+        })
+      await wrapper.get('button[title="Ubah perangkat"]').trigger('click')
+      await findButton('Batal').trigger('click')
+      await wrapper.get('button[title="Ubah perangkat"]').trigger('click')
+      await flushPromises()
+      const name = wrapper.get<HTMLInputElement>('[data-testid="register-device-name"]')
+      const select = wrapper.get<HTMLSelectElement>('[data-testid="register-device-lab"]')
+      const submit = wrapper.get('[data-testid="submit-device-registration"]')
+      await name.setValue('Draft perangkat')
+      expect(submit.attributes('disabled')).toBeDefined()
+      expect(wrapper.get('[role="dialog"] [role="alert"]').text()).toContain('Daftar laboratorium')
+      await wrapper.get('#device-registration-form').trigger('submit')
+      expect(api.updateDevice).not.toHaveBeenCalled()
+      await wrapper.get('[data-testid="retry-device-labs"]').trigger('click')
+      await flushPromises()
+      resolveOld({ items: [{ id: 'lab-stale', code: 'OLD', name: 'Lab basi' }] })
+      await flushPromises()
+      expect(select.text()).toContain('Lab aktif')
+      expect(select.text()).not.toContain('Lab basi')
+      expect(select.element.value).toBe(device.laboratory_id)
+      expect(name.element.value).toBe('Draft perangkat')
+      api.updateDevice.mockResolvedValueOnce(device)
+      await submit.trigger('click')
+      await flushPromises()
+      expect(api.updateDevice).toHaveBeenCalledExactlyOnceWith(device.device_id, {
+        name: 'Draft perangkat',
+        is_active: true,
+      })
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('auto-fills local AI_EDGE setup and hides STB-only controls', async () => {
@@ -282,6 +329,94 @@ describe('device installation setup', () => {
     editWrapper.unmount()
   })
 
+  it('focuses the custom credential dialog on open and restores focus after keyboard dismissal', async () => {
+    api.listDevices.mockResolvedValue({
+      items: [{ ...device, camera_enabled: true, last_seen_at: '2026-11-19T01:00:00Z' }],
+      pagination: { total: 1, limit: 10, offset: 0 },
+    })
+    const wrapper = mount(DevicesView, {
+      attachTo: document.body,
+      global: { plugins: [adminPinia()], stubs: ['RouterLink'] },
+    })
+    try {
+      await flushPromises()
+      const trigger = wrapper
+        .findAll('button')
+        .find((button) => button.text().trim() === 'Kredensial')!
+      trigger.element.focus()
+      await trigger.trigger('click')
+      const panel = wrapper.get('[data-testid="device-credential-dialog"]')
+      expect(document.activeElement).toBe(panel.element)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="device-credential-dialog"]').exists()).toBe(false)
+      expect(document.activeElement).toBe(trigger.element)
+      expect(api.provisionDeviceCredential).not.toHaveBeenCalled()
+      expect(api.rotateDeviceCredential).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each(['stale reply', 'stale rejection'] as const)(
+    'keeps the current edge readiness after an older device runtime %s',
+    async (outcome) => {
+      const old = { ...device, model_version: 'opencv-zoo-sface-2021dec' }
+      const newer = { ...old, device_id: 'new-camera-fixture', name: 'Replacement camera' }
+      const page = { items: [old], pagination: { total: 1 } }
+      api.listDevices.mockResolvedValue(page)
+      const runtime = {
+        device_id: newer.device_id,
+        deployment_profile: 'AI_EDGE',
+        camera_enabled: true,
+        revision: 1,
+        settings: {
+          min_top1_similarity: 0.4,
+          min_top1_top2_margin: 0.1,
+          calibration_reference: 'synthetic-lab-calibration',
+        },
+        applied_revision: 1,
+        apply_status: 'applied',
+        error_code: null,
+        updated_at: null,
+      }
+      type Runtime = typeof runtime
+      let settleOld!: (value: Runtime) => void
+      let failOld!: (error: Error) => void
+      api.getDeviceRuntimeConfiguration
+        .mockReturnValueOnce(
+          new Promise<Runtime>((resolve, reject) => {
+            settleOld = resolve
+            failOld = reject
+          }),
+        )
+        .mockResolvedValueOnce(runtime)
+      const w = mount(DevicesView, { global: { plugins: [adminPinia()] } })
+      try {
+        await flushPromises()
+        expect(api.getDeviceRuntimeConfiguration).toHaveBeenCalledExactlyOnceWith(old.device_id)
+        api.listDevices.mockResolvedValue({ ...page, items: [newer] })
+        await w.get('select[aria-label="Filter status perangkat"]').setValue('online')
+        await flushPromises()
+        expect(api.getDeviceRuntimeConfiguration).toHaveBeenLastCalledWith(newer.device_id)
+        expect(w.get('[data-testid="edge-setup-progress"]').text()).toContain(
+          'AI siap menerima sesi',
+        )
+        if (outcome === 'stale reply') {
+          settleOld({ ...runtime, device_id: old.device_id, apply_status: 'error' })
+        } else {
+          failOld(new Error('old camera unavailable'))
+        }
+        await flushPromises()
+        const setup = w.get('[data-testid="edge-setup-progress"]')
+        expect(setup.text()).toContain('AI siap menerima sesi')
+        expect(setup.text()).not.toContain('Konfigurasi AI gagal diterapkan')
+      } finally {
+        w.unmount()
+      }
+    },
+  )
+
   it('explains why a newly registered device is active in the registry but offline', async () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     await flushPromises()
@@ -293,6 +428,66 @@ describe('device installation setup', () => {
     expect(wrapper.find('button[aria-label="Jeda kamera"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('Batas waktu 60 detik')
     wrapper.unmount()
+  })
+
+  it('keeps the acknowledged camera pause while replacing an older device refresh', async () => {
+    const enabled = {
+      ...device,
+      camera_enabled: true,
+      camera_status: 'online',
+      last_seen_at: '2026-11-19T01:00:00Z',
+    }
+    const paused = { ...enabled, camera_enabled: false }
+    const page = { items: [enabled], pagination: { total: 1 } }
+    api.listDevices.mockResolvedValue(page)
+    let acknowledge!: (value: typeof paused) => void
+    let oldRefresh!: (value: typeof page) => void
+    let currentRefresh!: (value: typeof page) => void
+    api.setDeviceCameraEnabled.mockReturnValueOnce(
+      new Promise((resolve) => {
+        acknowledge = resolve
+      }),
+    )
+    const wrapper = mount(DevicesView, {
+      global: { plugins: [adminPinia()], stubs: ['RouterLink'] },
+    })
+    try {
+      await flushPromises()
+      const initialSetupReads = api.getDeviceRuntimeConfiguration.mock.calls.length
+      await wrapper.get('button[aria-label="Jeda kamera"]').trigger('click')
+      api.listDevices.mockReturnValueOnce(
+        new Promise((resolve) => {
+          oldRefresh = resolve
+        }),
+      )
+      await wrapper.get('select[aria-label="Filter status perangkat"]').setValue('online')
+      await flushPromises()
+      expect(oldRefresh).toBeTypeOf('function')
+      api.listDevices.mockReturnValueOnce(
+        new Promise((resolve) => {
+          currentRefresh = resolve
+        }),
+      )
+      acknowledge(paused)
+      await flushPromises()
+      oldRefresh(page)
+      await flushPromises()
+      expect(wrapper.find('button[aria-label="Aktifkan kamera"]').exists()).toBe(true)
+      expect(wrapper.find('button[aria-label="Jeda kamera"]').exists()).toBe(false)
+      expect(api.setDeviceCameraEnabled).toHaveBeenCalledExactlyOnceWith(device.device_id, false)
+      expect(currentRefresh).toBeTypeOf('function')
+      expect(api.listDevices.mock.lastCall?.[0]).toMatchObject({ health_status: 'online' })
+      const newDevice = { ...paused, camera_status: 'disabled' }
+      api.listDevices.mockResolvedValue({ ...page, items: [newDevice] })
+      currentRefresh({ ...page, items: [newDevice] })
+      await flushPromises()
+      expect(wrapper.text()).toContain('Dijeda admin')
+      expect(api.getDeviceRuntimeConfiguration).toHaveBeenCalledTimes(initialSetupReads)
+      const setupReads = api.listDevices.mock.calls.filter(([options]) => options.limit === 1)
+      expect(setupReads).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('explains a warning caused by the admin pausing the camera', async () => {
@@ -427,3 +622,49 @@ describe('device installation setup', () => {
     wrapper.unmount()
   })
 })
+
+it.each([false, true])(
+  'withholds Edge registration until setup registry is verified (registered=%s)',
+  async (registered) => {
+    vi.clearAllMocks()
+    api.getAiReadiness.mockResolvedValue({
+      deployment_profile: 'AI_EDGE',
+      enrollment_models_ready: true,
+      enrollment_model_version: 'model-fixture',
+    })
+    api.listDevices.mockImplementation(async ({ limit }) => {
+      if (limit === 1) throw new Error('Setup registry offline')
+      return { items: [device], pagination: { total: 1 } }
+    })
+    api.getDeviceRuntimeConfiguration.mockResolvedValue({ device_id: device.device_id })
+    const w = mount(DevicesView, { global: { plugins: [adminPinia()], stubs: ['RouterLink'] } })
+    try {
+      await flushPromises()
+      const setup = w.get('[data-testid="edge-setup-progress"]')
+      expect(setup.text()).not.toContain('Belum terdaftar')
+      expect(setup.find('[data-testid="start-edge-setup"]').exists()).toBe(false)
+      expect(setup.get('[role="alert"]').text()).toContain(
+        'Status registrasi AI_EDGE belum dapat dipastikan',
+      )
+      expect(w.get('table').text()).toContain(device.name)
+      const filteredCount = api.listDevices.mock.calls.filter(
+        ([options]) => options.limit !== 1,
+      ).length
+      api.listDevices.mockResolvedValueOnce({
+        items: registered ? [device] : [],
+        pagination: { total: registered ? 1 : 0 },
+      })
+      await setup.get('[data-testid="retry-edge-setup-registry"]').trigger('click')
+      await flushPromises()
+      expect(setup.text()).toContain(registered ? device.name : 'Belum terdaftar')
+      expect(setup.find('[data-testid="start-edge-setup"]').exists()).toBe(!registered)
+      expect(setup.find('[data-testid="continue-edge-setup"]').exists()).toBe(registered)
+      expect(api.listDevices.mock.calls.filter(([options]) => options.limit !== 1)).toHaveLength(
+        filteredCount,
+      )
+      expect(api.createDevice).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  },
+)

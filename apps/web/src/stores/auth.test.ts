@@ -78,6 +78,167 @@ describe('auth store', () => {
     expect(getCurrentAccount).not.toHaveBeenCalled()
   })
 
+  it('keeps a still-valid operator session through a temporary refresh outage and retries', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(loginWithPassword).mockResolvedValue({
+        access_token: 'unit-fixture-first-token',
+        token_type: 'bearer',
+        expires_in_seconds: 60,
+        password_change_required: false,
+      })
+      vi.mocked(getCurrentAccount).mockResolvedValue(accountFixture)
+      vi.mocked(refreshOperatorSession)
+        .mockRejectedValueOnce(new ApiError(503, 'unavailable', 'Core API sedang tidak tersedia.'))
+        .mockResolvedValueOnce({
+          access_token: 'unit-fixture-next-token',
+          token_type: 'bearer',
+          expires_in_seconds: 900,
+          password_change_required: false,
+        })
+      const auth = useAuthStore()
+      const expired = vi.fn()
+      auth.setSessionExpiredHandler(expired)
+      await auth.login('teacher@example.test', 'unit-fixture-password')
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(refreshOperatorSession).toHaveBeenCalledOnce()
+      expect(auth.getValidAccessToken()).toBe('unit-fixture-first-token')
+      expect(auth.account?.email).toBe(accountFixture.email)
+      expect(expired).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(refreshOperatorSession).toHaveBeenCalledTimes(2)
+      expect(auth.getValidAccessToken()).toBe('unit-fixture-next-token')
+      expect(auth.account?.email).toBe(accountFixture.email)
+      expect(expired).not.toHaveBeenCalled()
+      await auth.logout()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops retrying when a temporary outage lasts through session expiry', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(loginWithPassword).mockResolvedValue({
+        access_token: 'unit-fixture-expiring-token',
+        token_type: 'bearer',
+        expires_in_seconds: 60,
+        password_change_required: false,
+      })
+      vi.mocked(getCurrentAccount).mockResolvedValue(accountFixture)
+      vi.mocked(refreshOperatorSession).mockRejectedValue(
+        new ApiError(0, 'network_error', 'Koneksi terputus.'),
+      )
+      const auth = useAuthStore()
+      const expired = vi.fn()
+      auth.setSessionExpiredHandler(expired)
+      await auth.login('teacher@example.test', 'unit-fixture-password')
+
+      await vi.advanceTimersByTimeAsync(55_000)
+      expect(refreshOperatorSession).toHaveBeenCalledTimes(6)
+      expect(expired).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(refreshOperatorSession).toHaveBeenCalledTimes(6)
+      expect(expired).toHaveBeenCalledOnce()
+      expect(auth.hasActiveSession()).toBe(false)
+      expect(auth.account).toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ends the UI session at its original expiry when a refresh retry hangs', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(loginWithPassword).mockResolvedValue({
+        access_token: 'unit-fixture-expiring-token',
+        token_type: 'bearer',
+        expires_in_seconds: 60,
+        password_change_required: false,
+      })
+      vi.mocked(getCurrentAccount).mockResolvedValue(accountFixture)
+      vi.mocked(refreshOperatorSession)
+        .mockRejectedValueOnce(new ApiError(0, 'network_error', 'Koneksi terputus.'))
+        .mockImplementationOnce(() => new Promise(() => {}))
+      const auth = useAuthStore()
+      const expired = vi.fn()
+      auth.setSessionExpiredHandler(expired)
+      await auth.login('teacher@example.test', 'unit-fixture-password')
+
+      await vi.advanceTimersByTimeAsync(59_999)
+      expect(refreshOperatorSession).toHaveBeenCalledTimes(2)
+      expect(auth.hasActiveSession()).toBe(true)
+      expect(expired).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(auth.hasActiveSession()).toBe(false)
+      expect(auth.account).toBeNull()
+      expect(expired).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ends the existing UI session immediately when renewal definitively rejects it', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(loginWithPassword).mockResolvedValue({
+        access_token: 'unit-fixture-current-token',
+        token_type: 'bearer',
+        expires_in_seconds: 60,
+        password_change_required: false,
+      })
+      vi.mocked(getCurrentAccount).mockResolvedValue(accountFixture)
+      vi.mocked(refreshOperatorSession).mockRejectedValue(
+        new ApiError(401, 'browser_session_invalid', 'Sesi tidak valid.'),
+      )
+      const auth = useAuthStore()
+      const expired = vi.fn()
+      auth.setSessionExpiredHandler(expired)
+      await auth.login('teacher@example.test', 'unit-fixture-password')
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(auth.hasActiveSession()).toBe(false)
+      expect(auth.account).toBeNull()
+      expect(expired).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(refreshOperatorSession).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('cancels a pending offline retry when the operator logs out', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(loginWithPassword).mockResolvedValue({
+        access_token: 'unit-fixture-one-token',
+        token_type: 'bearer',
+        expires_in_seconds: 60,
+        password_change_required: false,
+      })
+      vi.mocked(getCurrentAccount).mockResolvedValue(accountFixture)
+      vi.mocked(refreshOperatorSession).mockRejectedValue(
+        new ApiError(0, 'network_error', 'Koneksi terputus.'),
+      )
+      const auth = useAuthStore()
+      const expired = vi.fn()
+      auth.setSessionExpiredHandler(expired)
+      await auth.login('teacher@example.test', 'unit-fixture-password')
+
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(auth.hasActiveSession()).toBe(true)
+      await auth.logout()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(refreshOperatorSession).toHaveBeenCalledOnce()
+      expect(auth.hasActiveSession()).toBe(false)
+      expect(expired).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('restores a session from the HttpOnly cookie after a page reload', async () => {
     vi.mocked(refreshOperatorSession).mockResolvedValue({
       access_token: 'unit-fixture-refreshed-token',

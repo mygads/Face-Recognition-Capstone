@@ -2,12 +2,16 @@ import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuthStore } from '../stores/auth'
+import { formatDateTime } from '../utils/dateFormat'
 import ReportsView from './ReportsView.vue'
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>()
   return { ...actual, useRoute: () => ({ query: {} }) }
 })
+
+const saveFile = vi.hoisted(() => vi.fn())
+vi.mock('../utils/download', () => ({ triggerDownload: saveFile }))
 
 const api = vi.hoisted(() => ({
   downloadAttendanceReport: vi.fn(),
@@ -95,6 +99,25 @@ function staffPinia(roles = ['ADMIN'], permissions: string[] = []) {
 }
 
 describe('reports view teacher notes', () => {
+  it('uses the Jakarta calendar date for API defaults even around UTC midnight', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-29T17:05:00Z'))
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    try {
+      await flushPromises()
+      expect(api.getAttendanceReportSummary).toHaveBeenCalledWith(
+        expect.objectContaining({
+          starts_on: '2026-11-24',
+          ends_on: '2026-11-30',
+          timezone_name: 'Asia/Jakarta',
+        }),
+      )
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('shows the manual-mark note in the recap table', async () => {
     const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
     await flushPromises()
@@ -106,21 +129,174 @@ describe('reports view teacher notes', () => {
     expect(table.text()).toContain('-')
   })
 
+  it('shows verified arrival separately from write time, without guessing missing arrival', async () => {
+    api.listAttendanceReportRows.mockResolvedValueOnce({
+      items: [
+        { ...reportRow(null), occurred_at: '2026-09-15T02:05:00Z' },
+        { ...reportRow(null), student_id: 'other-student', occurred_at: null },
+      ],
+      pagination: { total: 2, limit: 20, offset: 0 },
+    })
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    await flushPromises()
+    const known = wrapper.findAll('tbody tr')[0]
+    const unknown = wrapper.findAll('tbody tr')[1]
+    const arrivedAt = formatDateTime('2026-09-15T02:05:00Z', 'Asia/Jakarta')
+    const recordedAt = formatDateTime('2026-09-15T02:10:00Z', 'Asia/Jakarta')
+    expect(known.get('[data-label="Waktu datang"]').text()).toBe(arrivedAt)
+    expect(known.get('[data-label="Waktu tercatat"]').text()).toBe(recordedAt)
+    expect(unknown.get('[data-label="Waktu datang"]').text()).toBe('-')
+    expect(unknown.get('[data-label="Waktu tercatat"]').text()).toBe(recordedAt)
+    wrapper.unmount()
+  })
+
+  it('renders the server lateness duration without independently rounding', async () => {
+    api.listAttendanceReportRows.mockResolvedValueOnce({
+      items: [
+        {
+          ...reportRow(null),
+          status: 'late',
+          occurred_at: '2026-09-15T02:17:59Z',
+          minutes_late: 17,
+        },
+        {
+          ...reportRow(null),
+          student_id: 'late-arrival-unknown',
+          status: 'late',
+          occurred_at: null,
+          minutes_late: null,
+        },
+      ],
+      pagination: { total: 2, limit: 20, offset: 0 },
+    })
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    await flushPromises()
+    const [known, unknown] = wrapper.findAll('tbody tr')
+    expect(known.get('[data-label="Terlambat"]').text()).toBe('telat 17 mnt')
+    expect(unknown.get('[data-label="Terlambat"]').text()).toBe('-')
+    wrapper.unmount()
+  })
+
   it('checks columns actually visible and keeps the last visible column enabled in the table', async () => {
     const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
     await flushPromises()
     const boxes = wrapper.findAll<HTMLInputElement>('.st-coltoggle input[type="checkbox"]')
-    expect(boxes).toHaveLength(10)
+    expect(boxes).toHaveLength(11)
     expect(boxes.every((box) => box.element.checked)).toBe(true)
     for (const box of boxes.slice(0, -1)) await box.setValue(false)
     expect(wrapper.findAll('thead th').map((header) => header.text())).toEqual(['Waktu tercatat'])
-    expect(boxes[9].element.disabled).toBe(true)
+    expect(boxes.at(-1)!.element.disabled).toBe(true)
     await boxes[0].setValue(true)
     expect(wrapper.findAll('thead th').map((header) => header.text())).toEqual([
       'Waktu sesi',
       'Waktu tercatat',
     ])
-    expect(boxes[9].element.disabled).toBe(false)
+    expect(boxes.at(-1)!.element.disabled).toBe(false)
+  })
+})
+
+describe('report export scope', () => {
+  it('distinguishes WIB on screen from offset timestamps in CSV and XLSX', async () => {
+    const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    try {
+      await flushPromises()
+      for (const format of ['csv', 'xlsx']) {
+        const describedBy = wrapper
+          .get(`[data-testid="export-${format}"]`)
+          .attributes('aria-describedby')
+        expect(wrapper.get(`#${describedBy}`).text()).toContain(
+          'CSV/XLSX menyertakan offset zona waktu',
+        )
+      }
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('requires applying changed draft filters before exporting', async () => {
+    const w = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    try {
+      await flushPromises()
+      const csv = w.get('[data-testid="export-csv"]')
+      expect(csv.attributes('disabled')).toBeUndefined()
+      await w.get('input[placeholder="Contoh: 2401"]').setValue('S-002')
+      expect(csv.attributes('disabled')).toBeDefined()
+      expect(w.get('#reports-export-scope').text()).toContain('Terapkan perubahan filter')
+      await csv.trigger('click')
+      await flushPromises()
+      expect(api.downloadAttendanceReport).not.toHaveBeenCalled()
+      expect(saveFile).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('keeps verified filters after an export timeout and retries without a partial download', async () => {
+    const w = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    try {
+      await flushPromises()
+      await w.get('input[placeholder="Contoh: 2401"]').setValue('S-RETRY')
+      await w.get('form[aria-label="Filter laporan"]').trigger('submit')
+      await flushPromises()
+      const failed = new Error('transfer interrupted')
+      const full = new Blob(['synthetic complete report'])
+      api.downloadAttendanceReport
+        .mockRejectedValueOnce(failed)
+        .mockResolvedValueOnce({ blob: full, filename: 'retry-fixture.csv' })
+      await w.get('[data-testid="export-csv"]').trigger('click')
+      await flushPromises()
+      expect(w.get('[role="alert"]').text()).toContain('Ekspor belum dapat disiapkan')
+      expect(w.get('[data-testid="export-csv"]').attributes('disabled')).toBeUndefined()
+      expect(saveFile).not.toHaveBeenCalled()
+      expect(api.getAttendanceReportSummary).toHaveBeenCalledTimes(2)
+      await w.get('[data-testid="export-csv"]').trigger('click')
+      await flushPromises()
+      expect(api.downloadAttendanceReport.mock.calls[0]).toEqual(
+        api.downloadAttendanceReport.mock.calls[1],
+      )
+      expect(api.downloadAttendanceReport.mock.calls[1][0]).toMatchObject({
+        student_number: 'S-RETRY',
+      })
+      expect(saveFile).toHaveBeenCalledExactlyOnceWith(full, 'retry-fixture.csv')
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('blocks both downloads while newly applied filter rows are pending and after a failed read', async () => {
+    const w = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+    try {
+      await flushPromises()
+      type Rows = { items: ReturnType<typeof reportRow>[]; pagination: { total: number } }
+      let failRows!: (reason: Error) => void
+      api.listAttendanceReportRows.mockReturnValueOnce(
+        new Promise<Rows>((_, reject) => (failRows = reject)),
+      )
+      await w.get('input[placeholder="Contoh: 2401"]').setValue('S-003')
+      await w.get('form[aria-label="Filter laporan"]').trigger('submit')
+      await flushPromises()
+      for (const format of ['csv', 'xlsx']) {
+        expect(w.get(`[data-testid="export-${format}"]`).attributes('disabled')).toBeDefined()
+      }
+      expect(w.get('#reports-export-scope').text()).toContain('Tunggu hasil filter')
+      failRows(new Error('report query failed'))
+      await flushPromises()
+      expect(w.get('[data-testid="export-csv"]').attributes('disabled')).toBeDefined()
+      expect(api.downloadAttendanceReport).not.toHaveBeenCalled()
+      const blob = new Blob(['synthetic report'])
+      api.downloadAttendanceReport.mockResolvedValueOnce({ blob, filename: 'fixture.csv' })
+      await w.get('form[aria-label="Filter laporan"]').trigger('submit')
+      await flushPromises()
+      await w.get('[data-testid="export-csv"]').trigger('click')
+      await flushPromises()
+      expect(api.downloadAttendanceReport).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ student_number: 'S-003', offset: 0 }),
+        'csv',
+      )
+      expect(saveFile).toHaveBeenCalledExactlyOnceWith(blob, 'fixture.csv')
+    } finally {
+      w.unmount()
+    }
   })
 })
 
@@ -225,4 +401,71 @@ describe('report filter permissions', () => {
     expect(wrapper.get('table').text()).not.toContain('Tidak ada data untuk filter ini')
     wrapper.unmount()
   })
+})
+
+it.each([0, 1])('rechecks the first report page when the results shrink to %s', async (total) => {
+  api.getAttendanceReportSummary
+    .mockReset()
+    .mockResolvedValueOnce({ ...summary, total_rows: 21 })
+    .mockResolvedValueOnce({ ...summary, total_rows: total })
+  api.listAttendanceReportRows
+    .mockReset()
+    .mockResolvedValueOnce({ items: [reportRow(null)], pagination: { total: 21 } })
+    .mockResolvedValueOnce({ items: [], pagination: { total } })
+    .mockResolvedValueOnce({
+      items: total ? [{ ...reportRow(null), student_name: 'Siswa Tersisa' }] : [],
+      pagination: { total },
+    })
+  const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+  try {
+    await flushPromises()
+    await wrapper.get('button[aria-label="Halaman 2"]').trigger('click')
+    await flushPromises()
+    const [applied, pageTwo, recovered] = api.listAttendanceReportRows.mock.calls.map(
+      ([query]) => query,
+    )
+    expect(pageTwo).toEqual({ ...applied, offset: 20 })
+    expect(wrapper.text().includes('Tidak ada data untuk filter ini')).toBe(total === 0)
+    expect(recovered).toEqual(applied)
+    expect(api.getAttendanceReportSummary).toHaveBeenCalledTimes(2)
+    expect(api.getAttendanceReportSummary).toHaveBeenLastCalledWith(applied)
+    expect(wrapper.text().includes('Siswa Tersisa')).toBe(total === 1)
+  } finally {
+    api.getAttendanceReportSummary.mockReset()
+    api.listAttendanceReportRows.mockReset()
+    wrapper.unmount()
+  }
+})
+
+it('recovers report option catalogues independently without touching a report draft', async () => {
+  api.listSchedules.mockRejectedValueOnce(new Error('Schedules offline'))
+  api.listAttendanceSessions.mockRejectedValueOnce(new Error('Sessions offline'))
+  const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+  try {
+    await flushPromises()
+    const draft = wrapper.get<HTMLInputElement>('input[placeholder="Contoh: 2401"]')
+    await draft.setValue('DRAFT-101')
+    const selectWith = (label: string) =>
+      wrapper.findAll('select').find((select) => select.text().includes(label))!
+    expect(selectWith('Semua kelas').attributes('disabled')).toBeDefined()
+    expect(selectWith('Semua sesi').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="retry-report-schedule-options"]').trigger('click')
+    await flushPromises()
+    expect(api.listSchedules).toHaveBeenCalledTimes(2)
+    expect(api.listAttendanceSessions).toHaveBeenCalledTimes(1)
+    expect(selectWith('Semua kelas').attributes('disabled')).toBeUndefined()
+    expect(selectWith('Semua sesi').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="retry-report-session-options"]').trigger('click')
+    await flushPromises()
+    expect(api.listSchedules).toHaveBeenCalledTimes(2)
+    expect(api.listAttendanceSessions).toHaveBeenCalledTimes(2)
+    expect(selectWith('Semua sesi').attributes('disabled')).toBeUndefined()
+    expect(draft.element.value).toBe('DRAFT-101')
+    expect(api.getAttendanceReportSummary).toHaveBeenCalledTimes(1)
+    expect(api.listAttendanceReportRows).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="export-csv"]').attributes('disabled')).toBeDefined()
+    expect(api.downloadAttendanceReport).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+  }
 })

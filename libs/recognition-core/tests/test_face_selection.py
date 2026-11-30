@@ -53,6 +53,32 @@ def test_two_similar_near_faces_fail_closed_as_ambiguous() -> None:
     assert selection.reason_code == "multiple_faces"
 
 
+@pytest.mark.parametrize("width", [65, 95])
+def test_partially_occluding_face_cannot_be_discarded_as_background(
+    width: float,
+) -> None:
+    # The second box intersects the foreground, covering most of its own area.
+    # The box is below the matching size at width=65 and dominant-size ratio
+    # would ignore it even at width=95.
+    selection = select_primary_face(
+        (_face(60, 60, 200, 220), _face(210, 80, width, 110)),
+        min_face_pixels=80,
+    )
+
+    assert selection.selected_index is None
+    assert selection.roles == ("ambiguous", "ambiguous")
+    assert selection.reason_code == "multiple_faces"
+
+
+def test_minor_box_overlap_does_not_block_clearly_dominant_face() -> None:
+    selection = select_primary_face(
+        (_face(60, 60, 200, 220), _face(250, 80, 95, 110)),
+        min_face_pixels=80,
+    )
+    assert selection.selected_index == 0
+    assert selection.roles == ("primary", "background")
+
+
 def test_when_all_faces_are_small_largest_reaches_existing_quality_check() -> None:
     selection = select_primary_face(
         (_face(50, 50, 42, 50), _face(400, 60, 55, 65)),
@@ -85,6 +111,18 @@ def test_target_tracker_resets_after_selected_target_disappears() -> None:
     tracker.clear("camera-1")
 
     assert not tracker.update("camera-1", face, frame_width=1000, frame_height=800)
+
+
+def test_target_tracker_disjoint_nearby_boxes_restart_continuity() -> None:
+    tracker = FaceTargetTracker()
+    assert not tracker.update(
+        "camera-1", _face(70, 80, 90, 100), frame_width=640, frame_height=480
+    )
+    # A small normalized center shift for the whole frame does not prove these
+    # non-overlapping boxes belong to the same target.
+    assert tracker.update(
+        "camera-1", _face(178, 80, 90, 100), frame_width=640, frame_height=480
+    )
 
 
 @pytest.mark.parametrize("ratio", [1.0, 0.5, float("nan"), float("inf")])

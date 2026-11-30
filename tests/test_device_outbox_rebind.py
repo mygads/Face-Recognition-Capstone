@@ -31,7 +31,12 @@ class DeviceOutboxRebindTests(unittest.TestCase):
         self.outbox = self.state / "edge-events.sqlite3"
 
     def apply(
-        self, device: str, token: str, *, replace_token: bool = True
+        self,
+        device: str,
+        token: str,
+        *,
+        replace_token: bool = True,
+        core_origin: str = "https://example.invalid",
     ) -> subprocess.CompletedProcess[str]:
         self.bundle.write_text(
             json.dumps(
@@ -40,7 +45,7 @@ class DeviceOutboxRebindTests(unittest.TestCase):
                     "deployment_profile": "AI_EDGE",
                     "device_id": device,
                     "token": token,
-                    "core_api_url": "https://example.invalid",
+                    "core_api_url": core_origin,
                     "model_version": "smoke-v1",
                 }
             ),
@@ -151,6 +156,52 @@ class DeviceOutboxRebindTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
         self.assertFalse(self.token.exists())
         self.assertEqual(self.outbox.read_bytes(), b"synthetic unknown ownership")
+
+    def test_same_uuid_cannot_move_pending_outbox_to_different_core_origin(
+        self,
+    ) -> None:
+        self.install_old()
+        before_config, before_token = self.config.read_bytes(), self.token.read_bytes()
+        sidecar = self.outbox.with_name(self.outbox.name + "-wal")
+        sidecar.write_bytes(b"synthetic queued records")
+        result = self.apply(OLD_ID, NEW_TOKEN, core_origin="https://other.invalid")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("existing event outbox or SQLite sidecar", result.stderr)
+        self.assertEqual(self.config.read_bytes(), before_config)
+        self.assertEqual(self.token.read_bytes(), before_token)
+        self.assertEqual(sidecar.read_bytes(), b"synthetic queued records")
+
+    def test_unknown_legacy_origin_cannot_assert_outbox_ownership(self) -> None:
+        self.install_old()
+        prior = yaml.safe_load(self.config.read_bytes())
+        prior["api"].pop("base_url")
+        self.config.write_text(yaml.safe_dump(prior), encoding="utf-8")
+        before = self.config.read_bytes()
+        self.outbox.write_bytes(b"synthetic queued records")
+        result = self.apply(OLD_ID, NEW_TOKEN)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.assertEqual(self.token.read_text().strip(), OLD_TOKEN)
+        self.assertEqual(self.outbox.read_bytes(), b"synthetic queued records")
+
+    def test_spelling_only_origin_change_preserves_outbox(self) -> None:
+        self.install_old()
+        self.outbox.write_bytes(b"synthetic queued records")
+        result = self.apply(
+            OLD_ID, OLD_TOKEN, core_origin="https://EXAMPLE.invalid:443/"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outbox.read_bytes(), b"synthetic queued records")
+
+    def test_different_origin_without_outbox_allows_rebind(self) -> None:
+        self.install_old()
+        result = self.apply(
+            OLD_ID, NEW_TOKEN, core_origin="https://example.invalid:8443"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        configured = yaml.safe_load(self.config.read_bytes())
+        self.assertEqual(configured["api"]["base_url"], "https://example.invalid:8443")
+        self.assertEqual(self.token.read_text().strip(), NEW_TOKEN)
 
     def test_same_identity_same_token_never_repoints_custom_outbox(self) -> None:
         self.install_old()

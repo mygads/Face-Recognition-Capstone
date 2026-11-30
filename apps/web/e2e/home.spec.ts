@@ -18,6 +18,19 @@ async function stubSuccessfulLogin(
   let bearerHeaderWasPresent = false
   let browserHeaderWasPresent = false
   let refreshRequests = 0
+  // This suite uses a fictitious login token. Unmocked dashboard reads must
+  // not reach the real Core running for the live suites in the same runner.
+  // A page-level route set by an individual test still takes precedence.
+  await page.context().route('**/api/v1/**', (route) =>
+    route.request().headers().authorization === `Bearer ${fixtureToken}`
+      ? route.fulfill({
+          status: 503,
+          json: {
+            error: { code: 'fixture_not_available', message: 'Not available in this fixture.' },
+          },
+        })
+      : route.fallback(),
+  )
   await page.route('**/api/v1/sessions?**', (route) =>
     route.fulfill({
       status: 200,
@@ -358,4 +371,43 @@ test('laborant without device access has no kiosk navigation', async ({ page }) 
   await submitTestLogin(page)
   await expect(page.getByTestId('dashboard-link')).toBeVisible()
   await expect(page.getByTestId('kiosks-link')).toHaveCount(0)
+})
+
+test('admin can recover camera totals when the second inventory page fails', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await stubSuccessfulLogin(page, 'ADMIN')
+  const offsets: string[] = []
+  let secondPageFailed = false
+  await page.route('**/api/v1/devices?**', (route) => {
+    expect(route.request().method()).toBe('GET')
+    const offset = new URL(route.request().url()).searchParams.get('offset') ?? ''
+    offsets.push(offset)
+    if (offset === '100' && !secondPageFailed) {
+      secondPageFailed = true
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: 'fixture_unavailable', message: 'Coba ulang kamera' } },
+      })
+    }
+    const item = (index: number) => ({
+      device_id: `syn-camera-${index}`,
+      name: `Sintetis ${index}`,
+      laboratory_id: 'synthetic-lab',
+      laboratory_name: 'Lab sintetis',
+      health_status: index === 100 ? 'online' : 'offline',
+    })
+    return route.fulfill({
+      json: {
+        items: offset === '100' ? [item(100)] : Array.from({ length: 100 }, (_, i) => item(i)),
+        pagination: { total: 101, limit: 100, offset: Number(offset) },
+      },
+    })
+  })
+
+  await submitTestLogin(page)
+  const kpi = page.getByTestId('dashboard-device-kpi')
+  await expect(kpi).toHaveText('Belum diketahui')
+  await page.getByRole('button', { name: 'Muat ulang', exact: true }).press('Enter')
+  await expect(kpi).toContainText('1 / 101')
+  expect(offsets).toEqual(['0', '100', '0', '100'])
 })

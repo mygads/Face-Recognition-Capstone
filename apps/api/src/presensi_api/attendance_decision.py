@@ -115,6 +115,12 @@ def _response_for_event(
             source=cast(AttendanceSource, record.source),
             recognition_event_id=record.recognition_event_id,
             recorded_at=as_utc(record.recorded_at),
+            # Canonicalize the offset so a replay matches a fresh response
+            # even when the incoming event used local time and DB stored UTC.
+            occurred_at=as_utc(record.occurred_at).astimezone(UTC)
+            if record.occurred_at is not None
+            else None,
+            rule_version=record.rule_version,
             note=record.note,
         )
         return RecognitionEventDecisionResponse(
@@ -166,8 +172,11 @@ def decide_recognition_event(
 ) -> RecognitionEventDecisionResponse:
     """Persist one AI event and create a final record only when domain rules pass."""
     request_now = datetime.now(UTC)
+    # Persist the absolute capture time consistently on backends such as
+    # SQLite that discard the UTC offset from timezone-aware timestamps.
+    captured_at = as_utc(request.occurred_at).astimezone(UTC)
     skew_cutoff = request_now + timedelta(seconds=event_future_skew_seconds())
-    if as_utc(request.occurred_at) > skew_cutoff:
+    if captured_at > skew_cutoff:
         raise ApiProblem(
             422,
             "event_occurred_at_in_future",
@@ -222,7 +231,7 @@ def decide_recognition_event(
         session_id=request.session_id,
         device_id=request.device_id,
         recognized_student_id=candidate.id if candidate is not None else None,
-        occurred_at=request.occurred_at,
+        occurred_at=captured_at,
         outcome=stored_outcome,
         model_name=request.model_name,
         model_version=request.model_version,
@@ -251,7 +260,7 @@ def decide_recognition_event(
         if raced is None:
             raise
         return _idempotent_response(db, raced, request)
-    device.last_seen_at = datetime.now(UTC)
+    # Replaying a buffered event does not refresh camera heartbeat telemetry.
     device.model_version = request.model_version
 
     reason: AttendanceDecisionReason | None = None
@@ -280,7 +289,12 @@ def decide_recognition_event(
         reason = "device_camera_disabled"
     elif device.laboratory_id != schedule.laboratory_id:
         reason = "device_laboratory_mismatch"
-    elif attendance_session.status not in ("active", "manual_override"):
+    elif attendance_session.status not in (
+        "active",
+        "manual_override",
+    ) or captured_at < as_utc(attendance_session.opened_at):
+        # A delayed delivery cannot turn a pre-opening capture into attendance.
+        # Automatic grace still starts from the scheduled time, not opened_at.
         reason = "session_inactive"
     elif not candidate_exists:
         reason = "student_not_found"
@@ -317,9 +331,7 @@ def decide_recognition_event(
         grace_cutoff = grace_start + timedelta(
             minutes=attendance_session.grace_period_minutes
         )
-        attendance_status = (
-            "present" if as_utc(request.occurred_at) <= grace_cutoff else "late"
-        )
+        attendance_status = "present" if captured_at <= grace_cutoff else "late"
         record = None
         try:
             # Two concurrent deliveries can both pass the pre-check above; the
@@ -333,7 +345,7 @@ def decide_recognition_event(
                     recorded_by_user_id=None,
                     status=attendance_status,
                     source="face_recognition",
-                    occurred_at=request.occurred_at,
+                    occurred_at=captured_at,
                     rule_version=attendance_session.grace_period_minutes,
                 )
                 db.add(record)
@@ -364,5 +376,5 @@ def decide_recognition_event(
     db.commit()
     db.refresh(event)
     if recorded:
-        notify_display_changed()
+        notify_display_changed(schedule.laboratory_id)
     return _response_for_event(db, event, replayed=False)

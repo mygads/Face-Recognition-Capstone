@@ -112,7 +112,11 @@ describe('AI_EDGE recognition setup', () => {
         max_brightness: 235,
       },
     })
-    api.getDeviceRuntimeConfiguration.mockResolvedValue(edgeRuntimeConfiguration)
+    api.getDeviceRuntimeConfiguration.mockReset().mockResolvedValue(edgeRuntimeConfiguration)
+    api.saveEnrollmentQualityConfiguration.mockReset().mockResolvedValue({
+      revision: 3,
+      settings: { min_face_pixels: 82, min_sharpness: 45, min_brightness: 25, max_brightness: 235 },
+    })
     api.saveEdgeDeviceConfiguration.mockResolvedValue({
       ...edgeRuntimeConfiguration,
       revision: 3,
@@ -170,6 +174,129 @@ describe('AI_EDGE recognition setup', () => {
     )
     wrapper.unmount()
   })
+  it('waits for the selected camera config and ignores late results from another PC', async () => {
+    const slowDevice = { ...edgeDevice, device_id: 'pc-slow', name: 'PC Lambat' }
+    const currentDevice = { ...edgeDevice, device_id: 'pc-current', name: 'PC Tujuan' }
+    const currentConfig = {
+      ...edgeRuntimeConfiguration,
+      device_id: currentDevice.device_id,
+      revision: 8,
+      settings: { ...edgeRuntimeConfiguration.settings, sample_every_n_frames: 8 },
+    }
+    let resolveSlow!: (config: typeof edgeRuntimeConfiguration) => void
+    let resolveCurrent!: (config: typeof currentConfig) => void
+    api.listDevices.mockResolvedValue({
+      items: [edgeDevice, slowDevice, currentDevice],
+      pagination: { total: 3, limit: 100, offset: 0 },
+    })
+    api.getDeviceRuntimeConfiguration
+      .mockResolvedValueOnce(edgeRuntimeConfiguration)
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveSlow = resolve)))
+      .mockImplementationOnce(() => new Promise((resolve) => (resolveCurrent = resolve)))
+    api.saveEdgeDeviceConfiguration.mockResolvedValueOnce(currentConfig)
+    const wrapper = mountAiSetup()
+    await flushPromises()
+    try {
+      const picker = wrapper.get('select[aria-label="Pilih perangkat AI_EDGE"]')
+      const edit = wrapper.get('[data-testid="edit-edge-recognition"]')
+      await picker.setValue(slowDevice.device_id)
+      expect(edit.attributes('disabled')).toBeDefined()
+      await picker.setValue(currentDevice.device_id)
+      expect(edit.attributes('disabled')).toBeDefined()
+      expect(wrapper.find('[aria-label="Pratinjau konfigurasi AI_EDGE"]').exists()).toBe(false)
+      resolveCurrent(currentConfig)
+      await flushPromises()
+      expect(edit.attributes('disabled')).toBeUndefined()
+      resolveSlow({ ...edgeRuntimeConfiguration, device_id: slowDevice.device_id, revision: 17 })
+      await flushPromises()
+      expect(wrapper.text()).toContain('Revisi 8')
+      expect(wrapper.text()).not.toContain('Revisi 17')
+
+      await edit.trigger('click')
+      await wrapper.get('#edge-recognition-form').trigger('submit')
+      await flushPromises()
+      expect(api.saveEdgeDeviceConfiguration).toHaveBeenCalledOnce()
+      expect(api.saveEdgeDeviceConfiguration).toHaveBeenCalledWith(
+        currentDevice.device_id,
+        expect.objectContaining({ sample_every_n_frames: 8 }),
+      )
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not save defaults for an unreadable PC and supports an explicit Core-only save', async () => {
+    const unavailable = { ...edgeDevice, device_id: 'pc-unavailable', name: 'PC Belum Terbaca' }
+    api.listDevices.mockResolvedValue({
+      items: [edgeDevice, unavailable],
+      pagination: { total: 2, limit: 100, offset: 0 },
+    })
+    api.getDeviceRuntimeConfiguration
+      .mockResolvedValueOnce(edgeRuntimeConfiguration)
+      .mockRejectedValueOnce(new Error('PC configuration load failed'))
+    const wrapper = mountAiSetup()
+    await flushPromises()
+    try {
+      const picker = wrapper.get('select[aria-label="Pilih perangkat AI_EDGE"]')
+      await picker.setValue(unavailable.device_id)
+      await flushPromises()
+      expect(
+        wrapper.get('[data-testid="edit-edge-recognition"]').attributes('disabled'),
+      ).toBeDefined()
+
+      await wrapper.get('[data-testid="edit-capture-quality"]').trigger('click')
+      await wrapper.get('#capture-quality-form').trigger('submit')
+      await flushPromises()
+      expect(api.saveEnrollmentQualityConfiguration).not.toHaveBeenCalled()
+      expect(api.saveEdgeDeviceConfiguration).not.toHaveBeenCalled()
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Batal')
+        ?.trigger('click')
+
+      await picker.setValue('')
+      await wrapper.get('[data-testid="edit-capture-quality"]').trigger('click')
+      await wrapper.get('#capture-quality-form').trigger('submit')
+      await flushPromises()
+      expect(api.saveEnrollmentQualityConfiguration).toHaveBeenCalledOnce()
+      expect(api.saveEdgeDeviceConfiguration).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('Tidak ada PC AI_EDGE dipilih')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('does not publish a canceled recognition draft when saving camera quality', async () => {
+    const wrapper = mountAiSetup()
+    await flushPromises()
+    try {
+      await wrapper.get('[data-testid="edit-edge-recognition"]').trigger('click')
+      await wrapper.get('[data-testid="edge-default-preset"]').trigger('click')
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Batal')
+        ?.trigger('click')
+      await wrapper.get('[data-testid="edit-capture-quality"]').trigger('click')
+      await wrapper.get('#capture-quality-form input[type="number"]').setValue('82')
+      await wrapper.get('#capture-quality-form').trigger('submit')
+      await flushPromises()
+
+      expect(api.saveEnrollmentQualityConfiguration).toHaveBeenCalledOnce()
+      expect(api.saveEdgeDeviceConfiguration).toHaveBeenCalledWith(
+        edgeDevice.device_id,
+        expect.objectContaining({
+          min_face_pixels: 82,
+          min_top1_similarity: null,
+          min_top1_top2_margin: null,
+          calibration_reference: null,
+        }),
+      )
+      expect(wrapper.text()).not.toContain('Mode uji')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('does not present an unreported camera as disconnected from the server', async () => {
     api.getAiReadiness.mockResolvedValue({
       deployment_profile: 'AI_CENTRAL',

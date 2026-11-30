@@ -1,6 +1,8 @@
 param(
     [switch]$UseWorkingCopy,
-    [string]$BundlePath
+    [string]$BundlePath,
+    [ValidateRange(1, 60)]
+    [int]$CoreProbeTimeoutSeconds = 15
 )
 
 $ErrorActionPreference = 'Stop'
@@ -133,13 +135,19 @@ try {
         Authorization = "Bearer $token"
         'X-Device-ID' = $deviceId
     }
+    $probeTimeout = @{ TimeoutSec = $CoreProbeTimeoutSeconds }
+    # Windows PowerShell uses TimeoutSec. In newer PowerShell this alias
+    # only limits connecting, so also bound idle response reads.
+    if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('OperationTimeoutSeconds')) {
+        $probeTimeout.OperationTimeoutSeconds = $CoreProbeTimeoutSeconds
+    }
     try {
         $status = Invoke-RestMethod -Method Get `
             -Uri "$apiUrl/api/v1/devices/$deviceId/device-status" `
-            -Headers $headers
+            -Headers $headers @probeTimeout
     }
     catch {
-        throw 'API menolak kredensial atau tidak dapat dijangkau. Periksa URL/token atau rotasi token di UI.'
+        throw 'API menolak kredensial atau tidak dapat dijangkau. Periksa URL, jaringan, dan status token sebelum mencoba lagi.'
     }
     if ($status.device_id -ne $deviceId -or $status.deployment_profile -ne 'AI_EDGE') {
         throw 'Windows bootstrap mendukung profile AI_EDGE. Untuk STB_GATEWAY, gunakan bootstrap Linux di Armbian.'

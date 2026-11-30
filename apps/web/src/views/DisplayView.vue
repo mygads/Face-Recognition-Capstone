@@ -1,10 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CameraFrame from '../components/CameraFrame.vue'
-import { useFaceLandmarks } from '../composables/useFaceLandmarks'
 import { UiBadge, UiButton, UiInput } from '../components/ui'
 import { shortDisplayName } from '../utils/displayName'
-import { associateFaceRoles } from '../utils/faceLandmarks'
 import {
   agentHintUrl as buildAgentHintUrl,
   agentStreamUrl as buildAgentStreamUrl,
@@ -26,6 +24,7 @@ import {
   rotateKioskDisplaySession,
   rotatePublicDisplaySession,
   streamDisplayUpdates,
+  type KioskLiveSpotlight,
   type KioskLiveUpdate,
   type PublicDisplay,
   type PublicKioskOption,
@@ -97,20 +96,83 @@ const deviceId = ref(restoredSession?.deviceId ?? '')
 const pin = ref('')
 const display = ref<PublicDisplay | null>(null)
 const live = ref<KioskLiveUpdate | null>(null)
-const seenSpotlightIds = ref<Set<string>>(new Set())
+const spotlight = ref<KioskLiveSpotlight | null>(null)
+const SPOTLIGHT_WINDOW_MS = 4000
+let spotlightTimer: ReturnType<typeof setTimeout> | undefined
+let spotlightSessionId: string | null = null
+let latestSpotlightAt = Number.NEGATIVE_INFINITY
+
+function clearSpotlight(): void {
+  clearTimeout(spotlightTimer)
+  spotlightTimer = undefined
+  spotlight.value = null
+}
+
+function updateSpotlight(update: KioskLiveUpdate | null): void {
+  const sessionId = update?.session_id ?? null
+  if (sessionId !== spotlightSessionId) {
+    latestSpotlightAt = Number.NEGATIVE_INFINITY
+    spotlightSessionId = sessionId
+    clearSpotlight()
+  }
+  const candidate = update?.spotlight
+  if (
+    !sessionId ||
+    (update?.status !== 'active' && update?.status !== 'manual_override') ||
+    !candidate ||
+    (candidate.status !== 'present' && candidate.status !== 'late')
+  ) {
+    clearSpotlight()
+    return
+  }
+  const recorded = Date.parse(candidate.recorded_at ?? '')
+  const age = Date.parse(update.server_time) - recorded
+  if (!Number.isFinite(age) || age < 0) {
+    clearSpotlight()
+    return
+  }
+  // A repeated SSE/poll snapshot must not extend the same receipt, even
+  // after the timer expired. Keep only the newest timestamp for this session.
+  if (recorded <= latestSpotlightAt) return
+  latestSpotlightAt = recorded
+  clearSpotlight()
+  if (age >= SPOTLIGHT_WINDOW_MS) return
+  spotlight.value = candidate
+  spotlightTimer = setTimeout(clearSpotlight, SPOTLIGHT_WINDOW_MS - age)
+}
+
+watch(live, updateSpotlight, { flush: 'sync' })
 const displayToken = ref(restoredSession?.token ?? '')
 const displayRoot = ref<HTMLElement | null>(null)
 const error = ref<string | null>(null)
 const fullscreenError = ref<string | null>(null)
 const isLoadingLabs = ref(false)
+const isLoadingKiosks = ref(false)
+const labsError = ref(false)
+const kiosksError = ref(false)
+const loadedKioskLabId = ref('')
 const isLoadingDisplay = ref(false)
+const hasVerifiedSelection = computed(
+  () =>
+    !isLoadingLabs.value &&
+    !isLoadingKiosks.value &&
+    !labsError.value &&
+    !kiosksError.value &&
+    labs.value.some((lab) => lab.id === labId.value) &&
+    loadedKioskLabId.value === labId.value &&
+    (!deviceId.value || kiosks.value.some((kiosk) => kiosk.device_id === deviceId.value)),
+)
 const isRestoringDisplay = ref(Boolean(restoredSession))
+const isLoadingRestore = ref(false)
+const restoreUnavailable = ref(false)
 const isFullscreen = ref(false)
 const streamState = ref<'off' | 'sse' | 'polling'>('off')
 const cameraState = ref<'idle' | 'active' | 'unavailable' | 'insecure'>('idle')
 const localFrameSize = ref({ width: 1280, height: 720 })
 const agentStreamState = ref<'idle' | 'live' | 'failed'>('idle')
 let initializingDisplay = true
+let disposed = false
+let kioskOptionsVersion = 0
 // Upaya koneksi ulang stream MJPEG kios (cache-buster `retry=N` memaksa
 // <img> request ulang). 503 awal = buffer JPEG agent belum ada, bukan kamera
 // mati: tanpa retry, kios gagal permanen saat dibuka sebelum frame pertama.
@@ -150,8 +212,13 @@ const agentVideoVisible = computed(
     !agentDeviceMismatch.value &&
     !agentPairingUnverified.value,
 )
-function onAgentStreamLoad(): void {
+function onAgentStreamLoad(event: Event): void {
+  if (event.currentTarget !== agentImage.value || !agentVideoVisible.value) return
   agentStreamState.value = 'live'
+  if (showBrowserCamera.value) {
+    showBrowserCamera.value = false
+    stopLocalCamera()
+  }
   // Frame tersedia kembali: reset hitungan retry agar error berikutnya
   // mulai dari backoff awal, bukan dari jeda maksimum.
   agentStreamAttempt.value = 0
@@ -162,7 +229,7 @@ function onAgentStreamLoad(): void {
   }
 }
 const agentFaces = computed(() => {
-  if (!hintFresh.value || agentVideoStale.value) return []
+  if (!agentDetectionAvailable.value) return []
   return agentHint.value?.faces ?? []
 })
 const localVideo = ref<HTMLVideoElement | null>(null)
@@ -172,8 +239,13 @@ let transportGeneration = 0
 let streamReconnectTimer: ReturnType<typeof setTimeout> | undefined
 let streamHandshakeTimer: ReturnType<typeof setTimeout> | undefined
 let streamReconnectAttempts = 0
+let restoreRequest: AbortController | null = null
+let restoreRetryTimer: ReturnType<typeof setTimeout> | undefined
+let restoreExpiryTimer: ReturnType<typeof setTimeout> | undefined
+let restoreRetryAttempts = 0
 let rotationTimer: ReturnType<typeof setTimeout> | undefined
-let rotationRequest: symbol | null = null
+let rotationExpiryTimer: ReturnType<typeof setTimeout> | undefined
+let rotationRequest: AbortController | null = null
 let rotationExpiresAt = 0
 let rotationRetryAttempts = 0
 let eventSource: EventSource | null = null
@@ -182,9 +254,12 @@ const SNAPSHOT_POLL_MS = 5000
 const SSE_RECONNECT_BASE_MS = 5000
 const SSE_RECONNECT_MAX_MS = 60_000
 const SSE_HANDSHAKE_TIMEOUT_MS = 8000
+const RESTORE_RETRY_BASE_MS = 5000
+const RESTORE_RETRY_MAX_MS = 30_000
 const ROTATION_RETRY_BASE_MS = 5000
 const ROTATION_RETRY_MAX_MS = 60_000
 let localStream: MediaStream | null = null
+let localCameraGeneration = 0
 const ROTATE_AHEAD_SECONDS = 1800
 const schoolLogoUrl = '/logo-sekolah.png'
 
@@ -227,12 +302,8 @@ type AgentHintFace = {
   y: number
   width: number
   height: number
-  landmarks?: number[][] | null
   acceptable?: boolean | null
   role?: 'primary' | 'background' | 'ambiguous' | null
-  is_primary?: boolean
-  quality_score?: number | null
-  reason_codes?: string[] | null
   [key: string]: unknown
 }
 
@@ -241,6 +312,7 @@ interface AgentHint {
   session_active: boolean
   camera_open: boolean
   frame_fresh?: boolean
+  observation_fresh?: boolean
   recognition_state: string | null
   recognition_reason_code: string | null
   face_present: boolean
@@ -270,30 +342,51 @@ const agentPairingUnverified = computed(() => {
   const hinted = agentHint.value?.device_id
   return typeof hinted !== 'string' || !hinted
 })
-const kioskMesh = useFaceLandmarks(
-  agentImage,
-  computed(() => agentVideoVisible.value && !agentVideoStale.value),
-)
-const kioskFaces = computed(() => {
-  if (!kioskMesh.faces.value.length) return agentFaces.value
-  return associateFaceRoles(kioskMesh.faces.value, agentFaces.value)
-})
-const kioskMeshSize = computed(() => kioskMesh.frameSize.value)
+// Kiosk uses the camera agent's existing signal only. Dense browser
+// inference belongs to the authenticated Preview and Enrollment views.
 const kioskFrameSize = computed(() =>
   showBrowserCamera.value && localFrameSize.value.width > 0 && localFrameSize.value.height > 0
     ? localFrameSize.value
-    : kioskMeshSize.value.width > 0 && kioskMeshSize.value.height > 0
-      ? kioskMeshSize.value
-      : agentFrameSize.value,
+    : agentFrameSize.value,
 )
-const agentFaceCount = computed(
-  () => (hintFresh.value && !agentVideoStale.value ? agentHint.value?.face_count : 0) ?? 0,
+const agentDetectionAvailable = computed(
+  () =>
+    Boolean(live.value?.session_id) &&
+    agentHint.value?.session_active === true &&
+    agentHint.value?.observation_fresh !== false &&
+    hintFresh.value &&
+    agentVideoVisible.value &&
+    !agentVideoStale.value,
 )
-// The agent only publishes face counts while a session is active. Keep the
-// kiosk's visible face indicator useful before that by using the same local
-// dense mesh that draws the overlay. A detected face is not an identity match.
-const kioskFaceCount = computed(() => Math.max(agentFaceCount.value, kioskMesh.faces.value.length))
-const agentLargestOk = computed(() => agentFaces.value.some((face) => face.acceptable === true))
+const kioskFaceCount = computed(() =>
+  agentDetectionAvailable.value
+    ? Math.max(agentHint.value?.face_count ?? 0, agentFaces.value.length)
+    : 0,
+)
+const kioskFaceLabel = computed(() => {
+  if (!live.value?.session_id) return 'Menunggu sesi'
+  if (!agentDetectionAvailable.value) return 'Status wajah belum tersedia'
+  if (kioskFaceCount.value > 1) return `${kioskFaceCount.value} wajah`
+  return kioskFaceCount.value === 1 ? '1 wajah' : 'Belum ada wajah'
+})
+const kioskFaces = computed(() => {
+  const face = agentFaces.value[0]
+  if (
+    !face ||
+    kioskFaceCount.value !== 1 ||
+    face.role === 'ambiguous' ||
+    face.role === 'background' ||
+    ![face.x, face.y, face.width, face.height].every(Number.isFinite) ||
+    face.width <= 0 ||
+    face.height <= 0
+  ) {
+    return []
+  }
+  // Only a coarse box; never render dense or sparse biometric landmarks.
+  const { x, y, width, height, acceptable } = face
+  return [{ x, y, width, height, acceptable }]
+})
+const agentLargestOk = computed(() => kioskFaces.value.some((face) => face.acceptable === true))
 const ambiguousFaceSelection = computed(() =>
   agentFaces.value.some((face) => face.role === 'ambiguous'),
 )
@@ -333,6 +426,8 @@ async function pollAgentHint(): Promise<void> {
       session_active: data.session_active === true,
       camera_open: data.camera_open === true,
       frame_fresh: typeof data.frame_fresh === 'boolean' ? data.frame_fresh : undefined,
+      observation_fresh:
+        typeof data.observation_fresh === 'boolean' ? data.observation_fresh : undefined,
       recognition_state: typeof data.recognition_state === 'string' ? data.recognition_state : null,
       recognition_reason_code:
         typeof data.recognition_reason_code === 'string' ? data.recognition_reason_code : null,
@@ -405,60 +500,162 @@ function expireDisplaySession(): void {
     'Sesi layar perlu diaktifkan kembali. Minta petugas memasukkan PIN untuk melanjutkan.'
 }
 
-async function loadLabs(): Promise<void> {
+async function loadLabs(preserveSelection = false): Promise<void> {
+  if (isLoadingLabs.value || disposed) return
   isLoadingLabs.value = true
+  labsError.value = false
   try {
-    labs.value = await listPublicLaboratories()
-    if (!labId.value && labs.value.length) labId.value = labs.value[0].id
-  } catch (err) {
-    error.value = formatError(err)
+    const result = await listPublicLaboratories()
+    if (disposed) return
+    labs.value = result
+    if (!preserveSelection && !result.some((lab) => lab.id === labId.value)) {
+      labId.value = result[0]?.id ?? ''
+    }
+  } catch {
+    if (!disposed) labsError.value = true
   } finally {
-    isLoadingLabs.value = false
+    if (!disposed) isLoadingLabs.value = false
   }
 }
 
 async function loadKiosks(preserveSelection = false): Promise<void> {
-  const preferredDeviceId = deviceId.value
+  const lab = labId.value
+  const version = ++kioskOptionsVersion
+  const isCurrent = () => !disposed && version === kioskOptionsVersion && labId.value === lab
   kiosks.value = []
-  if (!labId.value) {
-    deviceId.value = ''
+  kiosksError.value = false
+  loadedKioskLabId.value = ''
+  isLoadingKiosks.value = Boolean(lab)
+  if (!lab) {
+    if (!preserveSelection) deviceId.value = ''
     return
   }
   try {
-    kiosks.value = await listPublicKioskScreens(labId.value)
-    if (preserveSelection) {
-      deviceId.value = preferredDeviceId
-    } else {
-      deviceId.value = kiosks.value.length === 1 ? kiosks.value[0].device_id : ''
-    }
+    const result = await listPublicKioskScreens(lab)
+    if (!isCurrent()) return
+    kiosks.value = result
+    loadedKioskLabId.value = lab
+    if (!preserveSelection) deviceId.value = result.length === 1 ? result[0].device_id : ''
   } catch {
-    kiosks.value = []
+    if (!isCurrent()) return
+    kiosksError.value = true
     if (!preserveSelection) deviceId.value = ''
+  } finally {
+    if (isCurrent()) isLoadingKiosks.value = false
+  }
+}
+
+async function retryLabs(): Promise<void> {
+  if (isLoadingLabs.value || disposed) return
+  const previous = labId.value
+  await loadLabs()
+  // A changed lab is handled by the watcher below. A successful retry
+  // for the same lab must still verify its screen list.
+  if (!disposed && !labsError.value && previous === labId.value && labId.value) {
+    await loadKiosks()
   }
 }
 
 async function initializeDisplay(): Promise<void> {
   loadKioskStreamToken()
-  await loadLabs()
-  await loadKiosks(Boolean(restoredSession))
+  await loadLabs(Boolean(restoredSession))
+  if (disposed) return
+  if (!labsError.value || restoredSession) await loadKiosks(Boolean(restoredSession))
+  if (disposed) return
   initializingDisplay = false
 
-  if (!restoredSession) {
-    isRestoringDisplay.value = false
+  if (!restoredSession) return
+  const remaining = restoredSession.expiresAt - Date.now()
+  if (remaining <= 0) {
+    expireDisplaySession()
     return
   }
-  await loadDisplay()
-  if (display.value) {
-    connectStream()
-    scheduleRotation(Math.ceil((restoredSession.expiresAt - Date.now()) / 1000))
-  }
+  restoreExpiryTimer = setTimeout(expireDisplaySession, remaining)
+  await restoreSnapshot()
+}
+
+function clearRestoreRetry(): void {
+  if (restoreRetryTimer !== undefined) clearTimeout(restoreRetryTimer)
+  restoreRetryTimer = undefined
+}
+
+function stopSnapshotRestore(): void {
+  const controller = restoreRequest
+  restoreRequest = null
+  controller?.abort()
+  clearRestoreRetry()
+  if (restoreExpiryTimer !== undefined) clearTimeout(restoreExpiryTimer)
+  restoreExpiryTimer = undefined
   isRestoringDisplay.value = false
+  isLoadingRestore.value = false
+  restoreUnavailable.value = false
+}
+
+async function restoreSnapshot(): Promise<void> {
+  const session = restoredSession
+  if (!session || !isRestoringDisplay.value || isLoadingRestore.value || disposed) return
+  if (
+    displayToken.value !== session.token ||
+    deviceId.value !== session.deviceId ||
+    labId.value !== session.laboratoryId
+  ) {
+    return
+  }
+  clearRestoreRetry()
+  if (Date.now() >= session.expiresAt) {
+    expireDisplaySession()
+    return
+  }
+  const controller = new AbortController()
+  restoreRequest = controller
+  const isCurrent = () =>
+    restoreRequest === controller &&
+    !disposed &&
+    isRestoringDisplay.value &&
+    displayToken.value === session.token &&
+    deviceId.value === session.deviceId &&
+    labId.value === session.laboratoryId
+  isLoadingRestore.value = true
+  try {
+    // A reconnect only reads the display identified by the saved token;
+    // it never opens a new session or requests the original PIN.
+    const snapshot = session.deviceId
+      ? await getKioskDisplay(session.token, true, controller.signal)
+      : await getPublicDisplay(session.token, true, controller.signal)
+    if (!isCurrent()) return
+    const remaining = session.expiresAt - Date.now()
+    if (remaining <= 0) {
+      expireDisplaySession()
+      return
+    }
+    restoreRequest = null
+    stopSnapshotRestore()
+    applyPollSnapshot(snapshot)
+    error.value = null
+    connectStream()
+    scheduleRotation(remaining / 1000)
+  } catch (err) {
+    if (!isCurrent()) return
+    if (isDisplayAuthError(err) || Date.now() >= session.expiresAt) {
+      expireDisplaySession()
+      return
+    }
+    restoreUnavailable.value = true
+    const delay = boundedDelay(RESTORE_RETRY_BASE_MS, RESTORE_RETRY_MAX_MS, restoreRetryAttempts++)
+    restoreRetryTimer = setTimeout(() => void restoreSnapshot(), delay)
+  } finally {
+    if (restoreRequest === controller) {
+      restoreRequest = null
+      isLoadingRestore.value = false
+    }
+  }
 }
 
 function toLive(snapshot: PublicDisplay): KioskLiveUpdate {
   const rows = snapshot.students ?? []
-  const present = rows.filter((r) => r.status === 'present').length
-  const late = rows.filter((r) => r.status === 'late').length
+  const present = snapshot.present_count ?? rows.filter((r) => r.status === 'present').length
+  const late = snapshot.late_count ?? rows.filter((r) => r.status === 'late').length
+  const total = snapshot.total_roster ?? rows.length
   const latest = [...rows]
     .filter((r) => (r.status === 'present' || r.status === 'late') && r.recorded_at)
     .sort((a, b) => String(b.recorded_at).localeCompare(String(a.recorded_at)))[0]
@@ -470,10 +667,10 @@ function toLive(snapshot: PublicDisplay): KioskLiveUpdate {
     class_name: snapshot.class_name ?? null,
     status: snapshot.status ?? null,
     opened_at: snapshot.opened_at ?? null,
-    present_count: snapshot.present_count ?? present,
-    late_count: snapshot.late_count ?? late,
-    waiting_count: Math.max((snapshot.total_roster ?? rows.length) - present - late, 0),
-    total_roster: snapshot.total_roster ?? rows.length,
+    present_count: present,
+    late_count: late,
+    waiting_count: Math.max(total - present - late, 0),
+    total_roster: total,
     spotlight: latest
       ? {
           full_name: latest.full_name,
@@ -493,21 +690,21 @@ function applyPollSnapshot(snapshot: PublicDisplay): void {
   live.value = toLive(snapshot)
 }
 
-async function loadDisplay(silent = false): Promise<void> {
+async function pollDisplaySnapshot(): Promise<void> {
   const token = displayToken.value
   const device = deviceId.value
   const lab = labId.value
   const generation = transportGeneration
-  if (!token || (silent && activePoll !== null)) return
-  const poll = silent ? Symbol() : null
-  if (poll !== null) activePoll = poll
+  if (!token || activePoll !== null) return
+  const poll = Symbol()
+  activePoll = poll
   const isCurrent = () =>
     generation === transportGeneration &&
     token === displayToken.value &&
     device === deviceId.value &&
     lab === labId.value &&
-    (!silent || (streamState.value === 'polling' && activePoll === poll))
-  if (!silent) isLoadingDisplay.value = true
+    streamState.value === 'polling' &&
+    activePoll === poll
   try {
     const snapshot = device ? await getKioskDisplay(token) : await getPublicDisplay(token)
     if (!isCurrent()) return
@@ -515,11 +712,9 @@ async function loadDisplay(silent = false): Promise<void> {
     error.value = null
   } catch (err) {
     if (!isCurrent()) return
-    if (!silent) error.value = formatError(err)
     if (isDisplayAuthError(err)) expireDisplaySession()
   } finally {
-    if (poll !== null && activePoll === poll) activePoll = null
-    if (!silent) isLoadingDisplay.value = false
+    if (activePoll === poll) activePoll = null
   }
 }
 
@@ -590,7 +785,7 @@ function startPolling(): void {
   if (streamState.value !== 'polling' || pollTimer === undefined) {
     disconnectStream()
     streamState.value = 'polling'
-    pollTimer = setInterval(() => void loadDisplay(true), SNAPSHOT_POLL_MS)
+    pollTimer = setInterval(() => void pollDisplaySnapshot(), SNAPSHOT_POLL_MS)
     startHintPolling()
   }
   scheduleSseReconnect()
@@ -606,21 +801,6 @@ function applySnapshotEvent(raw: string): boolean {
       (update.session_id !== null && typeof update.session_id !== 'string')
     ) {
       return false
-    }
-    const prevSession = live.value?.session_id ?? null
-    const prevEvent = live.value?.spotlight?.recognition_event_id ?? null
-    if (prevSession !== null && update.session_id !== null && update.session_id !== prevSession) {
-      seenSpotlightIds.value.clear()
-    }
-    const incomingEvent = update.spotlight?.recognition_event_id ?? null
-    if (incomingEvent !== null) {
-      if (seenSpotlightIds.value.has(incomingEvent) && incomingEvent === prevEvent) {
-        // Duplikat SSE (mis. reconnect mengirim sorotan lama yang sama):
-        // pertahankan agregat terbaru tetapi jangan anggap sebagai scan baru.
-        // Kesegaran tetap dihitung dari recorded_at, bukan waktu tiba.
-        void 0
-      }
-      seenSpotlightIds.value.add(incomingEvent)
     }
     live.value = update
     // session_id bisa tiba lewat push pertama; segarkan hint generik.
@@ -685,17 +865,16 @@ function connectAuthenticatedStream(reconnecting: boolean): void {
   if (!reconnecting) {
     streamState.value = 'sse'
     startHintPolling()
-  } else {
-    // Keep authenticated polling until the first valid SSE snapshot, and
-    // abandon a hanging retry without spawning a second active stream.
-    streamHandshakeTimer = setTimeout(() => {
-      if (!isCurrent()) return
-      fetchAbort = null
-      streamHandshakeTimer = undefined
-      controller.abort()
-      scheduleSseReconnect()
-    }, SSE_HANDSHAKE_TIMEOUT_MS)
   }
+  // Both the first connection and subsequent retries can hang without
+  // delivering a snapshot. While retrying, keep the existing polling active.
+  streamHandshakeTimer = setTimeout(() => {
+    if (!isCurrent()) return
+    fetchAbort = null
+    streamHandshakeTimer = undefined
+    controller.abort()
+    startPolling()
+  }, SSE_HANDSHAKE_TIMEOUT_MS)
   void streamDisplayUpdates(path, token, controller.signal, (event, data, done) => {
     if (!isCurrent()) return
     if (event === 'error' && data.includes('display_token_invalid')) {
@@ -768,7 +947,7 @@ async function rotateToken(): Promise<void> {
   const device = deviceId.value
   const lab = labId.value
   if (!token || rotationRequest !== null) return
-  const request = Symbol()
+  const request = new AbortController()
   rotationRequest = request
   const isCurrent = () =>
     rotationRequest === request &&
@@ -777,9 +956,13 @@ async function rotateToken(): Promise<void> {
     lab === labId.value
   try {
     const rotated = device
-      ? await rotateKioskDisplaySession(token)
-      : await rotatePublicDisplaySession(token)
+      ? await rotateKioskDisplaySession(token, request.signal)
+      : await rotatePublicDisplaySession(token, request.signal)
     if (!isCurrent()) return
+    if (Date.now() >= rotationExpiresAt) {
+      expireDisplaySession()
+      return
+    }
     displayToken.value = rotated.display_token
     persistDisplaySession(rotated.display_token, rotated.expires_in_seconds)
     applyPollSnapshot(rotated.snapshot)
@@ -805,10 +988,18 @@ async function rotateToken(): Promise<void> {
 
 function scheduleRotation(expiresInSeconds: number | undefined): void {
   clearRotation()
+  clearTimeout(rotationExpiryTimer)
+  rotationExpiryTimer = undefined
+  rotationExpiresAt = 0
   rotationRetryAttempts = 0
-  if (!expiresInSeconds || expiresInSeconds <= 0) return
+  if (!expiresInSeconds || !Number.isFinite(expiresInSeconds) || expiresInSeconds <= 0) return
+  const token = displayToken.value
   const lifetimeMs = expiresInSeconds * 1000
   rotationExpiresAt = Date.now() + lifetimeMs
+  // Expiry must not depend on waiting for a stalled rotation response.
+  rotationExpiryTimer = setTimeout(() => {
+    if (token === displayToken.value) expireDisplaySession()
+  }, lifetimeMs)
   const delayMs =
     expiresInSeconds > ROTATE_AHEAD_SECONDS
       ? Math.max((expiresInSeconds - ROTATE_AHEAD_SECONDS) * 1000, 1000)
@@ -817,8 +1008,12 @@ function scheduleRotation(expiresInSeconds: number | undefined): void {
 }
 
 function stopLive(): void {
+  stopSnapshotRestore()
   disconnectStream()
   clearRotation()
+  clearTimeout(rotationExpiryTimer)
+  rotationExpiryTimer = undefined
+  rotationRequest?.abort()
   rotationRequest = null
   rotationExpiresAt = 0
   rotationRetryAttempts = 0
@@ -833,6 +1028,7 @@ function stopLive(): void {
 }
 
 async function startLocalCamera(): Promise<void> {
+  const generation = ++localCameraGeneration
   cameraState.value = 'idle'
   if (typeof window === 'undefined' || !window.isSecureContext) {
     cameraState.value = 'insecure'
@@ -848,9 +1044,14 @@ async function startLocalCamera(): Promise<void> {
       video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
       audio: false,
     })
+    if (generation !== localCameraGeneration || !showBrowserCamera.value) {
+      stream.getTracks().forEach((track) => track.stop())
+      return
+    }
     localStream = stream
     await attachLocalStream(stream)
   } catch {
+    if (generation !== localCameraGeneration) return
     stopLocalCameraTracks()
     cameraState.value = 'unavailable'
   }
@@ -861,7 +1062,7 @@ async function attachLocalStream(stream: MediaStream): Promise<void> {
   // baru pasang srcObject. Tanpa ini stream menguap dan preview hitam.
   cameraState.value = 'active'
   await nextTick()
-  if (localVideo.value) {
+  if (localVideo.value && localStream === stream) {
     localVideo.value.srcObject = stream
     const updateFrameSize = (): void => {
       const video = localVideo.value
@@ -885,6 +1086,7 @@ function stopLocalCameraTracks(): void {
 }
 
 function stopLocalCamera(): void {
+  localCameraGeneration += 1
   stopLocalCameraTracks()
   cameraState.value = 'idle'
 }
@@ -895,16 +1097,25 @@ function enableBrowserFallback(): void {
 }
 
 async function submit(): Promise<void> {
-  if (!labId.value || !pin.value) return
+  if (isLoadingDisplay.value || !hasVerifiedSelection.value || !pin.value || disposed) return
+  const lab = labId.value
+  const device = deviceId.value
+  const generation = transportGeneration
+  const isCurrent = () =>
+    !disposed &&
+    lab === labId.value &&
+    device === deviceId.value &&
+    generation === transportGeneration
   // Request fullscreen during the activation click. Browsers require a direct
   // user gesture and will reject an attempt made after the PIN request awaits.
   requestKioskFullscreen()
   isLoadingDisplay.value = true
   error.value = null
   try {
-    const opened = deviceId.value
-      ? await openKioskDisplaySession(deviceId.value, pin.value)
-      : await openPublicDisplaySession(labId.value, pin.value)
+    const opened = device
+      ? await openKioskDisplaySession(device, pin.value)
+      : await openPublicDisplaySession(lab, pin.value)
+    if (!isCurrent()) return
     displayToken.value = opened.display_token
     clearPersistedDisplaySession()
     persistDisplaySession(opened.display_token, opened.expires_in_seconds)
@@ -919,9 +1130,9 @@ async function submit(): Promise<void> {
     agentStreamState.value = 'idle'
     showBrowserCamera.value = false
   } catch (err) {
-    error.value = formatError(err)
+    if (isCurrent()) error.value = formatError(err)
   } finally {
-    isLoadingDisplay.value = false
+    if (!disposed) isLoadingDisplay.value = false
   }
 }
 
@@ -1053,16 +1264,16 @@ const sessionStatsLabel = computed(() => {
   ].join(' · ')
 })
 
-const spotlight = computed(() => live.value?.spotlight ?? null)
 const kioskResultTitle = computed(() => {
   if (ambiguousFaceSelection.value) return 'Satu siswa di depan kamera'
   if (live.value?.status === 'scheduled') {
-    return kioskFaceCount.value > 0 ? 'Wajah terdeteksi' : 'Menunggu petugas membuka sesi'
+    return 'Menunggu petugas membuka sesi'
   }
   if (!live.value?.session_id) {
-    return kioskFaceCount.value > 0 ? 'Wajah terdeteksi' : 'Kamera siap menunggu sesi'
+    return 'Kamera siap menunggu sesi'
   }
   if (agentVideoStale.value) return 'Menunggu frame kamera'
+  if (!hintFresh.value || !agentHint.value) return 'Menunggu siswa'
   if (agentHint.value?.recognition_state === 'waiting_for_calibration') {
     return 'Pengenalan belum siap'
   }
@@ -1084,17 +1295,13 @@ const kioskRecognitionMessage = computed(() => {
     return 'Ada beberapa wajah yang sama-sama dekat. Silakan bergantian agar hanya satu siswa berada di depan kamera.'
   }
   if (hasForegroundAndBackground.value) {
-    return 'Wajah yang dipindai sedang diproses. Wajah lain di belakang hanya ditandai.'
+    return 'Ada wajah lain di belakang. Silakan berdiri satu per satu di depan kamera.'
   }
   if (live.value?.status === 'scheduled') {
-    return kioskFaceCount.value > 0
-      ? 'Pemeriksaan identitas dimulai setelah guru atau laboran membuka sesi.'
-      : 'Jadwal tersedia. Guru atau laboran perlu membuka sesi sebelum presensi dimulai.'
+    return 'Jadwal tersedia. Guru atau laboran perlu membuka sesi sebelum presensi dimulai.'
   }
   if (!live.value?.session_id) {
-    return kioskFaceCount.value > 0
-      ? 'Wajah terdeteksi. Pengenalan baru dimulai setelah sesi dibuka.'
-      : 'Menunggu guru atau laboran membuka sesi presensi.'
+    return 'Menunggu guru atau laboran membuka sesi presensi.'
   }
   if (agentDeviceMismatch.value) {
     return 'Layar ini terhubung ke kamera yang salah. Hubungi petugas laboratorium.'
@@ -1107,6 +1314,9 @@ const kioskRecognitionMessage = computed(() => {
   }
   if (agentVideoStale.value) {
     return 'Menunggu frame kamera baru. Hubungi petugas jika gambar tidak kembali.'
+  }
+  if (!hintFresh.value || !agentHint.value) {
+    return 'Menunggu status AI dari agent kamera. Nama hanya tampil setelah hasil presensi dikonfirmasi.'
   }
   if (agentHint.value?.recognition_state === 'waiting_for_calibration') {
     return 'Pengenalan wajah belum siap. Hubungi petugas untuk menyelesaikan kalibrasi.'
@@ -1132,9 +1342,6 @@ const kioskRecognitionMessage = computed(() => {
   if (agentHint.value && !agentHint.value.session_active) {
     return 'Daftar siswa sesi ini belum tersedia di kamera. Minta petugas memeriksa sesi, kelas, dan lab.'
   }
-  if (!hintFresh.value || !agentHint.value) {
-    return 'Menunggu status AI dari agent kamera. Nama hanya tampil setelah hasil presensi dikonfirmasi.'
-  }
   if (agentHint.value.attendance_result === 'pending') {
     return 'Nama dan status akan tampil setelah presensi dikonfirmasi.'
   }
@@ -1144,21 +1351,12 @@ const kioskRecognitionMessage = computed(() => {
   return 'Sesi aktif. Berdiri satu orang di depan kamera; nama akan tampil setelah presensi dikonfirmasi.'
 })
 
-const spotlightFresh = computed(() => {
-  void now.value
-  const recorded = spotlight.value?.recorded_at
-  if (!recorded) return false
-  const ts = new Date(recorded).getTime()
-  if (Number.isNaN(ts)) return false
-  return Date.now() - ts < 4000
-})
-
 // Tampilkan progres hanya ketika pipeline benar-benar sedang memeriksa frame
 // atau menunggu konfirmasi API. Deteksi wajah saja tidak berarti verifikasi
 // sedang berlangsung (mis. saat menunggu kalibrasi).
 const showVerifying = computed(() => {
   if (!live.value?.session_id || streamState.value === 'off') return false
-  if (spotlightFresh.value) return false
+  if (spotlight.value) return false
   if (!hintFresh.value || agentVideoStale.value) return false
   const hint = agentHint.value
   if (!hint || !hint.session_active) return false
@@ -1187,16 +1385,19 @@ function resetSession(): void {
   displayToken.value = ''
   display.value = null
   live.value = null
-  seenSpotlightIds.value.clear()
 }
 
 watch(labId, () => {
   if (initializingDisplay) return
   resetSession()
+  pin.value = ''
+  deviceId.value = ''
   void loadKiosks()
 })
 watch(deviceId, () => {
-  if (!initializingDisplay) resetSession()
+  if (initializingDisplay) return
+  resetSession()
+  pin.value = ''
 })
 
 onMounted(() => {
@@ -1207,7 +1408,10 @@ onMounted(() => {
   }, 1000)
 })
 onBeforeUnmount(() => {
+  disposed = true
+  kioskOptionsVersion += 1
   document.removeEventListener('fullscreenchange', syncFullscreenState)
+  clearSpotlight()
   stopLive()
   clearRotation()
   stopLocalCamera()
@@ -1237,8 +1441,25 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <main v-if="isRestoringDisplay" class="kiosk__restore" role="status">
-      Memulihkan sesi kiosk…
+    <main v-if="isRestoringDisplay" class="kiosk__restore">
+      <div>
+        <p v-if="!restoreUnavailable" role="status">Memulihkan sesi kiosk…</p>
+        <template v-else>
+          <p role="alert">Koneksi layar belum pulih. Sesi tersimpan, tidak perlu memasukkan PIN.</p>
+          <UiButton
+            variant="secondary"
+            type="button"
+            data-testid="retry-display-restore"
+            :aria-disabled="isLoadingRestore ? 'true' : undefined"
+            @click="restoreSnapshot"
+          >
+            Coba sambungkan lagi
+          </UiButton>
+          <p role="status">
+            {{ isLoadingRestore ? 'Menyambungkan ulang…' : 'Layar juga mencoba ulang otomatis.' }}
+          </p>
+        </template>
+      </div>
     </main>
 
     <main v-else-if="!display" class="kiosk__activate-wrap">
@@ -1261,7 +1482,7 @@ onBeforeUnmount(() => {
       <div class="kiosk__activate-card" data-testid="display-activate-card">
         <h2>Aktivasi petugas</h2>
         <form @submit.prevent="submit">
-          <fieldset class="kiosk__field">
+          <fieldset class="kiosk__field" :disabled="isLoadingDisplay">
             <legend>Laboratorium Penempatan <span aria-hidden="true">*</span></legend>
             <div class="kiosk__radios" data-testid="display-lab-select">
               <label
@@ -1278,14 +1499,42 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <p v-if="isLoadingLabs" class="kiosk__muted" role="status">Memuat laboratorium…</p>
-            <p v-else-if="!labs.length && !error" class="kiosk__muted" role="status">
+            <div v-else-if="labsError">
+              <p class="kiosk__error" role="alert">Daftar laboratorium belum dapat dimuat.</p>
+              <UiButton
+                variant="secondary"
+                type="button"
+                data-testid="retry-display-labs"
+                @click="retryLabs"
+              >
+                Coba lagi muat laboratorium
+              </UiButton>
+            </div>
+            <p v-else-if="!labs.length" class="kiosk__muted" role="status">
               Belum ada laboratorium yang tersedia. Minta admin menambahkan laboratorium sebelum
               mengaktifkan layar ini.
             </p>
           </fieldset>
-          <fieldset class="kiosk__field">
+          <fieldset class="kiosk__field" :disabled="isLoadingDisplay">
             <legend>Kamera yang Diizinkan <span aria-hidden="true">*</span></legend>
-            <div class="kiosk__radios">
+            <p v-if="isLoadingKiosks" class="kiosk__muted" role="status">Memuat layar kiosk…</p>
+            <div v-else-if="kiosksError && !labsError">
+              <p class="kiosk__error" role="alert">
+                Daftar layar belum dapat dimuat. Jangan memakai PIN lab sebagai pengganti.
+              </p>
+              <UiButton
+                variant="secondary"
+                type="button"
+                data-testid="retry-display-kiosks"
+                @click="loadKiosks()"
+              >
+                Coba lagi muat layar
+              </UiButton>
+            </div>
+            <div
+              v-else-if="labId && loadedKioskLabId === labId && !labsError"
+              class="kiosk__radios"
+            >
               <label class="kiosk__radio" :class="{ 'kiosk__radio--active': deviceId === '' }">
                 <input v-model="deviceId" type="radio" value="" name="kiosk-cam" />
                 <span><strong>Otomatis</strong><small>Sesi lab · kamera default</small></span>
@@ -1303,16 +1552,21 @@ onBeforeUnmount(() => {
                 >
               </label>
             </div>
-            <p v-if="deviceId" class="kiosk__muted" role="note">
+            <p v-if="hasVerifiedSelection && deviceId" class="kiosk__muted" role="note">
               Gunakan PIN kiosk layar ini, bukan PIN lab.
+            </p>
+            <p v-else-if="hasVerifiedSelection && !kiosks.length" class="kiosk__muted" role="note">
+              Tidak ada layar kiosk terdaftar. Otomatis memakai PIN laboratorium.
             </p>
           </fieldset>
           <label class="kiosk__field kiosk__pin">
             <span>PIN Petugas <span aria-hidden="true">*</span></span>
             <small class="kiosk__muted">{{
-              deviceId
-                ? 'Gunakan PIN kiosk yang dipilih.'
-                : 'Gunakan PIN laboratorium yang dipilih.'
+              !hasVerifiedSelection
+                ? 'Tunggu sampai daftar layar tersedia.'
+                : deviceId
+                  ? 'Gunakan PIN kiosk yang dipilih.'
+                  : 'Gunakan PIN laboratorium yang dipilih.'
             }}</small>
             <UiInput
               v-model="pin"
@@ -1324,6 +1578,7 @@ onBeforeUnmount(() => {
               placeholder="••••••"
               autocomplete="one-time-code"
               data-testid="display-pin-input"
+              :disabled="isLoadingDisplay || !hasVerifiedSelection"
               required
             />
           </label>
@@ -1334,7 +1589,7 @@ onBeforeUnmount(() => {
           <UiButton
             variant="primary"
             type="submit"
-            :disabled="isLoadingDisplay || !labId"
+            :disabled="isLoadingDisplay || !hasVerifiedSelection"
             class="kiosk__cta"
           >
             {{ isLoadingDisplay ? 'Memuat…' : 'Mulai Layar Presensi' }}
@@ -1358,7 +1613,13 @@ onBeforeUnmount(() => {
           <span
             >Terminal ID: <strong>{{ terminalId }}</strong></span
           >
-          <span>Core API Handshake Terhubung</span>
+          <span>{{
+            isLoadingLabs || isLoadingKiosks
+              ? 'Memuat daftar aktivasi…'
+              : hasVerifiedSelection
+                ? 'Daftar aktivasi siap'
+                : 'Daftar aktivasi belum tersedia'
+          }}</span>
           <span>Keamanan Kiosk: Token Tanpa Akses Roster / Read-Only Biometrik</span>
         </footer>
       </div>
@@ -1395,10 +1656,11 @@ onBeforeUnmount(() => {
             }}
           </p>
           <CameraFrame
-            :faces="agentVideoVisible && !agentVideoStale ? kioskFaces : []"
+            :faces="kioskFaces"
+            box-only
             :image-width="kioskFrameSize.width"
             :image-height="kioskFrameSize.height"
-            label="Wajah yang dipindai"
+            label="Wajah terdeteksi"
           >
             <img
               v-if="agentVideoVisible"
@@ -1443,17 +1705,21 @@ onBeforeUnmount(() => {
             Memverifikasi identitas kamera lab sebelum menampilkan video. Pastikan agent di PC ini
             dikonfigurasi dengan device yang sama dengan layar kios.
           </p>
+          <p
+            v-if="!agentCameraDown && (agentPairingUnverified || agentStreamState === 'failed')"
+            class="kiosk__muted"
+            role="note"
+            data-testid="display-local-network-guidance"
+          >
+            Jika browser memblokir koneksi ke kamera lab, periksa izin Jaringan Lokal untuk situs
+            ini atau hubungi petugas. Jika perlu, minta guru atau petugas mencatat presensi secara
+            manual.
+          </p>
           <p class="kiosk__camera-meta">
             <UiBadge
               :tone="kioskFaceCount > 1 ? 'late' : kioskFaceCount === 1 ? 'present' : 'neutral'"
             >
-              {{
-                kioskFaceCount > 1
-                  ? `${kioskFaceCount} wajah`
-                  : kioskFaceCount === 1
-                    ? '1 wajah'
-                    : 'Belum ada wajah'
-              }}
+              {{ kioskFaceLabel }}
             </UiBadge>
             <span v-if="kioskFaceCount > 1" class="kiosk__muted">Satu siswa di depan kamera.</span>
             <span v-else-if="agentLargestOk" class="kiosk__muted"
@@ -1527,9 +1793,21 @@ onBeforeUnmount(() => {
           </p>
         </div>
         <div class="kiosk__result">
+          <p
+            class="visually-hidden"
+            role="status"
+            aria-atomic="true"
+            data-testid="display-live-status"
+          >
+            {{
+              spotlight
+                ? `Presensi dikonfirmasi. Status: ${spotlight.status === 'late' ? 'terlambat' : 'hadir'}.`
+                : kioskResultTitle
+            }}
+          </p>
           <div v-if="spotlight" class="kiosk__result-card" data-testid="display-spotlight">
             <p class="kiosk__eyebrow">
-              {{ spotlightFresh ? 'Hasil Dikonfirmasi' : 'Hasil terakhir' }} ·
+              Hasil Dikonfirmasi ·
               {{ formatRecordedTime(spotlight.recorded_at) }} WIB
             </p>
             <p class="kiosk__session-context" data-testid="display-session-details">
@@ -1574,16 +1852,17 @@ onBeforeUnmount(() => {
               </div>
             </dl>
             <p v-if="spotlight.status === 'late'" class="kiosk__muted">
-              Presensi tercatat dengan catatan keterlambatan melewati batas toleransi
-              {{ live?.grace_period_minutes ?? '-' }} menit.
+              {{
+                live?.grace_period_minutes == null
+                  ? 'Presensi tercatat dengan status terlambat.'
+                  : `Presensi tercatat melewati batas toleransi ${live.grace_period_minutes} menit.`
+              }}
             </p>
             <p v-else-if="spotlight.source === 'manual'" class="kiosk__muted">
               Dicatat manual oleh petugas pada roster praktikum.
             </p>
             <p v-else class="kiosk__muted">Kehadiran Anda tercatat pada roster praktikum.</p>
-            <p v-if="spotlightFresh" class="kiosk__countdown">
-              Layar kembali ke daftar menunggu otomatis.
-            </p>
+            <p class="kiosk__countdown">Layar kembali ke daftar menunggu otomatis.</p>
           </div>
           <div v-else class="kiosk__result-card kiosk__result-card--waiting">
             <p class="kiosk__eyebrow" data-testid="display-session-state">
@@ -1613,12 +1892,7 @@ onBeforeUnmount(() => {
             >
               Nama siswa hanya ditampilkan setelah presensi dikonfirmasi oleh Core API.
             </p>
-            <p
-              v-if="showVerifying"
-              class="kiosk__verifying"
-              role="status"
-              data-testid="display-verifying"
-            >
+            <p v-if="showVerifying" class="kiosk__verifying" data-testid="display-verifying">
               <span class="kiosk__dot kiosk__dot--live" aria-hidden="true" />
               Memverifikasi kehadiran - tahan posisi wajah…
             </p>
@@ -1731,6 +2005,7 @@ onBeforeUnmount(() => {
   padding: 24px;
   color: #c6d4d3;
   font-size: 1rem;
+  text-align: center;
 }
 .kiosk__activate-info h1 {
   margin: 8px 0;

@@ -5,9 +5,10 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, Query, status
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Integer, and_, case, cast, extract, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.dependencies import require_permissions
@@ -41,6 +42,10 @@ from presensi_api.db.models import (
 )
 from presensi_api.db.search import like_contains
 from presensi_api.db.session import get_db_session
+from presensi_api.display_notify import (
+    notify_display_changed,
+    pg_notify_display_changed,
+)
 
 router = APIRouter(prefix="/schedules", tags=["schedules"])
 _MEETING_SUBJECT = re.compile(r"^\s*Pertemuan\s+(\d+)\s*-\s*(.+?)\s*$", re.IGNORECASE)
@@ -247,10 +252,26 @@ def _check_conflict(
     ]
     if effective_through is not None:
         filters.append(PracticumSchedule.effective_from <= effective_through)
-    query = select(PracticumSchedule).where(*filters)
+    query = select(
+        PracticumSchedule.effective_from, PracticumSchedule.effective_through
+    ).where(*filters)
     if schedule_id is not None:
         query = query.where(PracticumSchedule.id != schedule_id)
-    if session.scalar(query.limit(1)) is not None:
+    for other_start, other_end in session.execute(query):
+        common_start = max(effective_from, other_start)
+        common_end = other_end
+        if effective_through is not None and (
+            common_end is None or effective_through < common_end
+        ):
+            common_end = effective_through
+        # Overlapping calendar ranges may share only dates on which neither
+        # weekly schedule meets. Find the first eligible weekday by offset.
+        days_until_meeting = (weekday - common_start.weekday()) % 7
+        if (
+            common_end is not None
+            and days_until_meeting > (common_end - common_start).days
+        ):
+            continue
         raise ApiProblem(
             409,
             "schedule_conflict",
@@ -334,6 +355,34 @@ def list_schedule_teachers(
     ]
 
 
+def _has_occurrence_in_date_window(
+    starts_on: date | None, ends_on: date | None
+) -> ColumnElement[bool]:
+    effective_start = PracticumSchedule.effective_from
+    effective_end = PracticumSchedule.effective_through
+    start = (
+        effective_start
+        if starts_on is None
+        else case((effective_start < starts_on, starts_on), else_=effective_start)
+    )
+    end = (
+        effective_end
+        if ends_on is None
+        else case(
+            (or_(effective_end.is_(None), effective_end > ends_on), ends_on),
+            else_=effective_end,
+        )
+    )
+    # SQL dow uses Sunday=0; schedules store Monday=0. Dates have no
+    # timezone, so the epoch delta is the calendar distance in 86400s days.
+    first_day = (cast(extract("dow", start), Integer) + 6) % 7
+    until_meeting = (cast(PracticumSchedule.weekday, Integer) - first_day + 7) % 7
+    return or_(
+        end.is_(None),
+        until_meeting * 86400 <= extract("epoch", end) - extract("epoch", start),
+    )
+
+
 @router.get(
     "",
     response_model=PageResponse[ScheduleResponse],
@@ -393,6 +442,8 @@ def list_schedules(
                 PracticumSchedule.effective_through >= starts_on,
             )
         )
+    if starts_on is not None or ends_on is not None:
+        filters.append(_has_occurrence_in_date_window(starts_on, ends_on))
     if is_active is not None:
         filters.append(PracticumSchedule.is_active.is_(is_active))
     if class_id is not None:
@@ -715,9 +766,17 @@ def update_schedule(
         effective_through=candidate["effective_through"],
         is_active=candidate["is_active"],
     )
+    previous_laboratory_id = schedule.laboratory_id
     for field, value in changes.items():
         setattr(schedule, field, value)
+    moved_labs: tuple[UUID, ...] = ()
+    if previous_laboratory_id != schedule.laboratory_id:
+        moved_labs = (previous_laboratory_id, schedule.laboratory_id)
+    for laboratory_id in moved_labs:
+        pg_notify_display_changed(session, laboratory_id)
     session.commit()
+    for laboratory_id in moved_labs:
+        notify_display_changed(laboratory_id)
     session.refresh(schedule)
     return _response(session, schedule)
 

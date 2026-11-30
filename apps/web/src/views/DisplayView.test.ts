@@ -35,13 +35,21 @@ const api = vi.hoisted(() => ({
   ),
 }))
 
-const landmarkMocks = vi.hoisted(() => ({
-  currentFaces: [] as unknown[],
-  listeners: [] as Array<(faces: unknown[]) => void>,
-}))
+const createVisualWorker = vi.hoisted(() => vi.fn())
+const MockApiError = vi.hoisted(
+  () =>
+    class ApiError extends Error {
+      constructor(
+        readonly status: number,
+        message: string,
+      ) {
+        super(message)
+      }
+    },
+)
 
 vi.mock('../api/client', () => ({
-  ApiError: class ApiError extends Error {},
+  ApiError: MockApiError,
   ...api,
 }))
 
@@ -49,24 +57,16 @@ vi.mock('../composables/useFaceLandmarks', async () => {
   const { ref } = await import('vue')
   return {
     useFaceLandmarks: () => {
-      const faces = ref(landmarkMocks.currentFaces)
-      landmarkMocks.listeners.push((value) => {
-        faces.value = value
-      })
-      return {
-        faces,
-        frameSize: ref({ width: 640, height: 480 }),
-        state: ref('ready'),
-        fps: ref(30),
-      }
+      createVisualWorker()
+      return { faces: ref([]), frameSize: ref({ width: 640, height: 480 }) }
     },
   }
 })
 
 afterEach(() => {
   window.sessionStorage.removeItem('presensi.display_session.v1')
-  landmarkMocks.currentFaces = []
-  landmarkMocks.listeners.length = 0
+  api.streamDisplayUpdates.mockReset()
+  api.getPublicDisplay.mockReset()
 })
 
 const snapshot = {
@@ -98,10 +98,306 @@ const snapshot = {
 }
 
 describe('DisplayView ala Stitch', () => {
-  it('menampilkan nama singkat tanpa NIS dan sorotan hasil terakhir', async () => {
+  it('membedakan gagal memuat lab dari daftar kosong dan menyediakan percobaan ulang', async () => {
+    vi.clearAllMocks()
+    api.listPublicLaboratories.mockRejectedValueOnce(new Error('Lab temporarily unavailable'))
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('Daftar laboratorium belum dapat dimuat')
+      expect(w.text()).not.toContain('Belum ada laboratorium yang tersedia')
+      expect(w.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+      await w.get('[data-testid="retry-display-labs"]').trigger('click')
+      await flushPromises()
+      expect(api.listPublicLaboratories).toHaveBeenCalledTimes(2)
+      expect(api.listPublicKioskScreens).toHaveBeenCalledExactlyOnceWith('lab-1')
+      expect(w.text()).toContain('Lab Kimia 1')
+      expect(w.text()).toContain('Tidak ada layar kiosk terdaftar')
+      expect(w.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('tidak mengganti PIN kiosk dengan PIN lab ketika daftar layar gagal dimuat', async () => {
+    vi.clearAllMocks()
+    api.listPublicKioskScreens
+      .mockRejectedValueOnce(new Error('Screens temporarily unavailable'))
+      .mockResolvedValueOnce([
+        { device_id: 'device-1', display_name: 'Kiosk Sintetis', camera_label: null },
+      ])
+    api.openKioskDisplaySession.mockResolvedValueOnce({ display_token: 'tok-kiosk', snapshot })
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('Daftar layar belum dapat dimuat')
+      expect(w.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+      expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
+      await w.get('[data-testid="retry-display-kiosks"]').trigger('click')
+      await flushPromises()
+      expect(api.listPublicKioskScreens.mock.calls).toEqual([['lab-1'], ['lab-1']])
+      expect(w.text()).toContain('Gunakan PIN kiosk layar ini')
+      expect(w.get<HTMLInputElement>('[data-testid="display-pin-input"]').element.value).toBe('')
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      expect(api.openKioskDisplaySession).toHaveBeenCalledExactlyOnceWith('device-1', '1234')
+      expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('tidak memakai daftar layar yang terlambat dari lab lama setelah ganti lab', async () => {
+    vi.clearAllMocks()
+    api.listPublicLaboratories.mockResolvedValueOnce([
+      { id: 'lab-1', code: 'LAB-1', name: 'Lab A' },
+      { id: 'lab-2', code: 'LAB-2', name: 'Lab B' },
+    ])
+    type Options = { device_id: string; display_name: string; camera_label: string | null }[]
+    let finishSecondLab!: (value: Options) => void
+    api.listPublicKioskScreens
+      .mockResolvedValueOnce([
+        { device_id: 'dev-a', display_name: 'Layar Lama Lab A', camera_label: null },
+      ])
+      .mockReturnValueOnce(new Promise((resolve) => (finishSecondLab = resolve)))
+      .mockResolvedValueOnce([
+        { device_id: 'dev-a-refresh', display_name: 'Layar Baru Lab A', camera_label: null },
+      ])
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      // Switch to Lab B, return to Lab A while its lookup is pending, then deliver B last.
+      await w.get('input[name="kiosk-lab"][value="lab-2"]').setValue(true)
+      await w.get('input[name="kiosk-lab"][value="lab-1"]').setValue(true)
+      await flushPromises()
+      expect(w.text()).toContain('Layar Baru Lab A')
+      finishSecondLab([
+        { device_id: 'late-b', display_name: 'Layar Terlambat', camera_label: null },
+      ])
+      await flushPromises()
+      expect(w.text()).toContain('Layar Baru Lab A')
+      expect(w.text()).not.toContain('Layar Terlambat')
+      expect(
+        w.get<HTMLInputElement>('input[name="kiosk-cam"][value="dev-a-refresh"]').element.checked,
+      ).toBe(true)
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('memulihkan kiosk yang sudah terpasang meski kedua daftar publik gagal dimuat', async () => {
+    vi.clearAllMocks()
+    const token = 'tok-restored-kiosk-fixture'
+    window.sessionStorage.setItem(
+      'presensi.display_session.v1',
+      JSON.stringify({
+        token,
+        laboratoryId: 'lab-1',
+        deviceId: 'device-1',
+        expiresAt: Date.now() + 3600000,
+      }),
+    )
+    api.listPublicLaboratories.mockRejectedValueOnce(new Error('Network lab catalog'))
+    api.listPublicKioskScreens.mockRejectedValueOnce(new Error('Network kiosk catalog'))
+    api.getKioskDisplay.mockResolvedValueOnce(snapshot)
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      expect(api.getKioskDisplay).toHaveBeenCalledWith(token, true, expect.any(AbortSignal))
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+      expect(w.find('[data-testid="display-pin-input"]').exists()).toBe(false)
+      expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
+      expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  describe('pemulihan snapshot sesi kiosk', () => {
+    const sessionKey = 'presensi.display_session.v1'
+    const token = 'tok-restored-display-fixture'
+
+    afterEach(() => {
+      api.getKioskDisplay.mockReset()
+      api.getPublicDisplay.mockReset()
+      api.streamDisplayUpdates.mockReset()
+    })
+
+    function saveSession(deviceId = 'device-1', lifetimeMs = 3600000): string {
+      const raw = JSON.stringify({
+        token,
+        laboratoryId: 'lab-1',
+        deviceId,
+        expiresAt: Date.now() + lifetimeMs,
+      })
+      window.sessionStorage.setItem(sessionKey, raw)
+      return raw
+    }
+
+    it('menahan sesi saat GET gagal dan mencegah retry serta stream rangkap', async () => {
+      vi.clearAllMocks()
+      const persisted = saveSession()
+      let deliver!: (value: typeof snapshot) => void
+      api.getKioskDisplay
+        .mockRejectedValueOnce(new MockApiError(503, 'Server sedang tidak tersedia'))
+        .mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
+      api.streamDisplayUpdates.mockReturnValueOnce(new Promise(() => {}))
+      const w = mount(DisplayView)
+      try {
+        await flushPromises()
+        expect(w.get('[role="alert"]').text()).toContain('Koneksi layar belum pulih')
+        expect(w.find('[data-testid="display-pin-input"]').exists()).toBe(false)
+        expect(window.sessionStorage.getItem(sessionKey)).toBe(persisted)
+        const retry = w.get('[data-testid="retry-display-restore"]')
+        await retry.trigger('click')
+        await retry.trigger('click')
+        expect(api.getKioskDisplay.mock.calls).toEqual([
+          [token, true, expect.any(AbortSignal)],
+          [token, true, expect.any(AbortSignal)],
+        ])
+        expect(api.getPublicDisplay).not.toHaveBeenCalled()
+        expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
+        deliver(snapshot)
+        await flushPromises()
+        expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+        expect(w.find('[data-testid="retry-display-restore"]').exists()).toBe(false)
+        expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(1)
+        expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
+        expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+        expect(api.rotateKioskDisplaySession).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+      }
+    })
+
+    it('mencoba baca ulang otomatis untuk sesi lab tanpa membuka sesi baru', async () => {
+      vi.clearAllMocks()
+      vi.useFakeTimers()
+      saveSession('')
+      api.getPublicDisplay
+        .mockRejectedValueOnce(new MockApiError(0, 'Network'))
+        .mockRejectedValueOnce(new MockApiError(503, 'Unavailable'))
+        .mockResolvedValueOnce(snapshot)
+      api.streamDisplayUpdates.mockReturnValueOnce(new Promise(() => {}))
+      const w = mount(DisplayView)
+      try {
+        await flushPromises()
+        expect(api.getPublicDisplay).toHaveBeenCalledExactlyOnceWith(
+          token,
+          true,
+          expect.any(AbortSignal),
+        )
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(api.getPublicDisplay).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(9999)
+        expect(api.getPublicDisplay).toHaveBeenCalledTimes(2)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(api.getPublicDisplay).toHaveBeenCalledTimes(3)
+        expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+        expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(1)
+        expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it('mengakhiri pemulihan setelah server menolak token dengan 401', async () => {
+      vi.clearAllMocks()
+      vi.useFakeTimers()
+      saveSession()
+      api.getKioskDisplay
+        .mockRejectedValueOnce(new MockApiError(503, 'Unavailable'))
+        .mockRejectedValueOnce(new MockApiError(401, 'Session invalid'))
+      const w = mount(DisplayView)
+      try {
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(5000)
+        expect(w.get('[role="alert"]').text()).toContain('Sesi layar perlu diaktifkan kembali')
+        expect(w.find('[data-testid="display-pin-input"]').exists()).toBe(true)
+        expect(window.sessionStorage.getItem(sessionKey)).toBeNull()
+        await vi.advanceTimersByTimeAsync(30_000)
+        expect(api.getKioskDisplay).toHaveBeenCalledTimes(2)
+        expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
+        expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it('mengabaikan hasil snapshot yang tiba setelah sesi tersimpan benar-benar kedaluwarsa', async () => {
+      vi.clearAllMocks()
+      vi.useFakeTimers()
+      saveSession('device-1', 2000)
+      api.listPublicKioskScreens.mockResolvedValueOnce([
+        { device_id: 'device-1', display_name: 'Layar Uji', camera_label: null },
+      ])
+      let deliver!: (value: typeof snapshot) => void
+      api.getKioskDisplay.mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
+      const w = mount(DisplayView)
+      try {
+        await flushPromises()
+        expect(api.getKioskDisplay).toHaveBeenCalledExactlyOnceWith(
+          token,
+          true,
+          expect.any(AbortSignal),
+        )
+        const signal = api.getKioskDisplay.mock.calls[0][2] as AbortSignal
+        expect(signal.aborted).toBe(false)
+        await vi.advanceTimersByTimeAsync(2000)
+        expect(signal.aborted).toBe(true)
+        expect(w.get('[role="alert"]').text()).toContain('Sesi layar perlu diaktifkan kembali')
+        expect(w.get('[data-testid="display-pin-input"]').attributes('disabled')).toBeUndefined()
+        deliver(snapshot)
+        await flushPromises()
+        expect(w.find('[data-testid="display-board"]').exists()).toBe(false)
+        expect(window.sessionStorage.getItem(sessionKey)).toBeNull()
+        expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
+      } finally {
+        w.unmount()
+        vi.useRealTimers()
+      }
+    })
+
+    it('membatalkan snapshot yang belum selesai ketika halaman ditutup', async () => {
+      vi.clearAllMocks()
+      vi.useFakeTimers()
+      saveSession()
+      api.getKioskDisplay.mockReturnValueOnce(new Promise(() => {}))
+      const w = mount(DisplayView)
+      try {
+        await flushPromises()
+        const signal = api.getKioskDisplay.mock.calls[0][2] as AbortSignal | undefined
+        expect(signal?.aborted).toBe(false)
+        w.unmount()
+        expect(signal?.aborted).toBe(true)
+        await vi.advanceTimersByTimeAsync(60_000)
+        expect(api.getKioskDisplay).toHaveBeenCalledTimes(1)
+        expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
+        expect(window.sessionStorage.getItem(sessionKey)).not.toBeNull()
+      } finally {
+        if (w.exists()) w.unmount()
+        vi.useRealTimers()
+      }
+    })
+  })
+
+  it('menampilkan nama singkat tanpa NIS untuk hasil polling yang masih baru', async () => {
     api.openPublicDisplaySession.mockResolvedValueOnce({
       display_token: 'tok',
-      snapshot,
+      snapshot: {
+        ...snapshot,
+        students: [
+          { ...snapshot.students[0], recorded_at: new Date().toISOString() },
+          ...snapshot.students.slice(1),
+        ],
+      },
     })
     const w = mount(DisplayView)
     await flushPromises()
@@ -158,7 +454,7 @@ describe('DisplayView ala Stitch', () => {
     expect(w.find('[data-testid="display-session-opened"]').exists()).toBe(false)
   })
 
-  it('menampilkan deteksi wajah lokal pada kiosk walau sesi belum aktif', async () => {
+  it('menunggu sesi tanpa menjalankan model visual di kiosk publik', async () => {
     api.openPublicDisplaySession.mockResolvedValueOnce({
       display_token: 'tok-face-without-session',
       snapshot: {
@@ -173,27 +469,20 @@ describe('DisplayView ala Stitch', () => {
       },
     })
     const wrapper = mount(DisplayView)
-    await flushPromises()
-    await wrapper.get('[data-testid="display-pin-input"]').setValue('1234')
-    await wrapper.get('form').trigger('submit.prevent')
-    landmarkMocks.currentFaces = [
-      {
-        x: 0.2,
-        y: 0.1,
-        width: 0.6,
-        height: 0.75,
-        landmarks: Array.from({ length: 478 }, () => [0.5, 0.5]),
-      },
-    ]
-    for (const update of landmarkMocks.listeners) update(landmarkMocks.currentFaces)
-    await flushPromises()
-
-    expect(wrapper.get('[data-testid="display-board"]').text()).toContain('1 wajah')
-    expect(wrapper.get('[data-testid="display-recognition-status"]').text()).toContain(
-      'Wajah terdeteksi. Pengenalan baru dimulai setelah sesi dibuka.',
-    )
-    expect(wrapper.get('[data-testid="display-recognition-title"]').text()).toBe('Wajah terdeteksi')
-    wrapper.unmount()
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid="display-pin-input"]').setValue('1234')
+      await wrapper.get('form').trigger('submit.prevent')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="display-board"]').text()).toContain('Menunggu sesi')
+      expect(wrapper.get('[data-testid="display-recognition-status"]').text()).toContain(
+        'Menunggu guru atau laboran membuka sesi presensi.',
+      )
+      expect(wrapper.find('[data-testid="face-overlay"]').exists()).toBe(false)
+      expect(createVisualWorker).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('memulihkan sesi kiosk setelah refresh tanpa meminta PIN lagi', async () => {
@@ -218,7 +507,11 @@ describe('DisplayView ala Stitch', () => {
     await flushPromises()
     await flushPromises()
 
-    expect(api.getPublicDisplay).toHaveBeenCalledWith('tok-refresh-session')
+    expect(api.getPublicDisplay).toHaveBeenCalledWith(
+      'tok-refresh-session',
+      true,
+      expect.any(AbortSignal),
+    )
     expect(refreshedPage.find('[data-testid="display-board"]').exists()).toBe(true)
     expect(refreshedPage.find('[data-testid="display-pin-input"]').exists()).toBe(false)
     refreshedPage.unmount()
@@ -519,6 +812,72 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
     }
   })
 
+  it('starts snapshot polling when the initial authenticated SSE stalls silently', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    FakeEventSource.instances = []
+    api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-initial', snapshot })
+    api.streamDisplayUpdates
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockImplementationOnce(() => new Promise(() => undefined))
+    api.getPublicDisplay.mockResolvedValueOnce({
+      ...snapshot,
+      subject: 'Pembaruan dari polling',
+      total_roster: 4,
+      present_count: 2,
+      late_count: 1,
+      students: [],
+    })
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      const [, , pendingSignal, pendingHandler] = api.streamDisplayUpdates.mock.calls[0]
+      await vi.advanceTimersByTimeAsync(7999)
+      expect(pendingSignal.aborted).toBe(false)
+      expect(api.getPublicDisplay).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(pendingSignal.aborted).toBe(true)
+      expect(w.text()).toContain('Pembaruan langsung terputus')
+      pushTestSnapshot(pendingHandler, 'Snapshot awal yang terlambat')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(w.text()).not.toContain('Snapshot awal yang terlambat')
+      expect(w.text()).toContain('Pembaruan dari polling')
+      expect(w.text()).toContain('Hadir 2 · Terlambat 1 · Menunggu 1 dari 4')
+      expect(api.getPublicDisplay).toHaveBeenCalledExactlyOnceWith('tok-initial')
+      expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(2)
+      expect(FakeEventSource.instances).toHaveLength(0)
+      const [, , , retryHandler] = api.streamDisplayUpdates.mock.calls[1]
+      retryHandler(
+        'snapshot',
+        JSON.stringify({
+          laboratory_id: snapshot.laboratory_id,
+          laboratory_name: snapshot.laboratory_name,
+          session_id: snapshot.session_id,
+          subject: 'Snapshot setelah tersambung lagi',
+          status: 'active',
+          total_roster: 4,
+          present_count: 2,
+          late_count: 1,
+          waiting_count: 1,
+          spotlight: null,
+        }),
+        () => undefined,
+      )
+      await vi.advanceTimersByTimeAsync(10000)
+      expect(w.text()).toContain('Snapshot setelah tersambung lagi')
+      expect(w.text()).toContain('Hadir 2 · Terlambat 1 · Menunggu 1 dari 4')
+      expect(w.text()).not.toContain('Pembaruan langsung terputus')
+      expect(api.getPublicDisplay).toHaveBeenCalledTimes(1)
+    } finally {
+      w.unmount()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
   it('times out a hanging SSE retry and does not accept its callbacks or overlap polls', async () => {
     vi.useFakeTimers()
     api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-timeout', snapshot })
@@ -607,9 +966,9 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
           spotlight: {
             full_name: 'Sinta Anggraini',
             status: 'present',
-            recorded_at: '2026-11-06T06:05:00+07:00',
+            recorded_at: new Date().toISOString(),
           },
-          server_time: '2026-11-06T06:06:00+07:00',
+          server_time: new Date().toISOString(),
         }),
         () => undefined,
       )
@@ -642,7 +1001,8 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
       FakeEventSource.instances[0].fail()
       await flushPromises()
       expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
-      expect(w.find('[data-testid="display-board"]').text()).toContain('Raka P.')
+      expect(w.find('[data-testid="display-board"]').text()).not.toContain('Raka P.')
+      expect(w.get('[data-testid="display-session-stats"]').text()).toContain('Terlambat 1')
     } finally {
       g['EventSource'] = realES
     }
@@ -650,6 +1010,13 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
 })
 
 describe('DisplayView rotasi token', () => {
+  const healthyStream: typeof api.streamDisplayUpdates = vi.fn(
+    (_path, _token, _signal, handler) => {
+      pushTestSnapshot(handler, snapshot.subject)
+      return new Promise(() => undefined)
+    },
+  )
+
   class FakeES2 {
     static instances: FakeES2[] = []
     url: string
@@ -680,7 +1047,7 @@ describe('DisplayView rotasi token', () => {
         snapshot: { ...snapshot, subject: 'Sesi setelah rotasi' },
       })
     api.streamDisplayUpdates
-      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockImplementationOnce(healthyStream)
       .mockImplementationOnce(() => new Promise(() => undefined))
     const w = mount(DisplayView)
     try {
@@ -690,7 +1057,10 @@ describe('DisplayView rotasi token', () => {
       await flushPromises()
 
       await vi.advanceTimersByTimeAsync(20000)
-      expect(api.rotatePublicDisplaySession).toHaveBeenCalledExactlyOnceWith('tok-before-retry')
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledExactlyOnceWith(
+        'tok-before-retry',
+        expect.any(AbortSignal),
+      )
       expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
       expect(api.streamDisplayUpdates.mock.calls[0][2].aborted).toBe(false)
       await vi.advanceTimersByTimeAsync(5000)
@@ -717,7 +1087,7 @@ describe('DisplayView rotasi token', () => {
     api.rotatePublicDisplaySession
       .mockRejectedValueOnce(new Error('offline'))
       .mockRejectedValueOnce(new Error('still offline'))
-    api.streamDisplayUpdates.mockImplementationOnce(() => new Promise(() => undefined))
+    api.streamDisplayUpdates.mockImplementationOnce(healthyStream)
     const w = mount(DisplayView)
     try {
       await flushPromises()
@@ -730,6 +1100,46 @@ describe('DisplayView rotasi token', () => {
       expect(w.text()).toContain('Minta petugas memasukkan PIN')
       await vi.advanceTimersByTimeAsync(60000)
       expect(api.rotatePublicDisplaySession).toHaveBeenCalledTimes(2)
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('expires the board and ignores a late rotation if the response remains pending', async () => {
+    vi.useFakeTimers()
+    api.openPublicDisplaySession.mockResolvedValueOnce({
+      display_token: 'tok-expiring-pending',
+      expires_in_seconds: 12,
+      snapshot,
+    })
+    let finishRotation!: (value: unknown) => void
+    api.rotatePublicDisplaySession.mockReturnValueOnce(
+      new Promise((resolve) => (finishRotation = resolve)),
+    )
+    api.streamDisplayUpdates.mockImplementationOnce(healthyStream)
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(false)
+      expect(w.text()).toContain('Minta petugas memasukkan PIN')
+      expect(api.rotatePublicDisplaySession.mock.calls[0][1].aborted).toBe(true)
+      finishRotation({
+        display_token: 'tok-too-late',
+        expires_in_seconds: 12,
+        snapshot: { ...snapshot, subject: 'Tidak boleh tampil' },
+      })
+      await flushPromises()
+      expect(w.find('[data-testid="display-board"]').exists()).toBe(false)
+      expect(w.text()).not.toContain('Tidak boleh tampil')
+      expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(1)
     } finally {
       w.unmount()
       vi.useRealTimers()
@@ -768,7 +1178,10 @@ describe('DisplayView rotasi token', () => {
       expect(FakeES2.instances[0].url).toContain('tok-lama')
       await vi.advanceTimersByTimeAsync(30 * 60 * 1000)
       await flushPromises()
-      expect(api.rotatePublicDisplaySession).toHaveBeenCalledWith('tok-lama')
+      expect(api.rotatePublicDisplaySession).toHaveBeenCalledWith(
+        'tok-lama',
+        expect.any(AbortSignal),
+      )
       expect(FakeES2.instances).toHaveLength(2)
       expect(FakeES2.instances[1].url).toContain('tok-baru')
     } finally {
@@ -838,6 +1251,42 @@ describe('DisplayView sinyal agent lokal', () => {
     return w
   }
 
+  it('memakai satu kotak dari agent dan menyisihkannya saat dua wajah terlihat', async () => {
+    const box = { x: 0.2, y: 0.1, width: 0.6, height: 0.75, acceptable: true, role: 'primary' }
+    const hint = {
+      session_active: true,
+      camera_open: true,
+      frame_fresh: true,
+      face_present: true,
+      face_count: 1,
+      faces: [{ ...box, landmarks: Array.from({ length: 478 }, () => [0.5, 0.5]) }],
+    }
+    const w = await mountLiveBoard(hint)
+    try {
+      expect(w.text()).toContain('1 wajah')
+      expect(w.findAll('[data-testid^="face-mark-"]')).toHaveLength(1)
+      expect(w.find('canvas').exists()).toBe(false)
+      expect(createVisualWorker).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+      vi.unstubAllGlobals()
+    }
+    const multiple = await mountLiveBoard({
+      ...hint,
+      face_count: 2,
+      faces: [box, { ...box, role: 'background' }],
+    })
+    try {
+      expect(multiple.text()).toContain('2 wajah')
+      expect(multiple.text()).toContain('Satu siswa di depan kamera.')
+      expect(multiple.find('[data-testid="face-overlay"]').exists()).toBe(false)
+      expect(createVisualWorker).not.toHaveBeenCalled()
+    } finally {
+      multiple.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('menampilkan Memverifikasi saat wajah terdeteksi tanpa membocorkan nama', async () => {
     const w = await mountLiveBoard({
       session_active: true,
@@ -851,7 +1300,9 @@ describe('DisplayView sinyal agent lokal', () => {
       const chip = w.find('[data-testid="display-verifying"]')
       expect(chip.exists()).toBe(true)
       expect(chip.text()).toContain('Memverifikasi')
-      expect(chip.attributes('role')).toBe('status')
+      const announcement = w.get('[data-testid="display-live-status"]')
+      expect(announcement.attributes('role')).toBe('status')
+      expect(announcement.text()).toBe('Memeriksa kehadiran')
       expect(w.get('[data-testid="display-recognition-policy"]').text()).toContain(
         'Nama siswa hanya ditampilkan setelah presensi dikonfirmasi',
       )
@@ -990,6 +1441,27 @@ describe('DisplayView sinyal agent lokal', () => {
     }
   })
 
+  it('offers conditional browser-network guidance only when the lab camera is unavailable', async () => {
+    const w = await mountLiveBoard({
+      session_active: true,
+      camera_open: true,
+      frame_fresh: true,
+      recognition_state: 'checking',
+    })
+    const guidance = '[data-testid="display-local-network-guidance"]'
+    try {
+      await w.get('[data-testid="display-agent-video"]').trigger('load')
+      expect(w.find(guidance).exists()).toBe(false)
+      await w.get('[data-testid="display-agent-video"]').trigger('error')
+      expect(w.get(guidance).text()).toContain('Jika browser memblokir')
+      expect(w.get(guidance).text()).toContain('izin Jaringan Lokal untuk situs ini')
+      expect(w.get(guidance).text()).toContain('mencatat presensi secara manual')
+    } finally {
+      w.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('hides stale kiosk frames and lost hint status without disconnecting MJPEG', async () => {
     vi.useFakeTimers()
     const hint = {
@@ -1026,6 +1498,43 @@ describe('DisplayView sinyal agent lokal', () => {
       await vi.advanceTimersByTimeAsync(1000)
       expect(w.get(video).element).toBe(initial)
       expect((w.get(video).element as HTMLImageElement).style.display).not.toBe('none')
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not reuse recognition while the stream is reconnecting and hints have expired', async () => {
+    vi.useFakeTimers()
+    const hint = {
+      session_active: true,
+      camera_open: true,
+      frame_fresh: true,
+      recognition_state: 'accepted',
+    }
+    const w = await mountLiveBoard(hint)
+    try {
+      const video = '[data-testid="display-agent-video"]'
+      await w.get(video).trigger('load')
+      expect(w.text()).toContain('Kecocokan ditemukan')
+      await w.get(video).trigger('error')
+      vi.mocked(fetch).mockRejectedValue(new TypeError('Offline'))
+      await vi.advanceTimersByTimeAsync(3001)
+      expect(w.text()).not.toContain('Kecocokan ditemukan')
+      expect(w.text()).toContain('Menunggu status AI')
+      const paused = () =>
+        new Response(
+          JSON.stringify({
+            ...hint,
+            camera_open: false,
+            recognition_state: 'camera_disabled',
+          }),
+        )
+      vi.mocked(fetch).mockImplementation(async () => paused())
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(w.text()).toContain('Kamera lab sedang dijeda')
+      expect(w.text()).not.toContain('Kecocokan ditemukan')
     } finally {
       w.unmount()
       vi.useRealTimers()
@@ -1276,7 +1785,8 @@ describe('DisplayView kamera lokal', () => {
     close(): void {}
   }
 
-  it('menampilkan stream agent sebagai primer tanpa membuka kamera browser', async () => {
+  it('releases browser diagnostic tracks only after the recovered agent frame loads', async () => {
+    vi.useFakeTimers()
     const g = globalThis as unknown as Record<string, unknown>
     const realES = g['EventSource']
     g['EventSource'] = FakeES
@@ -1331,10 +1841,42 @@ describe('DisplayView kamera lokal', () => {
       expect(video.exists()).toBe(true)
       expect((video.element as unknown as { srcObject: unknown }).srcObject).toBe(fakeStream)
       expect(w.find('[data-testid="display-diagnostic-error"]').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(1000)
+      const recovered = w.get('[data-testid="display-agent-video"]')
+      expect(fakeTrack.stop).not.toHaveBeenCalled()
+      await recovered.trigger('load')
+      expect(fakeTrack.stop).toHaveBeenCalledOnce()
+      expect(w.find('[data-testid="display-local-video"]').exists()).toBe(false)
+      await recovered.trigger('error')
+      expect(getUserMedia).toHaveBeenCalledTimes(2)
+      let grantLate!: (stream: typeof fakeStream) => void
+      const lateTrack = { stop: vi.fn() }
+      getUserMedia.mockImplementationOnce(() => new Promise((resolve) => (grantLate = resolve)))
+      const openDiagnostic = () =>
+        w
+          .findAll('button')
+          .find((button) => button.text().includes('diagnostik'))!
+          .trigger('click')
+      await openDiagnostic()
+      expect(getUserMedia).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(1000)
+      const recoveredAgain = w.get('[data-testid="display-agent-video"]')
+      await recoveredAgain.trigger('load')
+      grantLate({ getTracks: () => [lateTrack] })
+      await flushPromises()
+      expect(lateTrack.stop).toHaveBeenCalledOnce()
+      expect(w.find('[data-testid="display-local-video"]').exists()).toBe(false)
+      await recoveredAgain.trigger('error')
+      expect(getUserMedia).toHaveBeenCalledTimes(3)
+      await openDiagnostic()
+      await flushPromises()
+      expect(getUserMedia).toHaveBeenCalledTimes(4)
+      expect(w.find('[data-testid="display-local-video"]').exists()).toBe(true)
     } finally {
       w.unmount()
       g['EventSource'] = realES
       vi.unstubAllGlobals()
+      vi.useRealTimers()
       Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true })
       Object.defineProperty(window.navigator, 'mediaDevices', {
         value: realMediaDevices,
@@ -1377,16 +1919,56 @@ describe('DisplayView sorotan aman (grace + sumber + basi)', () => {
     return { w, realES }
   }
 
-  it('sorotan basi berlabel Hasil terakhir, bukan Hasil Dikonfirmasi', async () => {
+  it('tidak membuka layar dengan nama dari catatan lama', async () => {
     const { w, realES } = await mountWithSnapshot(snapshot)
     try {
       const spot = w.find('[data-testid="display-spotlight"]')
-      expect(spot.exists()).toBe(true)
-      expect(spot.text()).toContain('Hasil terakhir')
-      expect(spot.text()).not.toContain('Hasil Dikonfirmasi')
+      expect(spot.exists()).toBe(false)
+      expect(w.text()).not.toContain('Raka P.')
+      expect(w.get('[data-testid="display-session-stats"]').text()).toContain('Terlambat 1')
     } finally {
       ;(globalThis as Record<string, unknown>)['EventSource'] = realES
       w.unmount()
+    }
+  })
+
+  it('menghilangkan nama tepat waktu tanpa update Core dan replay tidak memperpanjangnya', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-29T10:00:00Z'))
+    const { w, realES } = await mountWithSnapshot(snapshot)
+    try {
+      const frame = {
+        ...snapshot,
+        waiting_count: 1,
+        grace_period_minutes: 15,
+        // Jam kiosk dan Core berbeda. Gunakan umur relatif kedua timestamp Core.
+        server_time: '2026-11-29T10:02:01Z',
+        spotlight: {
+          full_name: 'Raka Pratama',
+          status: 'present',
+          recorded_at: '2026-11-29T10:02:00Z',
+          recognition_event_id: 'ev-no-rearm',
+          source: 'face_recognition',
+        },
+      }
+      FreshES.instances[0].emit('snapshot', frame)
+      await flushPromises()
+      expect(w.get('[data-testid="display-spotlight"]').text()).toContain('Raka P.')
+      await vi.advanceTimersByTimeAsync(2000)
+      FreshES.instances[0].emit('snapshot', frame)
+      await vi.advanceTimersByTimeAsync(999)
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(false)
+      expect(w.get('[data-testid="display-recognition-title"]').text()).toBe('Menunggu siswa')
+      FreshES.instances[0].emit('snapshot', frame)
+      await flushPromises()
+      expect(w.text()).not.toContain('Raka P.')
+      expect(w.get('[data-testid="display-session-stats"]').text()).toContain('Hadir 1')
+    } finally {
+      ;(globalThis as Record<string, unknown>)['EventSource'] = realES
+      w.unmount()
+      vi.useRealTimers()
     }
   })
 

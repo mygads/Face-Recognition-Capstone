@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import UiDataTable from '../components/ui/UiDataTable.vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import {
@@ -21,6 +21,7 @@ import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
 import UiEmptyState from '../components/ui/UiEmptyState.vue'
 import UiPageHeader from '../components/ui/UiPageHeader.vue'
+import UiPagination from '../components/ui/UiPagination.vue'
 import UiSearchInput from '../components/ui/UiSearchInput.vue'
 import UiSelect from '../components/ui/UiSelect.vue'
 
@@ -39,6 +40,11 @@ const canReadLabMappings = computed(
     (auth.account?.permissions ?? []).includes('manage_accounts'),
 )
 const classes = ref<SchoolClass[]>([])
+const pageSize = 50
+const currentPage = ref(1)
+const totalClasses = ref(0)
+let pageGeneration = 0
+const totalPages = computed(() => Math.max(1, Math.ceil(totalClasses.value / pageSize)))
 const counts = ref<Record<string, number | null>>({})
 const assignments = ref<Record<string, ClassAssignment>>({})
 const classLabs = ref<Record<string, string[]>>({})
@@ -64,7 +70,7 @@ function ringOffset(pct: number | null): number {
   return c * (1 - Math.min(100, Math.max(0, pct)) / 100)
 }
 
-async function loadAttendanceAverages(items: SchoolClass[]): Promise<void> {
+async function loadAttendanceAverages(items: SchoolClass[], generation: number): Promise<void> {
   if (!canReadReports.value) return
   await Promise.all(
     items.map(async (cls) => {
@@ -77,6 +83,7 @@ async function loadAttendanceAverages(items: SchoolClass[]): Promise<void> {
           limit: 1,
           offset: 0,
         })
+        if (generation !== pageGeneration) return
         const total = summary.total_rows ?? 0
         if (!total) {
           attendanceAvg.value[cls.id] = null
@@ -89,6 +96,7 @@ async function loadAttendanceAverages(items: SchoolClass[]): Promise<void> {
         attendanceDetail.value[cls.id] =
           `${summary.present_count ?? 0} hadir, ${summary.late_count ?? 0} terlambat dari ${total} catatan`
       } catch {
+        if (generation !== pageGeneration) return
         attendanceAvg.value[cls.id] = null
         attendanceDetail.value[cls.id] = 'Ringkasan belum dapat dimuat.'
       }
@@ -126,6 +134,7 @@ function nextScheduleFor(list: { weekday: number }[]): number {
 const detail = ref<ClassDetails | null>(null)
 const isLoading = ref(false)
 const detailLoading = ref(false)
+let rosterRequest: AbortController | null = null
 const error = ref<string | null>(null)
 const detailError = ref<string | null>(null)
 const searchText = ref('')
@@ -175,11 +184,29 @@ function assignmentLabel(classId: string): string {
   return 'Penugasan aktif'
 }
 
-async function loadClasses(): Promise<void> {
+async function loadClasses(requestedPage = currentPage.value): Promise<void> {
+  if (isLoading.value || requestedPage < 1 || requestedPage > totalPages.value) return
+  const generation = ++pageGeneration
+  currentPage.value = requestedPage
+  classes.value = []
+  attendanceAvg.value = {}
+  attendanceDetail.value = {}
   isLoading.value = true
   error.value = null
   try {
-    const page = await listMyClasses({ limit: 50, offset: 0 })
+    let page = await listMyClasses({
+      limit: pageSize,
+      offset: (currentPage.value - 1) * pageSize,
+    })
+    totalClasses.value = page.pagination.total
+    while (currentPage.value > totalPages.value) {
+      currentPage.value = totalPages.value
+      page = await listMyClasses({
+        limit: pageSize,
+        offset: (currentPage.value - 1) * pageSize,
+      })
+      totalClasses.value = page.pagination.total
+    }
     classes.value = page.items
     const accountId = auth.account?.id
     if (accountId) {
@@ -245,7 +272,7 @@ async function loadClasses(): Promise<void> {
       classLabs.value = {}
       nextSchedules.value = {}
     }
-    void loadAttendanceAverages(page.items)
+    void loadAttendanceAverages(page.items, generation)
     const settled = await Promise.allSettled(
       page.items.map(async (cls) => ({ id: cls.id, detail: await getMyClass(cls.id) })),
     )
@@ -255,7 +282,6 @@ async function loadClasses(): Promise<void> {
       else next[''] = null
     }
     counts.value = next
-    if (activeClassId.value) await loadDetail(activeClassId.value)
   } catch (err) {
     error.value = formatError(err)
   } finally {
@@ -263,16 +289,33 @@ async function loadClasses(): Promise<void> {
   }
 }
 
+function cancelRosterRead(): void {
+  const previous = rosterRequest
+  rosterRequest = null
+  previous?.abort()
+}
+
 async function loadDetail(classId: string): Promise<void> {
+  if (!classId || classId !== activeClassId.value) return
+  cancelRosterRead()
+  const controller = new AbortController()
+  rosterRequest = controller
+  const isCurrent = () => rosterRequest === controller && classId === activeClassId.value
+  detail.value = null
   detailLoading.value = true
   detailError.value = null
   try {
-    detail.value = await getMyClass(classId)
+    const data = await getMyClass(classId, controller.signal)
+    if (!isCurrent()) return
+    if (data.id !== classId) throw new Error('Roster tidak cocok dengan kelas yang dipilih.')
+    detail.value = data
   } catch (err) {
-    detailError.value = formatError(err)
-    detail.value = null
+    if (isCurrent()) detailError.value = formatError(err)
   } finally {
-    detailLoading.value = false
+    if (isCurrent()) {
+      rosterRequest = null
+      detailLoading.value = false
+    }
   }
 }
 
@@ -286,19 +329,31 @@ function backToList(): void {
 }
 
 watch(
-  () => route.params.classId,
+  activeClassId,
   (next) => {
-    if (typeof next === 'string' && next) void loadDetail(next)
-    else detail.value = null
+    searchText.value = ''
+    statusFilter.value = ''
+    if (next) {
+      void loadDetail(next)
+    } else {
+      cancelRosterRead()
+      detail.value = null
+      detailLoading.value = false
+      detailError.value = null
+    }
   },
+  { immediate: true },
 )
 
 onMounted(() => void loadClasses())
+onBeforeUnmount(cancelRosterRead)
 </script>
 
 <template>
   <div class="st-page">
-    <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
+    <p v-if="error && !activeClassId" class="st-alert st-alert--error" role="alert">
+      {{ error }}
+    </p>
 
     <!-- ============ DAFTAR KELAS PENUGASAN (B02-07) ============ -->
     <section v-if="!activeClassId">
@@ -307,21 +362,29 @@ onMounted(() => void loadClasses())
         description="Daftar kelas praktikum yang ditugaskan kepada Anda."
       >
         <template #actions>
-          <div class="st-statline">
-            <span class="st-table__muted">Total Penugasan Aktif:</span>
+          <div v-if="!isLoading && !error" class="st-statline">
+            <span class="st-table__muted">Aktif di halaman ini:</span>
             <strong>{{ activeCount }} Kelas Aktif</strong>
           </div>
         </template>
       </UiPageHeader>
 
-      <div class="st-toolbar">
+      <div v-if="!isLoading && !error" class="st-toolbar">
         <span class="st-chip">Periode: {{ periodLabel }}</span>
-        <span class="st-chip">Status: Aktif ({{ activeCount }})</span>
         <span class="st-toolbar__spacer" />
         <span class="st-chip st-chip--muted">{{ todayLabel }}</span>
       </div>
 
-      <p v-if="isLoading" class="st-table__muted">Memuat kelas penugasan…</p>
+      <p v-if="isLoading" class="st-table__muted" role="status">Memuat kelas penugasan…</p>
+      <UiButton
+        v-else-if="error"
+        variant="secondary"
+        type="button"
+        data-testid="retry-my-classes"
+        @click="loadClasses()"
+      >
+        Muat ulang kelas
+      </UiButton>
       <UiEmptyState
         v-else-if="!classes.length && !error"
         title="Belum ada kelas yang ditugaskan"
@@ -398,6 +461,16 @@ onMounted(() => void loadClasses())
           </p>
         </UiCard>
       </div>
+      <UiPagination
+        v-if="totalPages > 1"
+        :page="currentPage"
+        :total-pages="totalPages"
+        :page-size="pageSize"
+        :total="error || isLoading ? undefined : totalClasses"
+        :disabled="isLoading"
+        label="kelas"
+        @update:page="loadClasses"
+      />
     </section>
 
     <!-- ============ ROSTER KELAS (B02-08) ============ -->
@@ -418,8 +491,19 @@ onMounted(() => void loadClasses())
         </template>
       </UiPageHeader>
 
-      <p v-if="detailLoading" class="st-table__muted">Memuat daftar siswa…</p>
-      <p v-if="detailError" class="st-alert st-alert--error" role="alert">{{ detailError }}</p>
+      <p v-if="detailLoading" class="st-table__muted" role="status">Memuat daftar siswa…</p>
+      <div v-else-if="detailError" class="st-alert st-alert--error">
+        <p role="alert">Daftar siswa belum dapat dimuat. {{ detailError }}</p>
+        <UiButton
+          variant="secondary"
+          size="sm"
+          type="button"
+          data-testid="retry-my-class-roster"
+          @click="loadDetail(activeClassId)"
+        >
+          Muat ulang daftar siswa
+        </UiButton>
+      </div>
 
       <div v-if="detail" class="st-grid3">
         <UiCard title="Status Hak Akses Penugasan" :subtitle="assignmentLabel(detail.id)">

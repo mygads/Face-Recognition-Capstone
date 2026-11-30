@@ -17,7 +17,7 @@ from presensi_api.api.security.dependencies import get_auth_settings, get_curren
 from presensi_api.api.security.passwords import hash_password
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
 from presensi_api.db.base import Base
-from presensi_api.db.models import Device, Laboratory, User
+from presensi_api.db.models import Device, KioskScreen, Laboratory, User
 from presensi_api.db.session import get_db_session
 from presensi_api.main import app
 
@@ -89,6 +89,38 @@ def request(
             return await client.request(method, path, json=payload)
 
     return asyncio.run(send())
+
+
+def test_kiosk_pagination_stabilizes_identical_display_names(
+    kiosk_database: sessionmaker[Session],
+) -> None:
+    with kiosk_database.begin() as session:
+        lab = session.query(Laboratory).one()
+        for number in (3, 1, 2):
+            device = Device(
+                laboratory_id=lab.id,
+                name=f"edge-pc-uji-{number + 1}",
+                device_type="edge_pc",
+                deployment_profile="AI_EDGE",
+            )
+            session.add(device)
+            session.flush()
+            session.add(
+                KioskScreen(
+                    id=UUID(int=number),
+                    laboratory_id=lab.id,
+                    device_id=device.id,
+                    display_name="Nama layar sama",
+                )
+            )
+    actual = [
+        request("GET", f"/api/v1/kiosks?limit=1&offset={offset}") for offset in range(3)
+    ]
+    assert [page.status_code for page in actual] == [200, 200, 200]
+    assert [page.json()["pagination"]["total"] for page in actual] == [3, 3, 3]
+    assert [page.json()["items"][0]["id"] for page in actual] == [
+        str(UUID(int=number)) for number in (1, 2, 3)
+    ]
 
 
 def test_kiosk_patch_preserves_omitted_camera_label_and_clears_null(

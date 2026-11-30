@@ -9,6 +9,7 @@ const props = withDefaults(
     imageWidth?: number | null
     imageHeight?: number | null
     label?: string | null
+    boxOnly?: boolean
     fit?: BoxFit
   }>(),
   {
@@ -16,6 +17,7 @@ const props = withDefaults(
     imageWidth: null,
     imageHeight: null,
     label: null,
+    boxOnly: false,
     fit: 'contain',
   },
 )
@@ -41,6 +43,7 @@ const viewportStyle = computed(() => ({
         :image-width="imageWidth"
         :image-height="imageHeight"
         :label="label"
+        :box-only="boxOnly"
         :fit="fit"
       />
       <span class="camera-frame__corner camera-frame__corner--tl" aria-hidden="true" />

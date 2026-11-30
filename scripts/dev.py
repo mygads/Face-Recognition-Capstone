@@ -88,13 +88,12 @@ def main() -> int:
         compose.extend(("--project-name", args.compose_project))
 
     if args.task == "dev-up":
-        command = list(compose)
+        active_profiles = list(compose)
         if args.central:
-            command.extend(("--profile", "central"))
+            active_profiles.extend(("--profile", "central"))
         if args.web_container:
-            command.extend(("--profile", "web-container"))
-        command.extend(("up", "--build", "--detach"))
-        if run(command) != 0:
+            active_profiles.extend(("--profile", "web-container"))
+        if run([*active_profiles, "up", "--build", "--detach"]) != 0:
             return 1
 
         setup_commands = [
@@ -129,6 +128,25 @@ def main() -> int:
         for setup_command in setup_commands:
             if run(setup_command) != 0:
                 return 1
+        # One-off migration/bootstrap containers succeeding do not prove the
+        # long-lived API and optional profile services passed their probes.
+        readiness = [
+            *active_profiles,
+            "up",
+            "--no-build",
+            "--no-recreate",
+            "--wait",
+            "--wait-timeout",
+            "120",
+        ]
+        if run(readiness) != 0:
+            print(
+                "Compose readiness did not pass. Use "
+                f"`{' '.join([*active_profiles, 'ps'])}` to inspect the same stack. "
+                "Docker Compose must support up --wait and --wait-timeout.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
 
     if args.task == "dev-down":

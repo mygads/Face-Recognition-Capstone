@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PasswordChangeForm from '../components/PasswordChangeForm.vue'
 import { useAuthStore } from '../stores/auth'
@@ -19,44 +19,98 @@ const auth = useAuthStore()
 const router = useRouter()
 const isTeacher = computed(() => auth.account?.roles.includes('TEACHER') ?? false)
 const roleLabels: Record<string, string> = { ADMIN: 'Admin', TEACHER: 'Guru', LABORANT: 'Laboran' }
-const openingMode = ref<'manual' | 'automatic'>('manual')
+type OpeningMode = 'manual' | 'automatic'
+type ReadState = 'loading' | 'ready' | 'error'
+const openingMode = ref<OpeningMode | null>(null)
+const savedOpeningMode = ref<OpeningMode | null>(null)
+const prefState = ref<ReadState>('loading')
+const prefLoadError = ref<string | null>(null)
+const prefSaveError = ref<string | null>(null)
 const prefMessage = ref<string | null>(null)
-const prefReady = ref(false)
 const isSaving = ref(false)
-const prefError = ref<string | null>(null)
+const classesState = ref<ReadState>('loading')
+const classesError = ref<string | null>(null)
 const assignedClasses = ref<SchoolClass[]>([])
+const canSave = computed(
+  () =>
+    isTeacher.value &&
+    prefState.value === 'ready' &&
+    openingMode.value !== null &&
+    openingMode.value !== savedOpeningMode.value &&
+    !isSaving.value,
+)
+let disposed = false
+let preferenceReadPending = false
+let classesReadPending = false
 
-function formatError(err: unknown): string {
-  if (err instanceof ApiError) return err.message
-  return 'Data preferensi atau penugasan belum dapat dimuat. Muat ulang halaman untuk mencoba lagi.'
+function formatError(err: unknown, fallback: string): string {
+  return err instanceof ApiError ? err.message : fallback
 }
 
-async function load(): Promise<void> {
-  if (!isTeacher.value) return
+function ownsTeacherRead(accountId: string): boolean {
+  return !disposed && isTeacher.value && auth.account?.id === accountId
+}
+
+async function loadPreference(): Promise<void> {
+  const accountId = auth.account?.id
+  if (!accountId || !ownsTeacherRead(accountId) || preferenceReadPending || isSaving.value) return
+  preferenceReadPending = true
+  prefState.value = 'loading'
+  prefLoadError.value = null
   try {
     const pref = await getOpeningPreference()
+    if (!ownsTeacherRead(accountId)) return
     openingMode.value = pref.opening_mode
-    prefReady.value = true
-    const page = await listMyClasses({ limit: 100, offset: 0 })
-    assignedClasses.value = page.items
+    savedOpeningMode.value = pref.opening_mode
+    prefState.value = 'ready'
   } catch (err) {
-    prefError.value = formatError(err)
+    if (!ownsTeacherRead(accountId)) return
+    prefState.value = 'error'
+    prefLoadError.value = formatError(err, 'Coba lagi tanpa menyimpan perubahan.')
+  } finally {
+    preferenceReadPending = false
+  }
+}
+
+async function loadClasses(): Promise<void> {
+  const accountId = auth.account?.id
+  if (!accountId || !ownsTeacherRead(accountId) || classesReadPending) return
+  classesReadPending = true
+  classesState.value = 'loading'
+  classesError.value = null
+  try {
+    const page = await listMyClasses({ limit: 100, offset: 0 })
+    if (!ownsTeacherRead(accountId)) return
+    assignedClasses.value = page.items
+    classesState.value = 'ready'
+  } catch (err) {
+    if (!ownsTeacherRead(accountId)) return
+    classesState.value = 'error'
+    classesError.value = formatError(err, 'Coba lagi untuk membaca daftar kelas.')
+  } finally {
+    classesReadPending = false
   }
 }
 
 async function save(): Promise<void> {
-  if (!prefReady.value || isSaving.value) return
+  const accountId = auth.account?.id
+  const requestedMode = openingMode.value
+  if (!accountId || !ownsTeacherRead(accountId) || !canSave.value || !requestedMode) return
   isSaving.value = true
   prefMessage.value = null
-  prefError.value = null
+  prefSaveError.value = null
   try {
-    await saveOpeningPreference({ opening_mode: openingMode.value })
+    const pref = await saveOpeningPreference({ opening_mode: requestedMode })
+    if (!ownsTeacherRead(accountId)) return
+    openingMode.value = pref.opening_mode
+    savedOpeningMode.value = pref.opening_mode
     prefMessage.value = 'Preferensi tersimpan. Berlaku untuk sesi berikutnya.'
   } catch (err) {
-    prefError.value =
-      err instanceof ApiError ? err.message : 'Preferensi belum tersimpan. Coba lagi.'
+    if (ownsTeacherRead(accountId)) {
+      prefSaveError.value = formatError(err, 'Preferensi belum tersimpan. Coba lagi.')
+    }
   } finally {
-    isSaving.value = false
+    if (ownsTeacherRead(accountId)) isSaving.value = false
   }
 }
 
@@ -65,7 +119,13 @@ async function finishPasswordChange(): Promise<void> {
   await router.replace({ name: 'login', query: { passwordChanged: '1' } })
 }
 
-onMounted(() => void load())
+onMounted(() => {
+  void loadPreference()
+  void loadClasses()
+})
+onBeforeUnmount(() => {
+  disposed = true
+})
 </script>
 
 <template>
@@ -106,6 +166,28 @@ onMounted(() => void load())
       title="Cara sesi saya dibuka"
       subtitle="Berlaku untuk jadwal praktikum Anda sendiri."
     >
+      <p
+        v-if="prefState === 'loading'"
+        class="st-table__muted"
+        role="status"
+        data-testid="opening-loading"
+      >
+        Memuat preferensi sesi…
+      </p>
+      <div v-else-if="prefLoadError" class="st-alert st-alert--error">
+        <p role="alert" data-testid="opening-load-error">
+          Preferensi sesi belum dapat dimuat. {{ prefLoadError }}
+        </p>
+        <UiButton
+          type="button"
+          variant="secondary"
+          size="sm"
+          data-testid="retry-opening-preference"
+          @click="loadPreference"
+        >
+          Muat ulang preferensi
+        </UiButton>
+      </div>
       <form @submit.prevent="save">
         <div class="st-radio-cards" role="group" aria-label="Cara sesi dibuka">
           <label
@@ -115,7 +197,7 @@ onMounted(() => void load())
             <input
               v-model="openingMode"
               name="opening-mode"
-              :disabled="!prefReady || isSaving"
+              :disabled="prefState !== 'ready' || isSaving"
               type="radio"
               value="manual"
               data-testid="opening-manual"
@@ -129,7 +211,7 @@ onMounted(() => void load())
             <input
               v-model="openingMode"
               name="opening-mode"
-              :disabled="!prefReady || isSaving"
+              :disabled="prefState !== 'ready' || isSaving"
               type="radio"
               value="automatic"
               data-testid="opening-automatic"
@@ -138,30 +220,48 @@ onMounted(() => void load())
           </label>
         </div>
         <p v-if="prefMessage" class="st-alert st-alert--success" role="status">{{ prefMessage }}</p>
-        <p v-if="prefError" class="st-alert st-alert--error" role="alert">{{ prefError }}</p>
+        <p v-if="prefSaveError" class="st-alert st-alert--error" role="alert">
+          {{ prefSaveError }}
+        </p>
         <div class="profile-actions">
-          <UiButton
-            type="submit"
-            variant="primary"
-            :disabled="!prefReady || isSaving"
-            data-testid="opening-save"
-          >
+          <UiButton type="submit" variant="primary" :disabled="!canSave" data-testid="opening-save">
             <span class="st-material-icon" aria-hidden="true">save</span
             >{{ isSaving ? 'Menyimpan…' : 'Simpan preferensi' }}
           </UiButton>
         </div>
       </form>
-      <div v-if="assignedClasses.length" data-testid="profile-classes">
-        <h3 class="st-section">Kelas yang ditugaskan</h3>
-        <ul class="st-list">
-          <li v-for="c in assignedClasses" :key="c.id" class="st-list__item">
-            <span
-              ><strong>{{ c.name }}</strong
-              ><br /><span class="st-table__muted">{{ c.code }}</span></span
-            >
-          </li>
-        </ul>
+    </UiCard>
+
+    <UiCard v-if="isTeacher" title="Kelas yang ditugaskan" data-testid="profile-classes">
+      <p v-if="classesState === 'loading'" class="st-table__muted" role="status">
+        Memuat daftar kelas…
+      </p>
+      <div v-else-if="classesError" class="st-alert st-alert--error">
+        <p role="alert" data-testid="profile-classes-error">
+          Daftar kelas belum dapat dimuat. {{ classesError }}
+        </p>
+        <UiButton
+          type="button"
+          variant="secondary"
+          size="sm"
+          data-testid="retry-profile-classes"
+          @click="loadClasses"
+        >
+          Muat ulang daftar kelas
+        </UiButton>
       </div>
+      <p v-else-if="!assignedClasses.length" class="st-table__muted">
+        Belum ada kelas yang ditugaskan.
+      </p>
+      <ul v-else class="st-list">
+        <li v-for="c in assignedClasses" :key="c.id" class="st-list__item">
+          <span
+            ><strong>{{ c.name }}</strong> <br /><span class="st-table__muted">{{
+              c.code
+            }}</span></span
+          >
+        </li>
+      </ul>
     </UiCard>
 
     <UiCard

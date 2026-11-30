@@ -1,8 +1,19 @@
 #!/bin/sh
 set -eu
 
+: "${POSTGRES_USER:?POSTGRES_USER is required}"
+: "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}"
 : "${PRESENSI_APP_DB_USER:?PRESENSI_APP_DB_USER is required}"
 : "${PRESENSI_APP_DB_PASSWORD:?PRESENSI_APP_DB_PASSWORD is required}"
+
+if [ "$PRESENSI_APP_DB_USER" = "$POSTGRES_USER" ]; then
+  echo 'Database owner and API role must use different usernames.' >&2
+  exit 2
+fi
+if [ "$PRESENSI_APP_DB_PASSWORD" = "$POSTGRES_PASSWORD" ]; then
+  echo 'Database owner and API role must use different passwords.' >&2
+  exit 2
+fi
 
 psql -v ON_ERROR_STOP=1 \
   --username "$POSTGRES_USER" \

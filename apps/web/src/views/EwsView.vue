@@ -2,7 +2,7 @@
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
 import UiPagination from '../components/ui/UiPagination.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ApiError,
   createEwsFollowUp,
@@ -15,7 +15,7 @@ import {
   type EwsFollowUp,
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
-import { formatDateTimeLocal } from '../utils/dateFormat'
+import { formatDateTime } from '../utils/dateFormat'
 import UiAvatar from '../components/ui/UiAvatar.vue'
 import UiBadge from '../components/ui/UiBadge.vue'
 import UiButton from '../components/ui/UiButton.vue'
@@ -62,9 +62,15 @@ const isSavingNotes = ref(false)
 let detailVersion = 0
 const noteText = ref('')
 const isLoading = ref(false)
+const failedPage = ref<number | null>(null)
+let watchlistVersion = 0
 const error = ref<string | null>(null)
 const noteActionError = ref<string | null>(null)
+const uncertainNote = ref<'check' | 'reviewed' | null>(null)
 const message = ref<string | null>(null)
+const hasTriggerTimestamp = computed(() =>
+  Number.isFinite(new Date(page.value?.generated_at ?? Number.NaN).getTime()),
+)
 const selectedStudentNumber = computed(() => selectedRow.value?.student_number ?? '')
 const selectedRow = computed(
   () => page.value?.items.find((s) => s.student_id === selectedStudent.value) ?? null,
@@ -100,16 +106,29 @@ function formatError(err: unknown): string {
 }
 
 async function load(nextPage = currentPage.value): Promise<void> {
+  if (isLoading.value || selectedStudent.value !== null) return
+  const version = ++watchlistVersion
+  const isCurrent = () => version === watchlistVersion
   isLoading.value = true
   error.value = null
   try {
-    page.value = await listAtRiskStudents({ limit: pageSize, offset: (nextPage - 1) * pageSize })
+    const result = await listAtRiskStudents({ limit: pageSize, offset: (nextPage - 1) * pageSize })
+    if (!isCurrent()) return
+    page.value = result
     currentPage.value = nextPage
+    failedPage.value = null
   } catch (err) {
-    error.value = formatError(err)
+    if (isCurrent()) {
+      error.value = formatError(err)
+      failedPage.value = nextPage
+    }
   } finally {
-    isLoading.value = false
+    if (isCurrent()) isLoading.value = false
   }
+}
+
+function reloadWatchlist(): void {
+  void load(failedPage.value ?? currentPage.value)
 }
 
 function isCurrentDetail(studentId: string, version: number): boolean {
@@ -120,6 +139,7 @@ function resetDetail(): void {
   notes.value = []
   triggerRows.value = []
   noteText.value = ''
+  uncertainNote.value = null
   message.value = null
   noteActionError.value = null
   notesError.value = null
@@ -135,39 +155,58 @@ function closeDetail(): void {
   resetDetail()
 }
 
-async function loadNotes(studentId: string, version: number): Promise<void> {
+async function loadNotes(studentId: string, version: number): Promise<boolean> {
+  if (!isCurrentDetail(studentId, version) || notesLoading.value) return false
   notesError.value = null
   notesLoading.value = true
   try {
     const result = await listEwsFollowUps(studentId)
-    if (isCurrentDetail(studentId, version)) notes.value = result
+    if (!isCurrentDetail(studentId, version)) return false
+    notes.value = result
+    return true
   } catch (err) {
     if (isCurrentDetail(studentId, version)) {
       notes.value = []
       notesError.value = formatError(err)
     }
+    return false
   } finally {
     if (isCurrentDetail(studentId, version)) notesLoading.value = false
   }
 }
 
 async function loadTriggerRows(studentId: string, version: number): Promise<void> {
-  if (!canViewReports.value) return
+  if (!canViewReports.value || !isCurrentDetail(studentId, version) || triggersLoading.value) return
+  triggersError.value = null
   triggersLoading.value = true
   try {
-    const windowDays = page.value?.effective_window_days ?? 30
-    const ends = new Date()
-    const starts = new Date(ends.getTime() - windowDays * 24 * 60 * 60 * 1000)
+    const snapshot = page.value
+    const ends = new Date(snapshot?.generated_at ?? Number.NaN)
+    if (!snapshot || !Number.isFinite(ends.getTime())) {
+      triggersError.value =
+        'Waktu daftar pantauan belum tersedia. Tutup panel lalu muat ulang daftar pantauan.'
+      return
+    }
+    // Use the same Jakarta calendar day as the server's watchlist, even
+    // when the phone clock is wrong or the drawer is opened after midnight.
+    const starts = new Date(ends.getTime() - snapshot.effective_window_days * 24 * 60 * 60 * 1000)
     const query = {
       starts_on: watchlistDate(starts),
       ends_on: watchlistDate(ends),
+      opened_through: ends.toISOString(),
       timezone_name: watchlistTimezone,
       student_id: studentId,
       limit: triggerLimit,
     }
     // Filter before pagination; recent present sessions must not hide older triggers.
     const [absences, lateArrivals] = await Promise.all([
-      listAttendanceReportRows({ ...query, status: 'absent' }),
+      // Like the watchlist, only use absences from finalized sessions.
+      // Keep the cutoff fixed even when this drawer is opened later.
+      listAttendanceReportRows({
+        ...query,
+        status: 'absent',
+        closed_through: query.opened_through,
+      }),
       listAttendanceReportRows({ ...query, status: 'late' }),
     ])
     if (isCurrentDetail(studentId, version) && canViewReports.value) {
@@ -185,6 +224,7 @@ async function loadTriggerRows(studentId: string, version: number): Promise<void
 }
 
 function openStudent(studentId: string): void {
+  if (isLoading.value || !page.value?.items.some((item) => item.student_id === studentId)) return
   const version = ++detailVersion
   resetDetail()
   selectedStudent.value = studentId
@@ -192,13 +232,44 @@ function openStudent(studentId: string): void {
   void loadTriggerRows(studentId, version)
 }
 
+async function retryNotes(): Promise<void> {
+  const studentId = selectedStudent.value
+  const version = detailVersion
+  if (!studentId || isSavingNotes.value) return
+  if (await loadNotes(studentId, version)) {
+    if (isCurrentDetail(studentId, version) && uncertainNote.value === 'check') {
+      uncertainNote.value = 'reviewed'
+    }
+  }
+}
+
+function allowNoteResend(): void {
+  if (uncertainNote.value === 'reviewed' && !notesLoading.value && !notesError.value) {
+    uncertainNote.value = null
+  }
+}
+
+function retryTriggers(): void {
+  const studentId = selectedStudent.value
+  if (!studentId || !hasTriggerTimestamp.value) return
+  void loadTriggerRows(studentId, detailVersion)
+}
+
 async function saveNoteAction(
   action: (studentId: string) => Promise<unknown>,
   afterSave?: () => void,
+  creating = false,
 ): Promise<void> {
   const studentId = selectedStudent.value
   const version = detailVersion
-  if (!studentId || !canFollowUp.value || isSavingNotes.value || notesLoading.value) return
+  if (
+    !studentId ||
+    !canFollowUp.value ||
+    isSavingNotes.value ||
+    notesLoading.value ||
+    notesError.value
+  )
+    return
   isSavingNotes.value = true
   noteActionError.value = null
   message.value = null
@@ -208,7 +279,15 @@ async function saveNoteAction(
     afterSave?.()
     await loadNotes(studentId, version)
   } catch (err) {
-    if (isCurrentDetail(studentId, version)) noteActionError.value = formatError(err)
+    if (isCurrentDetail(studentId, version)) {
+      const definitivelyRejected =
+        err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408
+      if (creating && !definitivelyRejected) {
+        uncertainNote.value = 'check'
+      } else {
+        noteActionError.value = formatError(err)
+      }
+    }
   } finally {
     if (isCurrentDetail(studentId, version)) isSavingNotes.value = false
   }
@@ -216,13 +295,14 @@ async function saveNoteAction(
 
 function addNote(): void {
   const draft = noteText.value.trim()
-  if (!draft) return
+  if (!draft || uncertainNote.value) return
   void saveNoteAction(
     (studentId) => createEwsFollowUp(studentId, draft),
     () => {
       noteText.value = ''
       message.value = 'Catatan tindak lanjut tersimpan.'
     },
+    true,
   )
 }
 
@@ -237,6 +317,10 @@ function markDone(note: EwsFollowUp): void {
 }
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  watchlistVersion += 1
+  detailVersion += 1
+})
 </script>
 
 <template>
@@ -248,9 +332,19 @@ onMounted(() => void load())
     >
       <template #actions>
         <UiButton
+          variant="secondary"
+          type="button"
+          data-testid="reload-ews-watchlist"
+          :disabled="isLoading"
+          @click="reloadWatchlist"
+        >
+          {{ error ? 'Coba lagi muat daftar pantauan' : 'Muat ulang daftar pantauan' }}
+        </UiButton>
+        <UiButton
           v-if="canFollowUp && (page?.items.length ?? 0) > 0"
           variant="primary"
           type="button"
+          :disabled="isLoading"
           @click="page && openStudent(page.items[0].student_id)"
           >Buka detail siswa pertama</UiButton
         >
@@ -261,8 +355,13 @@ onMounted(() => void load())
       {{ page.effective_absence_pct_threshold }}% · ambang terlambat
       {{ page.effective_late_count_threshold }} kali
     </p>
-    <p v-if="isLoading" class="st-table__muted">Memuat daftar pantauan…</p>
-    <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
+    <p v-if="isLoading" class="st-table__muted" role="status">Memuat daftar pantauan…</p>
+    <p v-if="error" class="st-alert st-alert--error" role="alert">
+      <template v-if="page && failedPage !== null">
+        Halaman {{ failedPage }} belum dapat dimuat. Masih menampilkan halaman {{ currentPage }}.
+      </template>
+      {{ error }}
+    </p>
 
     <div v-if="page" class="st-kpi">
       <UiStat
@@ -289,7 +388,11 @@ onMounted(() => void load())
       title="Daftar pantauan siswa"
       subtitle="Siswa yang mencapai ambang ketidakhadiran atau keterlambatan dalam periode pantau."
     >
-      <UiDataTable caption="Siswa yang perlu perhatian" :busy="isLoading">
+      <UiDataTable
+        caption="Siswa yang perlu perhatian"
+        :busy="isLoading"
+        mobile-scroll-hint="Geser tabel ke samping untuk melihat status dan aksi."
+      >
         <thead>
           <tr>
             <th scope="col" class="st-table__numeric">No.</th>
@@ -361,6 +464,7 @@ onMounted(() => void load())
               <UiRowAction
                 title="Lihat detail siswa"
                 icon="view"
+                :disabled="isLoading"
                 @click="openStudent(st.student_id)"
               >
                 Detail siswa
@@ -419,7 +523,7 @@ onMounted(() => void load())
         </div>
         <div class="st-ewssec">
           <div class="st-ewssec__head">
-            <h3>Sesi terkait pemicu EWS</h3>
+            <h3>Sesi terkait pemicu EWS (WIB)</h3>
             <span v-if="canViewReports && !triggersLoading && !triggersError" class="st-chip"
               >{{ triggerRows.length }} sesi ditampilkan</span
             >
@@ -427,10 +531,23 @@ onMounted(() => void load())
           <p v-if="!canViewReports" class="st-table__muted">
             Rincian sesi membutuhkan izin Lihat Laporan. Ringkasan pemicu di atas tetap tersedia.
           </p>
-          <p v-else-if="triggersLoading" class="st-table__muted">Memuat sesi terkait…</p>
-          <p v-else-if="triggersError" class="st-alert st-alert--error" role="alert">
-            Rincian sesi belum dapat dimuat. {{ triggersError }}
+          <p v-else-if="triggersLoading" class="st-table__muted" role="status">
+            Memuat sesi terkait…
           </p>
+          <div v-else-if="triggersError">
+            <p class="st-alert st-alert--error" role="alert">
+              Rincian sesi belum dapat dimuat. {{ triggersError }}
+            </p>
+            <UiButton
+              v-if="hasTriggerTimestamp"
+              variant="secondary"
+              type="button"
+              data-testid="retry-ews-triggers"
+              @click="retryTriggers"
+            >
+              Coba lagi muat sesi terkait
+            </UiButton>
+          </div>
           <ol v-else-if="triggerRows.length" class="st-ewslist">
             <li
               v-for="(row, idx) in triggerRows"
@@ -441,7 +558,8 @@ onMounted(() => void load())
               <div>
                 <p class="st-listrow__title">{{ row.subject || 'Sesi praktikum' }}</p>
                 <p class="st-listrow__desc">
-                  {{ formatDateTimeLocal(row.session_opened_at) }} · {{ row.laboratory_name }}
+                  {{ formatDateTime(row.session_opened_at, watchlistTimezone) }} ·
+                  {{ row.laboratory_name }}
                 </p>
                 <p class="st-listrow__desc">
                   {{ sourceLabel(row.source) }}{{ row.note ? ` · ${row.note}` : '' }}
@@ -465,9 +583,20 @@ onMounted(() => void load())
           </div>
         </div>
         <p v-if="notesLoading" class="st-table__muted" role="status">Memuat tindak lanjut…</p>
-        <p v-else-if="notesError" class="st-alert st-alert--error" role="alert">
-          Riwayat tindak lanjut belum dapat dimuat. {{ notesError }}
-        </p>
+        <div v-else-if="notesError">
+          <p class="st-alert st-alert--error" role="alert">
+            Riwayat tindak lanjut belum dapat dimuat. {{ notesError }}
+          </p>
+          <UiButton
+            variant="secondary"
+            type="button"
+            data-testid="retry-ews-notes"
+            :disabled="isSavingNotes"
+            @click="retryNotes"
+          >
+            Coba lagi muat riwayat
+          </UiButton>
+        </div>
         <p v-else-if="!notes.length" class="st-table__muted">Belum ada catatan tindak lanjut.</p>
         <ul v-else class="st-list">
           <li v-for="n in notes" :key="n.id" class="st-list__item" data-testid="ews-note">
@@ -475,7 +604,7 @@ onMounted(() => void load())
               <p class="st-listrow__title">{{ n.author_name ?? 'Petugas' }}</p>
               <p class="st-listrow__desc">
                 {{ n.status === 'done' ? 'Selesai' : 'Terbuka' }} ·
-                {{ formatDateTimeLocal(n.created_at) }}
+                {{ formatDateTime(n.created_at, watchlistTimezone) }}
               </p>
               <p>{{ n.note }}</p>
             </div>
@@ -489,6 +618,32 @@ onMounted(() => void load())
             >
           </li>
         </ul>
+        <div v-if="canFollowUp && uncertainNote" class="st-ewssec">
+          <p class="st-alert st-alert--warning" role="alert">
+            Catatan mungkin sudah tersimpan. Periksa riwayat terbaru sebelum mengirim ulang agar
+            tidak membuat duplikat.
+          </p>
+          <UiButton
+            v-if="uncertainNote === 'check' && !notesError"
+            variant="secondary"
+            type="button"
+            :disabled="notesLoading || isSavingNotes"
+            data-testid="check-ews-note-after-unknown"
+            @click="retryNotes"
+          >
+            Periksa riwayat terbaru
+          </UiButton>
+          <UiButton
+            v-else-if="uncertainNote === 'reviewed' && !notesError"
+            variant="secondary"
+            type="button"
+            :disabled="notesLoading || isSavingNotes"
+            data-testid="allow-ews-note-resend"
+            @click="allowNoteResend"
+          >
+            Sudah diperiksa, izinkan kirim ulang
+          </UiButton>
+        </div>
         <form
           v-if="canFollowUp"
           style="display: grid; gap: 8px; margin-top: 12px"
@@ -509,14 +664,16 @@ onMounted(() => void load())
             <RouterLink
               v-if="canViewReports && selectedStudentNumber"
               class="st-btnlink"
-              :to="`/app/reports?student_number=${selectedStudentNumber}`"
+              :to="{ path: '/app/reports', query: { student_number: selectedStudentNumber } }"
               >Lihat Laporan Siswa</RouterLink
             >
             <UiButton
               type="submit"
               variant="primary"
               data-testid="ews-note-save"
-              :disabled="isSavingNotes || notesLoading || !noteText.trim()"
+              :disabled="
+                isSavingNotes || notesLoading || !!notesError || !!uncertainNote || !noteText.trim()
+              "
             >
               {{ isSavingNotes ? 'Menyimpan…' : 'Tambah tindak lanjut' }}
             </UiButton>
@@ -525,7 +682,7 @@ onMounted(() => void load())
         <RouterLink
           v-else-if="canViewReports && selectedStudentNumber"
           class="st-link"
-          :to="`/app/reports?student_number=${selectedStudentNumber}`"
+          :to="{ path: '/app/reports', query: { student_number: selectedStudentNumber } }"
           >Lihat Laporan Siswa</RouterLink
         >
       </div>

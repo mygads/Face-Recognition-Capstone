@@ -69,12 +69,95 @@ jobs:
         working-directory: apps/web
 
       - name: Run lint, type checks, and unit tests
+        env:
+          # Enable the isolated-schema PostgreSQL enrollment race tests.
+          PRESENSI_TEST_ENROLLMENT_POSTGRES_URL: postgresql+psycopg://presensi_ci:presensi_ci@localhost:5432/presensi_ci
         run: python scripts/check.py
+
+      - name: Build deployable frontend
+        run: npm run build
+        working-directory: apps/web
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
         working-directory: apps/web
 
-      - name: Run Playwright E2E smoke tests
-        run: npm run test:e2e
-        working-directory: apps/web
+      - name: Run Playwright E2E smoke tests including real Core login
+        shell: bash
+        env:
+          APP_ENV: test
+          JWT_SESSION_COOKIE_SECURE: "false" # HTTP on loopback only
+          PRESENSI_RETENTION_SWEEP_HOURS: "0"
+          PRESENSI_E2E_LIVE: "1"
+          PRESENSI_E2E_API_URL: http://127.0.0.1:8000
+          API_PROXY_TARGET: http://127.0.0.1:8000
+        run: |
+          set -euo pipefail
+          export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(48))')"
+          export PRESENSI_E2E_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          python - <<'PY'
+          import os
+          from presensi_api.api.security.passwords import hash_password
+          from presensi_api.db.models import User, UserRole
+          from presensi_api.db.seed_roles import role_id_for_code
+          from presensi_api.db.session import get_session_factory
+
+          # PostgreSQL here is an ephemeral GitHub Actions service, never a school DB.
+          with get_session_factory().begin() as db:
+              user = User(
+                  email="admin@local.test",
+                  full_name="Synthetic CI Admin",
+                  password_hash=hash_password(os.environ["PRESENSI_E2E_PASSWORD"]),
+              )
+              db.add(user)
+              db.flush()
+              db.add(UserRole(user_id=user.id, role_id=role_id_for_code("ADMIN")))
+          PY
+          python - <<'PY'
+          import socket
+
+          with socket.socket() as probe:
+              try:
+                  probe.bind(("127.0.0.1", 8000))
+              except OSError as exc:
+                  raise SystemExit(f"Synthetic Core cannot bind loopback port 8000: {exc}") from None
+          PY
+          python -m uvicorn presensi_api.main:app --host 127.0.0.1 --port 8000 --no-access-log &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true; wait "$api_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in {1..30}; do
+            if ! kill -0 "$api_pid" 2>/dev/null; then
+              echo 'Synthetic Core exited before its health check passed.' >&2
+              exit 1
+            fi
+            if python - <<'PY'
+          import http.client
+          import json
+
+          conn = http.client.HTTPConnection("127.0.0.1", 8000, timeout=1)
+          try:
+              conn.request("GET", "/api/v1/health")
+              response = conn.getresponse()
+              if response.status != 200:
+                  raise SystemExit(1)
+              payload = json.loads(response.read(4096))
+              raise SystemExit(0 if isinstance(payload, dict) and payload.get("status") == "ok" else 1)
+          except (OSError, ValueError, http.client.HTTPException):
+              raise SystemExit(1) from None
+          finally:
+              conn.close()
+          PY
+            then
+              if kill -0 "$api_pid" 2>/dev/null; then
+                ready=1
+                break
+              fi
+            fi
+            sleep 0.25
+          done
+          if [[ "$ready" != 1 ]]; then
+            echo 'Synthetic Core failed to start for live Playwright smoke.' >&2
+            exit 1
+          fi
+          npm --prefix apps/web run test:e2e

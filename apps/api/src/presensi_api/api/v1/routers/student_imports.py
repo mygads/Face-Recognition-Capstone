@@ -230,6 +230,8 @@ def _validate_rows(
     headers: list[str],
     source_rows: list[ImportSourceRow],
     mappings: tuple[str, str, str],
+    *,
+    lock_classes: bool = False,
 ) -> ValidatedImport:
     number_index, name_index, class_index = _resolve_mapping(headers, mappings)
 
@@ -288,16 +290,15 @@ def _validate_rows(
         if identifier and identifier in existing_identifiers:
             row["errors"].append("NIS/NISN sudah terdaftar.")
 
-    matched_classes = (
-        session.scalars(
-            select(SchoolClass).where(
-                func.lower(SchoolClass.code).in_(class_codes),
-                SchoolClass.is_active.is_(True),
-            )
-        ).all()
-        if class_codes
-        else []
+    class_query = select(SchoolClass).where(
+        func.lower(SchoolClass.code).in_(class_codes),
+        SchoolClass.is_active.is_(True),
     )
+    if lock_classes:
+        # Recheck the active/code predicates on PostgreSQL after a concurrent
+        # class edit. Hold the matched rows until roster links are committed.
+        class_query = class_query.order_by(SchoolClass.id).with_for_update()
+    matched_classes = session.scalars(class_query).all() if class_codes else []
     classes_by_code: dict[str, list[SchoolClass]] = {}
     for school_class in matched_classes:
         classes_by_code.setdefault(school_class.code.casefold(), []).append(
@@ -352,10 +353,14 @@ async def _validated_import(
     session: Session,
     upload: UploadFile,
     columns: tuple[str, str, str],
+    *,
+    lock_classes: bool = False,
 ) -> ValidatedImport:
     try:
         headers, rows = await _read_upload(upload)
-        return _validate_rows(session, headers, rows, columns)
+        return _validate_rows(
+            session, headers, rows, columns, lock_classes=lock_classes
+        )
     finally:
         await upload.close()
 
@@ -436,6 +441,7 @@ async def commit_student_import(
         session,
         upload,
         _mapping(student_number_column, full_name_column, class_code_column),
+        lock_classes=True,
     )
     if not validated.response.can_commit:
         details = [

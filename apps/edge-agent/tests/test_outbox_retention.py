@@ -7,7 +7,7 @@ hits disk-full and *pending* events can no longer be queued.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -55,6 +55,59 @@ def test_dead_letter_auto_trims_oldest_beyond_cap(tmp_path: Path) -> None:
         assert len(rows) == 5
     finally:
         outbox.close()
+
+
+def test_reopen_applies_lower_dead_letter_cap_without_touching_pending(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "queue.sqlite3"
+    initial = EventOutbox(path, max_pending=5, max_dead_letter=5)
+    try:
+        pending_ids = [initial.enqueue(_payload()) for _ in range(3)]
+        terminal_ids = [initial.enqueue(_payload())]
+        initial.dead_letter(terminal_ids[0], status_code=400)
+        for _ in range(4):
+            terminal_ids.append(initial.enqueue(_payload()))
+            initial.dead_letter(terminal_ids[-1], status_code=400)
+        initial.retry(
+            pending_ids[0],
+            max_delay_seconds=20,
+            status_code=503,
+            retry_after_seconds=15,
+        )
+        pending_before = initial._db.execute(
+            "SELECT * FROM edge_event_outbox WHERE status = 'pending' "
+            "ORDER BY queue_seq"
+        ).fetchall()
+        assert initial.counts() == (3, 5)
+    finally:
+        initial.close()
+
+    reopened = EventOutbox(path, max_pending=5, max_dead_letter=2)
+    try:
+        assert reopened.counts() == (3, 2)
+        terminal_after = reopened._db.execute(
+            "SELECT event_id FROM edge_event_outbox WHERE status = 'dead_letter' "
+            "ORDER BY queue_seq"
+        ).fetchall()
+        assert [row["event_id"] for row in terminal_after] == [
+            str(value) for value in terminal_ids[-2:]
+        ]
+        pending_after = reopened._db.execute(
+            "SELECT * FROM edge_event_outbox WHERE status = 'pending' "
+            "ORDER BY queue_seq"
+        ).fetchall()
+        assert [tuple(row) for row in pending_after] == [
+            tuple(row) for row in pending_before
+        ]
+        due_at = datetime.fromisoformat(pending_after[0]["next_attempt_at"])
+        assert reopened.due(now=due_at - timedelta(milliseconds=1)) == []
+        due = reopened.due(now=due_at)
+        assert [item.event_id for item in due] == pending_ids
+        assert due[0].attempts == 1
+        assert due[0].last_error_status == 503
+    finally:
+        reopened.close()
 
 
 def test_purge_dead_letter_keeps_newest_and_reports_count(tmp_path: Path) -> None:

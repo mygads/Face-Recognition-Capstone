@@ -1,8 +1,8 @@
 from datetime import date
-from typing import Literal
+from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, ConfigDict, Field, field_validator, model_validator
 
 from presensi_api.api.v1.schemas.common import ApiSchema
 
@@ -157,6 +157,18 @@ class TeacherAssignmentRequest(ApiSchema):
     starts_on: date | None = None
     ends_on: date | None = None
     is_substitute: bool = False
+
+    @model_validator(mode="after")
+    def validate_period(self) -> Self:
+        if (
+            self.starts_on is not None
+            and self.ends_on is not None
+            and self.ends_on < self.starts_on
+        ):
+            raise ValueError(
+                "Tanggal akhir penugasan tidak boleh sebelum tanggal mulai."
+            )
+        return self
 
 
 class ClassLaboratoryRequest(ApiSchema):

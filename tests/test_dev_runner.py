@@ -3,7 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-from pytest import MonkeyPatch, fail, raises
+from pytest import CaptureFixture, MonkeyPatch, fail, raises
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "dev.py"
 SPEC = importlib.util.spec_from_file_location("presensi_dev_runner", SCRIPT)
@@ -34,6 +34,16 @@ def test_dev_up_runs_migrations_roles_and_bootstrap_after_compose(
     ]
     assert calls[2][-1] == "presensi_api.db.seed_roles"
     assert calls[3][-1] == "presensi_api.auth.bootstrap_admin"
+    assert calls[4] == [
+        "docker",
+        "compose",
+        "up",
+        "--no-build",
+        "--no-recreate",
+        "--wait",
+        "--wait-timeout",
+        "120",
+    ]
 
 
 def test_named_dev_up_uses_one_project_for_start_migration_roles_and_admin(
@@ -78,7 +88,55 @@ def test_named_dev_up_uses_one_project_for_start_migration_roles_and_admin(
             "-m",
             "presensi_api.auth.bootstrap_admin",
         ],
+        [
+            *project,
+            "--profile",
+            "central",
+            "--profile",
+            "web-container",
+            "up",
+            "--no-build",
+            "--no-recreate",
+            "--wait",
+            "--wait-timeout",
+            "120",
+        ],
     ]
+
+
+def test_dev_up_does_not_report_ready_when_application_unhealthy(
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+) -> None:
+    calls: list[list[str]] = []
+
+    def command_result(command: list[str]) -> int:
+        calls.append(command)
+        # Successful migration/bootstrap are not proof the long-lived API is healthy.
+        return 7 if "--wait" in command else 0
+
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: None)
+    monkeypatch.setattr(dev_runner, "run", command_result)
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/dev.py", "dev-up", "--compose-project", "lab-pilot"]
+    )
+
+    assert dev_runner.main() == 1
+    assert calls[-2][-1] == "presensi_api.auth.bootstrap_admin"
+    assert calls[-1] == [
+        "docker",
+        "compose",
+        "--project-name",
+        "lab-pilot",
+        "up",
+        "--no-build",
+        "--no-recreate",
+        "--wait",
+        "--wait-timeout",
+        "120",
+    ]
+    diagnostic = capsys.readouterr().err
+    assert "docker compose --project-name lab-pilot ps" in diagnostic
 
 
 def test_named_down_targets_project_without_removing_volumes(

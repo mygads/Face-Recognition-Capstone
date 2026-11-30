@@ -1,10 +1,7 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import { stubNoActiveBrowserSession } from './session-fixture'
 
-test('AI_EDGE dashboard shows its single preview and accepted student identity', async ({
-  page,
-  baseURL,
-}) => {
+async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
   if (!baseURL) throw new Error('Camera preview fixture requires a Playwright baseURL')
   const origin = new URL(baseURL).origin
   let attendanceRecorded = false
@@ -192,6 +189,21 @@ test('AI_EDGE dashboard shows its single preview and accepted student identity',
   await expect(page.getByTestId('camera-preview-link')).toBeVisible({ timeout: 5000 })
   await page.getByTestId('camera-preview-link').click()
 
+  return {
+    accept() {
+      recognitionState = 'accepted'
+    },
+    record() {
+      attendanceRecorded = true
+    },
+  }
+}
+
+test('AI_EDGE dashboard shows its single preview and accepted student identity', async ({
+  page,
+  baseURL,
+}) => {
+  const preview = await openSyntheticPreview(page, baseURL)
   await expect(page.getByRole('heading', { name: 'Preview Kamera Presensi' })).toBeVisible()
   await expect(page.getByRole('img', { name: 'Preview langsung kamera presensi' })).toBeVisible()
   // Fixture frame berukuran 1×1 px, jadi mesh wajah lokal memang tidak dapat dibuat.
@@ -212,16 +224,62 @@ test('AI_EDGE dashboard shows its single preview and accepted student identity',
   await page.getByRole('button', { name: 'Keluar layar penuh' }).click()
   await expect(candidatePanel).toContainText('Yoga')
 
-  recognitionState = 'accepted'
+  preview.accept()
   await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
   await expect(page.getByTestId('preview-stream-img')).toHaveCount(1)
 
   await page.getByRole('button', { name: 'Layar penuh' }).click()
   await expect(page.locator('.camera-preview-view__layout')).toBeVisible()
   await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
-  attendanceRecorded = true
+  preview.record()
   await expect(page.getByRole('heading', { name: 'Yoga' })).toBeVisible({
     timeout: 5000,
   })
   await expect(page.getByText('Presensi sudah tercatat sebagai hadir.')).toBeVisible()
+})
+
+test('AI_EDGE preview keeps video live if its mesh worker fails and retries only the overlay', async ({
+  page,
+  baseURL,
+}) => {
+  await page.addInitScript(() => {
+    const NativeWorker = window.Worker
+    let failFirstMesh = true
+    window.Worker = class extends NativeWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        if (options?.name === 'presensi-face-mesh' && failFirstMesh) {
+          failFirstMesh = false
+          throw new Error('Injected browser worker startup failure')
+        }
+        super(url, options)
+      }
+    }
+  })
+  const preview = await openSyntheticPreview(page, baseURL)
+
+  const stream = page.getByTestId('preview-stream-img')
+  const before = await stream.getAttribute('src')
+  const warning = page.getByTestId('preview-mesh-unavailable')
+  await expect(warning).toContainText('Status presensi tidak berubah.')
+  await expect(stream).toBeVisible()
+  await expect(page.getByTestId('face-overlay')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Coba ulang garis bantu' }).click()
+  await expect(warning).toHaveCount(0)
+  expect(await stream.getAttribute('src')).toBe(before)
+  preview.accept()
+  await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
+})
+
+test('lab preview opens when static AbortSignal composition helpers are unavailable', async ({
+  page,
+  baseURL,
+}) => {
+  await page.addInitScript(() => {
+    for (const name of ['timeout', 'any']) {
+      Object.defineProperty(AbortSignal, name, { configurable: true, value: undefined })
+    }
+  })
+  await openSyntheticPreview(page, baseURL)
+  await expect(page.getByRole('img', { name: 'Preview langsung kamera presensi' })).toBeVisible()
+  await expect(page.getByText('Wajah terlihat jelas', { exact: true })).toBeVisible()
 })

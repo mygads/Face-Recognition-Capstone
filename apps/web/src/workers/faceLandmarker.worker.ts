@@ -6,6 +6,7 @@ type InitializeMessage = {
   modelUrl: string
   wasmLoaderPath: string
   wasmBinaryPath: string
+  preferCpu?: boolean
 }
 
 type FrameMessage = {
@@ -57,22 +58,15 @@ async function initialize(message: InitializeMessage): Promise<void> {
     }
     const modelBuffer = new Uint8Array(await response.arrayBuffer())
 
+    const create = (delegate: 'GPU' | 'CPU') =>
+      createLandmarker(modelBuffer, delegate, message.wasmLoaderPath, message.wasmBinaryPath)
+    activeDelegate = message.preferCpu ? 'CPU' : 'GPU'
     try {
-      landmarker = await createLandmarker(
-        modelBuffer,
-        'GPU',
-        message.wasmLoaderPath,
-        message.wasmBinaryPath,
-      )
-      activeDelegate = 'GPU'
-    } catch {
-      landmarker = await createLandmarker(
-        modelBuffer,
-        'CPU',
-        message.wasmLoaderPath,
-        message.wasmBinaryPath,
-      )
+      landmarker = await create(activeDelegate)
+    } catch (error) {
+      if (activeDelegate === 'CPU') throw error
       activeDelegate = 'CPU'
+      landmarker = await create(activeDelegate)
     }
 
     workerScope.postMessage({ type: 'ready', delegate: activeDelegate })
@@ -115,7 +109,7 @@ function processFrame(message: FrameMessage): void {
   } catch {
     workerScope.postMessage({
       type: 'error',
-      message: 'Mesh wajah berhenti. Muat ulang preview untuk mencoba lagi.',
+      message: 'Mesh wajah berhenti saat memeriksa frame.',
     })
   } finally {
     bitmap.close()

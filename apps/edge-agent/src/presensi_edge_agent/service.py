@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 from presensi_edge_agent.api import (
@@ -45,6 +46,10 @@ from recognition_core.domain import GalleryEntry, TrackDecision
 from recognition_core.opencv_models import SFaceModel
 
 logger = logging.getLogger("presensi_edge_agent")
+
+# Match the preview's stale-frame window; merely opening a driver does not
+# demonstrate that it has delivered a usable image.
+_CAMERA_STATUS_FRAME_MAX_AGE_SECONDS = 3.0
 
 
 class CameraSource(Protocol):
@@ -97,15 +102,7 @@ class EdgeService:
         self.api = api
         self.camera_metrics = CameraRuntimeMetrics(config.camera.fps)
         if isinstance(api, CoreApiClient):
-            api.set_camera_status_provider(
-                lambda: (
-                    "disabled"
-                    if not self._camera_enabled
-                    else "online"
-                    if self._camera_open
-                    else "offline"
-                )
-            )
+            api.set_camera_status_provider(self._camera_status_snapshot)
             api.set_camera_metrics_provider(self.camera_metrics.snapshot)
             api.set_latency_summary_provider(self._latency_summary_snapshot)
             api.set_queue_status_provider(self._queue_status_snapshot)
@@ -123,12 +120,19 @@ class EdgeService:
         self._frame_condition = threading.Condition()
         self._latest_frame: object | None = None
         self._latest_frame_at = 0.0
+        self._latest_frame_at_utc: datetime | None = None
         self._frame_sequence = 0
+        self._camera_generation = 0
+        self._decision_policy_epoch = 0
+        self._preview_attendance_lock = threading.Lock()
         self._active_session_id: UUID | None = None
         self._active_bundle: SessionCacheBundle | None = None
         self._preview_bundle: SessionCacheBundle | None = None
         self._gallery: tuple[GalleryEntry, ...] = ()
         self._last_decision: tuple[str, str | None, str | None] | None = None
+        self._queue_full_retry: (
+            tuple[tuple[str, str | None, str | None], float, int] | None
+        ) = None
         self._calibration_recognizer: FrameRecognizer | None = None
         self._preview_recognizer: FrameRecognizer | None = None
         self._last_preview_probe_at = 0.0
@@ -147,15 +151,39 @@ class EdgeService:
             else None
         )
 
-    def _queue_status_snapshot(self) -> dict[str, object]:
-        pending, dead_letter = self.outbox.counts()
+    def _queue_status_snapshot(self) -> dict[str, object] | None:
+        try:
+            pending, dead_letter = self.outbox.counts()
+        except sqlite3.Error as exc:
+            # Queue depth is optional. Do not block heartbeat and the worker's
+            # subsequent delivery on an unavailable measurement.
+            log_event(
+                logger,
+                logging.WARNING,
+                "heartbeat_queue_metrics_unavailable",
+                exception_type=type(exc).__name__,
+            )
+            return None
         return {
             "pending_events": pending,
             "dead_letter_events": dead_letter,
         }
 
+    def _camera_status_snapshot(self) -> Literal["online", "offline", "disabled"]:
+        with self._frame_condition:
+            if not self._camera_enabled:
+                return "disabled"
+            if (
+                self._camera_open
+                and self._latest_frame is not None
+                and time.monotonic() - self._latest_frame_at
+                < _CAMERA_STATUS_FRAME_MAX_AGE_SECONDS
+            ):
+                return "online"
+            return "offline"
+
     def _latency_summary_snapshot(self) -> dict[str, float] | None:
-        if not self._camera_enabled or not self._camera_open:
+        if self._camera_status_snapshot() != "online":
             return None
         return self.camera_metrics.latency_summary()
 
@@ -215,12 +243,17 @@ class EdgeService:
         if self.preview is not None:
             try:
                 self.preview.start()
-                self.preview.update_status(
-                    camera_open=False,
-                    session_active=False,
-                    recognition_state="starting",
-                    recognition_reason_code=None,
-                )
+                with self._frame_condition:
+                    # Core control may have arrived while the preview server
+                    # was starting. Keep the current pause visible.
+                    self.preview.update_status(
+                        camera_open=False,
+                        session_active=False,
+                        recognition_state=(
+                            "starting" if self._camera_enabled else "camera_disabled"
+                        ),
+                        recognition_reason_code=None,
+                    )
                 log_event(
                     logger,
                     logging.INFO,
@@ -251,20 +284,42 @@ class EdgeService:
             )
             self._capture_thread.start()
             last_sequence = 0
+            previous_generation: int | None = None
             while not self.stop_event.is_set():
                 captured = self._next_camera_frame(last_sequence)
                 if captured is None:
                     continue
-                last_sequence, frame, _captured_at = captured
-                if frame is None or not self._camera_enabled:
+                last_sequence, frame, _, captured_at_utc, generation = captured
+                if frame is None or not self._camera_generation_is_current(generation):
                     continue
+                if (
+                    previous_generation is not None
+                    and previous_generation != generation
+                ):
+                    self.recognizer.reset()
+                    for diagnostic in (
+                        self._preview_recognizer,
+                        self._calibration_recognizer,
+                    ):
+                        if diagnostic is not None:
+                            diagnostic.reset()
+                    self._last_decision = None
+                    self._queue_full_retry = None
+                previous_generation = generation
                 if self.preview is not None:
-                    self._update_camera_diagnostics(frame)
+                    self._update_camera_diagnostics(frame, camera_generation=generation)
+                    if not self._camera_generation_is_current(generation):
+                        continue
                 try:
-                    self._process_frame(frame)
+                    self._process_frame(
+                        frame,
+                        captured_at=captured_at_utc,
+                        camera_generation=generation,
+                    )
                 except Exception as exc:
                     self.recognizer.reset()
                     self._last_decision = None
+                    self._queue_full_retry = None
                     log_event(
                         logger,
                         logging.ERROR,
@@ -304,30 +359,38 @@ class EdgeService:
     def _capture_loop(self) -> None:
         try:
             while not self.stop_event.is_set():
-                if not self._camera_enabled:
-                    if self._camera_open:
-                        self.camera.close()
+                with self._frame_condition:
+                    enabled = self._camera_enabled
+                    generation = self._camera_generation
+                    camera_open = self._camera_open
+                    if not enabled:
                         self._camera_open = False
-                    self._publish_camera_frame(None)
-                    if self.preview is not None:
-                        self.preview.clear_frame()
-                        self.preview.update_diagnostic_candidate(None, None)
-                        self.preview.update_status(
-                            camera_open=False,
-                            recognition_state="camera_disabled",
-                            recognition_reason_code=None,
-                            display_name=None,
-                        )
+                if not enabled:
+                    if camera_open:
+                        self.camera.close()
+                    # The camera control already invalidated the frame and
+                    # preview. Closing a slow driver must not rewrite them.
                     self.stop_event.wait(0.25)
                     continue
                 try:
-                    if not self._camera_open:
+                    if not camera_open:
                         self.camera.open()
-                        self._camera_open = True
-                        if self.preview is not None:
-                            self.preview.update_status(camera_open=True)
+                        if not self._camera_generation_is_current(generation):
+                            self.camera.close()
+                            continue
                         actual_mode = self._reported_camera_mode() or {}
-                        self.camera_metrics.set_driver_mode(actual_mode)
+                        with self._frame_condition:
+                            opened_current = self._camera_generation_is_current(
+                                generation
+                            )
+                            if opened_current:
+                                self._camera_open = True
+                                if self.preview is not None:
+                                    self.preview.update_status(camera_open=True)
+                                self.camera_metrics.set_driver_mode(actual_mode)
+                        if not opened_current:
+                            self.camera.close()
+                            continue
                         log_event(
                             logger,
                             logging.INFO,
@@ -340,33 +403,53 @@ class EdgeService:
                             actual_height=actual_mode.get("height"),
                             actual_fps=actual_mode.get("fps"),
                         )
-                    ok, frame, read_duration_ms = read_camera_frame(
-                        self.camera, self.camera_metrics
-                    )
+                    if not self._camera_generation_is_current(generation):
+                        continue
+                    ok, frame, read_duration_ms = read_camera_frame(self.camera)
                     captured_at = time.monotonic()
+                    # Use the time the camera read completed for attendance.
+                    # A later inference/preview delay must not cross a cutoff
+                    # for an image already delivered by the camera.
+                    captured_at_utc = (
+                        datetime.now(UTC) if ok and frame is not None else None
+                    )
                     if self.performance is not None:
                         self.performance.observe("camera_read_ms", read_duration_ms)
                     if not ok or frame is None:
                         raise CameraUnavailableError("Camera frame read failed.")
-                    if self.performance is not None:
-                        self.performance.increment("camera_frames")
-                    self.camera_metrics.record_frame(frame)
-                    self._publish_camera_metrics()
-                    self._publish_camera_frame(frame, captured_at=captured_at)
+                    with self._frame_condition:
+                        if not self._camera_generation_is_current(generation):
+                            continue
+                        if self.performance is not None:
+                            self.performance.increment("camera_frames")
+                        self.camera_metrics.record_read_latency(read_duration_ms)
+                        self.camera_metrics.record_frame(frame)
+                        self._publish_camera_metrics()
+                        self._publish_camera_frame(
+                            frame,
+                            captured_at=captured_at,
+                            captured_at_utc=captured_at_utc,
+                            camera_generation=generation,
+                        )
                     if self.performance is not None:
                         self.performance.maybe_log()
                 except Exception as exc:
+                    with self._frame_condition:
+                        failure_current = self._camera_generation_is_current(generation)
+                        self._camera_open = False
+                        if failure_current:
+                            self._publish_camera_frame(None)
+                            if self.preview is not None:
+                                self.preview.clear_frame()
+                                self.preview.update_status(
+                                    camera_open=False,
+                                    recognition_state="camera_unavailable",
+                                    recognition_reason_code=None,
+                                    display_name=None,
+                                )
                     self.camera.close()
-                    self._camera_open = False
-                    self._publish_camera_frame(None)
-                    if self.preview is not None:
-                        self.preview.clear_frame()
-                        self.preview.update_status(
-                            camera_open=False,
-                            recognition_state="camera_unavailable",
-                            recognition_reason_code=None,
-                            display_name=None,
-                        )
+                    if not failure_current:
+                        continue
                     log_event(
                         logger,
                         logging.WARNING,
@@ -390,8 +473,8 @@ class EdgeService:
             captured = self._next_camera_frame(last_sequence)
             if captured is None:
                 continue
-            last_sequence, frame, captured_at = captured
-            if frame is None or not self._camera_enabled:
+            last_sequence, frame, captured_at, _, generation = captured
+            if frame is None or not self._camera_generation_is_current(generation):
                 preview.clear_frame()
                 continue
             if not (preview.has_active_viewer() or preview.has_kiosk_stream_consumer()):
@@ -408,19 +491,33 @@ class EdgeService:
                 )
 
     def _publish_camera_frame(
-        self, frame: object | None, *, captured_at: float | None = None
+        self,
+        frame: object | None,
+        *,
+        captured_at: float | None = None,
+        captured_at_utc: datetime | None = None,
+        camera_generation: int | None = None,
     ) -> None:
         with self._frame_condition:
+            if frame is None:
+                # The latest-frame buffer can overwrite this sentinel before
+                # inference sees it, but the next frame carries the new epoch.
+                self._camera_generation += 1
+            elif not self._camera_generation_is_current(camera_generation):
+                return
             self._latest_frame = frame
             self._latest_frame_at = (
                 time.monotonic() if captured_at is None else captured_at
+            )
+            self._latest_frame_at_utc = (
+                None if frame is None else captured_at_utc or datetime.now(UTC)
             )
             self._frame_sequence += 1
             self._frame_condition.notify_all()
 
     def _next_camera_frame(
         self, last_sequence: int
-    ) -> tuple[int, object | None, float] | None:
+    ) -> tuple[int, object | None, float, datetime | None, int] | None:
         with self._frame_condition:
             self._frame_condition.wait_for(
                 lambda: (
@@ -430,7 +527,38 @@ class EdgeService:
             )
             if self._frame_sequence <= last_sequence:
                 return None
-            return self._frame_sequence, self._latest_frame, self._latest_frame_at
+            return (
+                self._frame_sequence,
+                self._latest_frame,
+                self._latest_frame_at,
+                self._latest_frame_at_utc,
+                self._camera_generation,
+            )
+
+    def _camera_generation_is_current(self, generation: int | None) -> bool:
+        with self._frame_condition:
+            return (
+                self._camera_enabled
+                and not self.stop_event.is_set()
+                and (generation is None or generation == self._camera_generation)
+            )
+
+    def _set_camera_enabled(self, enabled: bool) -> None:
+        with self._frame_condition:
+            if self._camera_enabled == enabled:
+                return
+            self._camera_enabled = enabled
+            self._publish_camera_frame(None)
+            if self.preview is not None:
+                # The driver may still be inside a blocking read. Change the
+                # operator display as soon as the control invalidates the feed.
+                self.preview.clear_frame()
+                self.preview.update_status(
+                    camera_open=enabled and self._camera_open,
+                    recognition_state="starting" if enabled else "camera_disabled",
+                    recognition_reason_code=None,
+                    display_name=None,
+                )
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -452,7 +580,9 @@ class EdgeService:
             return None
         return mode if isinstance(mode, dict) else None
 
-    def _update_camera_diagnostics(self, frame: object) -> None:
+    def _update_camera_diagnostics(
+        self, frame: object, *, camera_generation: int | None = None
+    ) -> None:
         preview = self.preview
         if preview is None or not (
             preview.has_active_viewer() or preview.has_kiosk_hint_consumer()
@@ -461,6 +591,10 @@ class EdgeService:
         now = time.monotonic()
         if now - self._last_camera_inspection < 0.75:
             return
+        with self._frame_condition:
+            if not self._camera_generation_is_current(camera_generation):
+                return
+            generation = self._camera_generation
         self._last_camera_inspection = now
         try:
             if not self._camera_inspector_attempted:
@@ -480,24 +614,25 @@ class EdgeService:
             assert self._camera_frame_inspector is not None
             inspect_started = time.perf_counter_ns()
             observation = self._camera_frame_inspector.inspect(frame)
-            self.camera_metrics.set_quality_state(
-                observation.state, source="face_check"
-            )
-            self._publish_camera_metrics(force=True)
             if self.performance is not None:
                 self.performance.observe(
                     "camera_diagnostics_ms",
                     (time.perf_counter_ns() - inspect_started) / 1_000_000,
                 )
-            preview.update_camera_observation(observation.as_payload())
-            self._camera_inspector_error_reported = False
+            if self._publish_camera_diagnostic_observation(
+                preview, generation, observation.state, observation.as_payload()
+            ):
+                self._camera_inspector_error_reported = False
         except Exception as exc:
             message = (
                 "Model deteksi wajah belum tersedia. Jalankan installer model AI_EDGE."
                 if isinstance(exc, FileNotFoundError)
                 else "Pemeriksaan wajah gagal. Periksa model YuNet dan log agent."
             )
-            preview.update_camera_observation(
+            if not self._publish_camera_diagnostic_observation(
+                preview,
+                generation,
+                "unavailable",
                 {
                     "state": "unavailable",
                     "message": message,
@@ -505,10 +640,9 @@ class EdgeService:
                     "frame_height": 0,
                     "face_count": 0,
                     "faces": [],
-                }
-            )
-            self.camera_metrics.set_quality_state("unavailable", source="face_check")
-            self._publish_camera_metrics(force=True)
+                },
+            ):
+                return
             if not self._camera_inspector_error_reported:
                 log_event(
                     logger,
@@ -517,6 +651,23 @@ class EdgeService:
                     exception_type=type(exc).__name__,
                 )
                 self._camera_inspector_error_reported = True
+
+    def _publish_camera_diagnostic_observation(
+        self,
+        preview: LocalCameraPreview,
+        generation: int,
+        quality_state: str,
+        observation: dict[str, object],
+    ) -> bool:
+        # Serialize this small publication with pause/disconnect invalidation.
+        # Detection itself stays outside the lock, away from the capture path.
+        with self._frame_condition:
+            if not self._camera_generation_is_current(generation):
+                return False
+            self.camera_metrics.set_quality_state(quality_state, source="face_check")
+            self._publish_camera_metrics(force=True)
+            preview.update_camera_observation(observation)
+            return True
 
     def _publish_camera_metrics(self, *, force: bool = False) -> None:
         preview = self.preview
@@ -528,16 +679,30 @@ class EdgeService:
         self._last_camera_metrics_publish = now
         preview.update_camera_metrics(self.camera_metrics.snapshot())
 
-    def _process_frame(self, frame: object) -> None:
+    def _process_frame(
+        self,
+        frame: object,
+        *,
+        captured_at: datetime | None = None,
+        camera_generation: int | None = None,
+    ) -> None:
         bundle = self.cache.current()
         if bundle is None:
-            if self._active_session_id is not None:
+            session_ended = self._active_session_id is not None
+            if session_ended:
                 expired_session_id = str(self._active_session_id)
-                self._active_session_id = None
-                self._active_bundle = None
+                with self._preview_attendance_lock:
+                    self._active_session_id = None
+                    self._active_bundle = None
+                    if self.preview is not None:
+                        self.preview.update_attendance_result(None)
                 self._gallery = ()
                 self._last_decision = None
+                self._queue_full_retry = None
                 self.recognizer.reset()
+                if self._calibration_recognizer is not None:
+                    self._calibration_recognizer.reset()
+                    self._calibration_recognizer = None
                 if self.preview is not None:
                     self.preview.update_status(
                         session_active=False,
@@ -545,6 +710,7 @@ class EdgeService:
                         recognition_reason_code=None,
                         display_name=None,
                     )
+                    self.preview.clear_calibration_session()
                 log_event(
                     logger,
                     logging.WARNING,
@@ -557,7 +723,8 @@ class EdgeService:
                 return
             self._preview_bundle = None
             if self.preview is not None:
-                self.preview.clear_calibration_session()
+                if not session_ended:
+                    self.preview.clear_calibration_session()
                 self.preview.update_status(
                     session_active=False,
                     recognition_state="waiting_for_session",
@@ -573,12 +740,18 @@ class EdgeService:
             return
         session_changed = bundle.session_id != self._active_session_id
         cache_changed = (
-            self._active_bundle is None
+            session_changed
+            or self._active_bundle is None
             or bundle.generated_at != self._active_bundle.generated_at
         )
         if session_changed:
-            self._active_session_id = bundle.session_id
+            with self._preview_attendance_lock:
+                self._active_session_id = bundle.session_id
+                self._active_bundle = None
+                if self.preview is not None:
+                    self.preview.update_attendance_result(None)
             self._last_decision = None
+            self._queue_full_retry = None
             self.recognizer.reset()
             log_event(
                 logger,
@@ -591,7 +764,6 @@ class EdgeService:
             )
             if self.preview is not None:
                 self.preview.clear_calibration_session()
-                self.preview.update_attendance_result(None)
                 self.preview.update_status(
                     session_active=True,
                     recognition_state="waiting_for_calibration"
@@ -603,7 +775,15 @@ class EdgeService:
                 )
                 self.preview.update_diagnostic_candidate(None, None)
         if cache_changed:
-            if self._calibration_recognizer is not None:
+            next_gallery = bundle.gallery()
+            # Compare the existing in-memory entries only on cache refresh,
+            # without logging or retaining another copy of biometric templates.
+            templates_changed = (
+                self.preview is not None and self._gallery != next_gallery
+            )
+            if (session_changed or templates_changed) and (
+                self._calibration_recognizer is not None
+            ):
                 self._calibration_recognizer.reset()
                 self._calibration_recognizer = None
             if self._preview_recognizer is not None:
@@ -611,7 +791,7 @@ class EdgeService:
                 self._preview_recognizer = None
             self._last_preview_probe_at = 0.0
             self._preview_diagnostic_error_reported = False
-            self._gallery = bundle.gallery()
+            self._gallery = next_gallery
             if self.preview is not None:
                 self.preview.update_calibration_students(
                     tuple(
@@ -622,10 +802,20 @@ class EdgeService:
                     gallery_identity_count=len(
                         {entry.student_id for entry in self._gallery}
                     ),
+                    templates_changed=templates_changed,
                 )
-        self._active_bundle = bundle
+        with self._preview_attendance_lock:
+            self._active_bundle = bundle
+        captured_at = captured_at or datetime.now(UTC)
+        # Inference may see a newly opened session after this frame was read.
+        # Do not let that old frame consume the new session's match signature.
+        if (
+            bundle.session_starts_at is not None
+            and captured_at < bundle.session_starts_at
+        ):
+            return
         if self.preview is not None and self.preview.calibration_request() is not None:
-            self._process_calibration_frame(frame)
+            self._process_calibration_frame(frame, camera_generation=camera_generation)
             return
         if self.preview is not None:
             # Keep a low-rate, operator-only candidate preview available even
@@ -642,6 +832,9 @@ class EdgeService:
                 if now - self._last_preview_probe_at >= 1.0:
                     self._last_preview_probe_at = now
                     self._process_live_preview_candidate(frame, bundle)
+        policy_epoch = self._decision_policy_epoch
+        if policy_epoch % 2:
+            return  # A policy is durably saved but not yet active.
         if (
             self.config.recognition.min_top1_similarity is None
             or self.config.recognition.min_top1_top2_margin is None
@@ -654,8 +847,12 @@ class EdgeService:
                     display_name=None,
                 )
             return
-        captured_at = datetime.now(UTC)
         decision = self.recognizer.process(frame, self._gallery, captured_at)
+        if (
+            policy_epoch != self._decision_policy_epoch
+            or not self._camera_generation_is_current(camera_generation)
+        ):
+            return
         if self.preview is not None:
             display_name = None
             if (
@@ -671,12 +868,20 @@ class EdgeService:
                     None,
                 )
                 display_name = matched_student.full_name if matched_student else None
-            self.preview.update_status(
-                session_active=True,
-                recognition_state=decision.state,
-                recognition_reason_code=decision.decision.reason_code,
-                display_name=display_name,
-            )
+            with self._frame_condition:
+                # The display-name lookup above runs without the capture lock.
+                # A concurrent pause must win over this older recognition.
+                if (
+                    policy_epoch != self._decision_policy_epoch
+                    or not self._camera_generation_is_current(camera_generation)
+                ):
+                    return
+                self.preview.update_status(
+                    session_active=True,
+                    recognition_state=decision.state,
+                    recognition_reason_code=decision.decision.reason_code,
+                    display_name=display_name,
+                )
         if decision.state == "collecting":
             return
         signature = (
@@ -688,6 +893,17 @@ class EdgeService:
         )
         if signature == self._last_decision:
             return
+        capacity_version = self.outbox.capacity_version
+        full_retry = self._queue_full_retry
+        if full_retry is not None:
+            failed_signature, retry_at, failed_capacity_version = full_retry
+            if (
+                signature == failed_signature
+                and capacity_version == failed_capacity_version
+                and time.monotonic() < retry_at
+            ):
+                return
+            self._queue_full_retry = None
         payload = event_payload(
             decision,
             device_id=self.device_id,
@@ -701,17 +917,46 @@ class EdgeService:
         )
         require_attendance_recognizer(self.recognizer)
         try:
-            self.outbox.enqueue(payload)
+            # Publish "pending" before the sync worker may publish a terminal
+            # reply, and only after this generation durably queues the event.
+            # Neither lock protects model work or network I/O.
+            with self._preview_attendance_lock, self._frame_condition:
+                if (
+                    policy_epoch != self._decision_policy_epoch
+                    or not self._camera_generation_is_current(camera_generation)
+                ):
+                    return
+                self.outbox.enqueue(payload)
+                self._last_decision = signature
+                if self.preview is not None and payload.get("outcome") == "matched":
+                    live_bundle = self.cache.current()
+                    if (
+                        live_bundle is not None
+                        and live_bundle.session_id == bundle.session_id
+                    ):
+                        self.preview.update_attendance_result("pending")
         except OutboxFullError:
             # Transient pressure: the event was NOT durably queued, so the
-            # signature must stay open — the next frame retries instead of
-            # the walk-through being lost silently while the lab is offline.
+            # signature stays open. Pace only repeated identical decisions,
+            # without delaying a different student or flooding storage/logs
+            # with one failed admission per frame during an outage.
+            with self._frame_condition:
+                if policy_epoch != self._decision_policy_epoch:
+                    return
+                self._queue_full_retry = (
+                    signature,
+                    time.monotonic() + 0.5,
+                    capacity_version,
+                )
             log_event(logger, logging.ERROR, "event_queue_full")
             return
         except ValueError as exc:
             # Deterministically rejected payloads (contract violation) would
             # only spam the log on every frame; suppress like a duplicate.
-            self._last_decision = signature
+            with self._frame_condition:
+                if policy_epoch != self._decision_policy_epoch:
+                    return
+                self._last_decision = signature
             log_event(
                 logger,
                 logging.ERROR,
@@ -719,10 +964,18 @@ class EdgeService:
                 exception_type=type(exc).__name__,
             )
             return
-        self._last_decision = signature
-        if self.preview is not None and payload.get("outcome") == "matched":
-            self.preview.update_attendance_result("pending")
-        pending, _ = self.outbox.counts()
+        pending: int | None = None
+        try:
+            pending, _ = self.outbox.counts()
+        except sqlite3.Error as exc:
+            # The event is already committed. An optional telemetry read must
+            # not reset the decision and enqueue the same sighting again.
+            log_event(
+                logger,
+                logging.WARNING,
+                "event_queue_count_failed",
+                exception_type=type(exc).__name__,
+            )
         log_event(
             logger,
             logging.INFO,
@@ -839,10 +1092,16 @@ class EdgeService:
             build_pipeline(diagnostic_config), self.device_id, diagnostic_only=True
         )
 
-    def _process_calibration_frame(self, frame: object) -> None:
+    def _process_calibration_frame(
+        self, frame: object, *, camera_generation: int | None = None
+    ) -> None:
         preview = self.preview
         if preview is None:
             return
+        with self._frame_condition:
+            if not self._camera_generation_is_current(camera_generation):
+                return
+            generation = self._camera_generation
         try:
             if self._calibration_recognizer is None:
                 self._calibration_recognizer = self._create_calibration_recognizer()
@@ -853,45 +1112,53 @@ class EdgeService:
                 datetime.now(UTC),
             )
         except Exception:
-            preview.fail_calibration_sample("calibration_error")
             self._calibration_recognizer = None
+            with self._frame_condition:
+                if not self._camera_generation_is_current(generation):
+                    return
+                preview.fail_calibration_sample("calibration_error")
             log_event(logger, logging.ERROR, "local_calibration_probe_failed")
             return
         if decision.state == "collecting":
             return
         try:
-            request = preview.calibration_request()
-            if request is None:
-                return
-            if decision.state != "accepted" or decision.decision.student_id is None:
-                preview.fail_calibration_sample(
-                    decision.decision.reason_code
-                    or (
-                        "no_candidate"
-                        if decision.state == "rejected"
-                        else "liveness_inconclusive"
-                        if decision.state == "retry_frontal"
-                        else "try_again"
+            # A pause/reconnect may have cancelled the old request and
+            # the operator may already have started a new sample.
+            with self._frame_condition:
+                if not self._camera_generation_is_current(generation):
+                    return
+                request = preview.calibration_request()
+                if request is None:
+                    return
+                if decision.state != "accepted" or decision.decision.student_id is None:
+                    preview.fail_calibration_sample(
+                        decision.decision.reason_code
+                        or (
+                            "no_candidate"
+                            if decision.state == "rejected"
+                            else "liveness_inconclusive"
+                            if decision.state == "retry_frontal"
+                            else "try_again"
+                        )
                     )
+                    return
+                confidence = decision.decision.confidence
+                margin = decision.decision.margin
+                if confidence is None or margin is None:
+                    preview.fail_calibration_sample("invalid_score")
+                    return
+                phase = request["phase"]
+                expected_student_id = request["student_id"]
+                expected_identity_match = (
+                    str(decision.decision.student_id) == expected_student_id
+                    if phase == "genuine"
+                    else None
                 )
-                return
-            confidence = decision.decision.confidence
-            margin = decision.decision.margin
-            if confidence is None or margin is None:
-                preview.fail_calibration_sample("invalid_score")
-                return
-            phase = request["phase"]
-            expected_student_id = request["student_id"]
-            expected_identity_match = (
-                str(decision.decision.student_id) == expected_student_id
-                if phase == "genuine"
-                else None
-            )
-            preview.complete_calibration_sample(
-                top1_similarity=2 * confidence - 1,
-                top1_top2_margin=2 * margin,
-                expected_identity_match=expected_identity_match,
-            )
+                preview.complete_calibration_sample(
+                    top1_similarity=2 * confidence - 1,
+                    top1_top2_margin=2 * margin,
+                    expected_identity_match=expected_identity_match,
+                )
         finally:
             if self._calibration_recognizer is not None:
                 self._calibration_recognizer.reset()
@@ -922,12 +1189,18 @@ class EdgeService:
                 if now >= next_heartbeat:
                     self._send_heartbeat()
                     next_heartbeat = now + self.config.api.heartbeat_interval_seconds
+                # Let a request already in flight finish, but do not start a
+                # different phase when shutdown was requested during it.
+                if self.stop_event.is_set():
+                    break
                 if now >= next_cache_refresh:
                     refreshed = self._refresh_cache()
                     retry_delay = self.config.api.cache_refresh_seconds
                     if not refreshed:
                         retry_delay = max(retry_delay, 30.0)
                     next_cache_refresh = now + retry_delay
+                if self.stop_event.is_set():
+                    break
                 if now >= next_configuration_refresh:
                     self._sync_managed_configuration()
                     next_configuration_refresh = (
@@ -936,7 +1209,13 @@ class EdgeService:
                             self.config.api.heartbeat_interval_seconds
                         )
                     )
-                self._flush_outbox()
+                if self.stop_event.is_set():
+                    break
+                self._flush_outbox(
+                    next_control_poll_at=min(
+                        next_heartbeat, next_cache_refresh, next_configuration_refresh
+                    )
+                )
             except Exception as exc:
                 log_event(
                     logger,
@@ -957,7 +1236,7 @@ class EdgeService:
             camera_enabled = payload.get("camera_enabled", self._camera_enabled)
             if not isinstance(camera_enabled, bool):
                 raise ValueError("invalid_camera_enabled")
-            self._camera_enabled = camera_enabled
+            self._set_camera_enabled(camera_enabled)
             revision = payload.get("revision")
             settings = payload.get("settings")
             if type(revision) is not int or revision < 0:
@@ -971,25 +1250,45 @@ class EdgeService:
                 updated_config = apply_managed_configuration(
                     self.config, revision=revision, settings=settings
                 )
-                apply_recognition = getattr(
-                    self.recognizer, "apply_configuration", None
-                )
-                if updated_config.mode == "AI_EDGE":
-                    if not callable(apply_recognition):
-                        raise ValueError("recognition_reconfigure_unavailable")
-                    apply_recognition(updated_config)
-                    self.recognizer.reset()
-                    # The cached signature describes the previous pipeline's
-                    # output; without clearing it, the first decision of the
-                    # recalibrated pipeline with an identical signature would
-                    # be suppressed as a duplicate.
-                    self._last_decision = None
                 if not isinstance(settings, dict):
                     raise ValueError("invalid_settings")
-                persist_managed_configuration(
-                    self.config, revision=revision, settings=settings
-                )
-                self.config = updated_config
+
+                def persist_revision() -> None:
+                    persist_managed_configuration(
+                        self.config, revision=revision, settings=settings
+                    )
+
+                if updated_config.mode == "AI_EDGE":
+                    apply_recognition = getattr(
+                        self.recognizer, "apply_configuration", None
+                    )
+                    if not callable(apply_recognition):
+                        raise ValueError("recognition_reconfigure_unavailable")
+
+                    def begin_policy_publish() -> None:
+                        persist_revision()
+                        # Finish disk I/O before invalidating an in-flight
+                        # decision. Do not hold the frame lock while taking
+                        # the recognizer lock.
+                        with self._frame_condition:
+                            self._decision_policy_epoch += 1
+
+                    try:
+                        apply_recognition(
+                            updated_config, before_publish=begin_policy_publish
+                        )
+                        self.recognizer.reset()
+                        with self._frame_condition:
+                            self.config = updated_config
+                            self._last_decision = None
+                            self._queue_full_retry = None
+                    finally:
+                        with self._frame_condition:
+                            if self._decision_policy_epoch % 2:
+                                self._decision_policy_epoch += 1
+                else:
+                    persist_revision()
+                    self.config = updated_config
                 if self._preview_recognizer is not None:
                     self._preview_recognizer.reset()
                     self._preview_recognizer = None
@@ -1062,15 +1361,15 @@ class EdgeService:
                 # session is still active. Keep the snapshot, but renew its
                 # offline lease from this successful contact (bounded by the
                 # session end) rather than by the older content-version time.
-                self.cache.refresh_freshness(
+                if self.cache.refresh_freshness(
                     max_offline_seconds=self.config.api.cache_max_offline_seconds
-                )
-                log_event(
-                    logger,
-                    logging.DEBUG,
-                    "session_cache_not_modified",
-                )
-                return True
+                ):
+                    log_event(logger, logging.DEBUG, "session_cache_not_modified")
+                    return True
+                # The lease expired during the conditional GET. The cache
+                # now has no version hint, so one retry requests a full roster.
+                # A second 304 is a failed refresh, not an invitation to loop.
+                payload = self.cache_fetch()
             bundle = parse_session_cache(
                 payload,
                 device_id=self.device_id,
@@ -1173,8 +1472,19 @@ class EdgeService:
         self.preview_cache.replace(bundle)
         return True
 
-    def _flush_outbox(self) -> None:
-        for queued_event in self.outbox.due(limit=50):
+    def _flush_outbox(self, *, next_control_poll_at: float | None = None) -> None:
+        for index, queued_event in enumerate(self.outbox.due(limit=50)):
+            if self.stop_event.is_set():
+                break
+            if (
+                index > 0
+                and next_control_poll_at is not None
+                and time.monotonic() >= next_control_poll_at
+            ):
+                # Slow replay must not starve heartbeat, roster, or camera
+                # controls. Always give one due FIFO event a turn per cycle,
+                # even if the preceding control requests ran over budget.
+                break
             delivery_started = time.perf_counter_ns()
             try:
                 response = self.api.submit_recognition_event(queued_event.payload)
@@ -1185,11 +1495,12 @@ class EdgeService:
                         (time.perf_counter_ns() - delivery_started) / 1_000_000,
                     )
                     self.performance.increment("event_failed")
-                if exc.retryable:
+                if exc.retry_outbox(queued_event.last_error_status):
                     self.outbox.retry(
                         queued_event.event_id,
                         max_delay_seconds=self.config.runtime.max_retry_seconds,
                         status_code=exc.status_code,
+                        retry_after_seconds=exc.retry_after_seconds,
                     )
                     log_event(
                         logger,
@@ -1197,26 +1508,32 @@ class EdgeService:
                         "recognition_event_delivery_retry",
                         status_code=exc.status_code,
                         attempt=queued_event.attempts + 1,
+                        acknowledgement_uncertain=exc.acknowledgement_uncertain,
                     )
                     break
+                previous_status = queued_event.last_error_status
+                confirmation_unavailable = exc.acknowledgement_uncertain or (
+                    previous_status is not None and 100 <= previous_status < 400
+                )
                 self.outbox.dead_letter(
                     queued_event.event_id,
                     status_code=exc.status_code,
                 )
-                if self.preview is not None:
-                    display_name, class_name = self._preview_student_identity(
-                        queued_event.payload.get("student_id")
-                    )
-                    self.preview.update_attendance_result(
-                        "delivery_failed",
-                        display_name=display_name,
-                        class_name=class_name,
-                    )
+                self._update_preview_attendance_result(
+                    queued_event.payload,
+                    None,
+                    delivery_failure=(
+                        "confirmation_unavailable"
+                        if confirmation_unavailable
+                        else "delivery_failed"
+                    ),
+                )
                 log_event(
                     logger,
                     logging.ERROR,
                     "recognition_event_dead_lettered",
                     status_code=exc.status_code,
+                    acknowledgement_uncertain=confirmation_unavailable,
                 )
             else:
                 if self.performance is not None:
@@ -1236,15 +1553,47 @@ class EdgeService:
         self,
         payload: dict[str, object],
         response: object,
+        *,
+        delivery_failure: Literal["confirmation_unavailable", "delivery_failed"]
+        | None = None,
     ) -> None:
         preview = self.preview
-        if (
-            preview is None
-            or self._active_session_id is None
-            or payload.get("session_id") != str(self._active_session_id)
-            or not isinstance(response, dict)
-        ):
+        if preview is None:
             return
+        # The sync worker can finish an old event after the agent has moved to
+        # another session, or after Core has cleared the cache but before the
+        # next inference frame notices. Still drain and audit the original
+        # event; only publish live feedback owned by the current session.
+        with self._preview_attendance_lock:
+            bundle = self.cache.current()
+            if (
+                bundle is None
+                or bundle.session_id is None
+                or bundle.session_id != self._active_session_id
+                or payload.get("session_id") != str(bundle.session_id)
+            ):
+                return
+            if delivery_failure is not None:
+                if payload.get("outcome") != "matched":
+                    return  # Background diagnostic events are not attendance attempts.
+                display_name, class_name = self._preview_student_identity(
+                    payload.get("student_id")
+                )
+                preview.update_attendance_result(
+                    delivery_failure,
+                    display_name=display_name,
+                    class_name=class_name,
+                )
+                return
+            if isinstance(response, dict):
+                self._apply_preview_attendance_response(preview, payload, response)
+
+    def _apply_preview_attendance_response(
+        self,
+        preview: LocalCameraPreview,
+        payload: dict[str, object],
+        response: dict[str, object],
+    ) -> None:
         decision = response.get("decision")
         if decision == "attendance_recorded":
             attendance = response.get("attendance")
@@ -1284,7 +1633,9 @@ class EdgeService:
                     payload.get("student_id")
                 )
                 preview.update_attendance_result(
-                    "already_recorded", display_name=display_name, class_name=class_name
+                    "already_recorded",
+                    display_name=display_name,
+                    class_name=class_name,
                 )
             elif response.get("outcome") == "matched":
                 preview.update_attendance_result("not_recorded")

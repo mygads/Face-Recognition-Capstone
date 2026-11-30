@@ -33,7 +33,12 @@ import FaceOverlay from '../components/FaceOverlay.vue'
 import { useFaceLandmarks } from '../composables/useFaceLandmarks'
 import { associateFaceRoles } from '../utils/faceLandmarks'
 import { useAuthStore } from '../stores/auth'
-import { fetchWithPreviewTimeout } from '../utils/previewFetch'
+import {
+  fetchWithPreviewTimeout,
+  previewBlob,
+  previewJson,
+  type PreviewResult,
+} from '../utils/previewFetch'
 
 type CapturePhase =
   | 'ready'
@@ -119,6 +124,12 @@ const localPreviewRecognitionState = ref<string | null>(null)
 const localPreviewError = ref<string | null>(null)
 const isOpeningLocalPreview = ref(false)
 const devicePreviewError = ref<string | null>(null)
+const devicePreviewRetry = ref<symbol | null>(null)
+const deviceCameraGuidance = ref<HTMLElement | null>(null)
+const isOpeningDevicePreview = ref(false)
+const deviceFrameReady = ref(false)
+const deviceTrackMuted = ref(false)
+const secureDeviceOrigin = window.isSecureContext
 const previewHost = isLocalAIEdgeHost ? window.location.hostname : null
 const previewBaseUrl = previewHost ? `http://${previewHost}:8765` : null
 const labStreamSrc = computed(() => {
@@ -133,30 +144,43 @@ const captureResult = ref<EnrollmentCaptureResult | null>(null)
 // persistent browser storage, object URLs, analytics, or the shared store.
 let reviewedCaptures: readonly Blob[] | null = null
 let reviewAbort: AbortController | null = null
+let verificationAbort: AbortController | null = null
+let activeTemplatesAbort: AbortController | null = null
 let reviewIdleTimer: number | undefined
 let reviewRetentionElapsed = false
 const captureReview = ref<EnrollmentCaptureReview | null>(null)
 const confirmationUncertain = ref(false)
+const isVerifyingEnrollment = ref(false)
+const enrollmentVerification = ref<'active' | 'not_active' | 'student_missing' | null>(null)
+const verifyExistingEnrollment = ref(false)
 const reviewPanel = ref<HTMLElement | null>(null)
 const identityCheckbox = ref<HTMLInputElement | null>(null)
+const captureErrorElement = ref<HTMLElement | null>(null)
+const captureError = ref<string | null>(null)
 const duplicateWarnings = computed(
   () => (captureReview.value ?? captureResult.value)?.duplicate_warnings ?? [],
 )
-const showCaptureCamera = computed(
-  () =>
-    capturePhase.value === 'ready' ||
-    capturePhase.value === 'countdown' ||
-    capturePhase.value === 'capturing',
-)
 const activeTemplates = ref<FaceTemplate[]>([])
 const isLoadingTemplates = ref(false)
+const activeTemplatesLoadError = ref<string | null>(null)
 const isRevoking = ref(false)
+const pendingRevokeRefresh = ref<{
+  classId: string
+  studentId: string
+  studentName: string
+  acknowledgedBatches: string[]
+  allAlreadyRevoked: boolean
+} | null>(null)
 const showRevokeConfirm = ref(false)
 const revokeReason = ref('')
 const identityConfirmed = ref(false)
 const pageError = ref<string | null>(null)
 const pageMessage = ref<string | null>(null)
-const isLoading = ref(false)
+const isLoadingClasses = ref(false)
+const isLoadingRoster = ref(false)
+const isLoading = computed(() => isLoadingClasses.value || isLoadingRoster.value)
+const rosterLoadFailed = ref(false)
+const classSelectionLost = ref(false)
 const isStarting = ref(false)
 const isSelectionLocked = computed(
   () =>
@@ -168,6 +192,13 @@ const isSelectionLocked = computed(
 const stream = ref<MediaStream | null>(null)
 const selectedStudent = computed(
   () => students.value.find((student) => student.id === selectedStudentId.value) ?? null,
+)
+const showCaptureCamera = computed(
+  () =>
+    (cameraSource.value === 'lab' || selectedStudent.value?.template_status !== 'enrolled') &&
+    (capturePhase.value === 'ready' ||
+      capturePhase.value === 'countdown' ||
+      capturePhase.value === 'capturing'),
 )
 const nextEnrollmentStudent = computed(() => {
   const currentIndex = students.value.findIndex((student) => student.id === selectedStudentId.value)
@@ -197,6 +228,8 @@ const labFaceOverlays = computed(() =>
   associateFaceRoles(labFaceMesh.faces.value, cameraObservation.value?.faces ?? []),
 )
 let flowVersion = 0
+let devicePermissionPending = false
+let resumeAfterDevicePermission = false
 let previewGeneration = 0
 let statusTimer: number | undefined
 let streamRetryTimer: number | undefined
@@ -229,6 +262,8 @@ const cameraObservationMessage = computed(
     'Menunggu hasil deteksi wajah dari AI_EDGE…',
 )
 const deviceCameraGuidanceLabel = computed(() => {
+  if (devicePreviewRetry.value) return 'Membuka ulang preview…'
+  if (deviceTrackMuted.value) return 'Kamera perangkat terhenti'
   if (devicePreviewError.value) return 'Kamera perangkat belum siap'
   if (deviceFaceMesh.state.value === 'loading') return 'Menyiapkan deteksi wajah…'
   if (deviceFaceMesh.state.value === 'unavailable') return 'Deteksi wajah tidak tersedia'
@@ -238,7 +273,10 @@ const deviceCameraGuidanceLabel = computed(() => {
   return stream.value ? 'Menghubungkan deteksi wajah…' : 'Kamera perangkat belum aktif'
 })
 const deviceCameraGuidanceMessage = computed(() => {
+  if (devicePreviewRetry.value)
+    return 'Jika browser meminta izin kamera, izinkan untuk melanjutkan.'
   if (devicePreviewError.value) return devicePreviewError.value
+  if (deviceTrackMuted.value) return 'Tunggu hingga preview kembali bergerak.'
   if (deviceFaceMesh.state.value === 'loading') {
     return 'Model mesh lokal sedang disiapkan untuk kamera ini.'
   }
@@ -273,19 +311,20 @@ const labMeshStatus = computed(() => {
   return `Mesh aktif · ${points} titik${fps}.`
 })
 const deviceCameraGuidanceTone = computed(() => {
+  if (deviceTrackMuted.value) return 'unavailable'
   if (devicePreviewError.value || deviceFaceMesh.state.value === 'unavailable') return 'unavailable'
   if (deviceFaceMesh.faces.value.length) return 'ready'
   if (deviceFaceMesh.state.value === 'ready') return 'no_face'
   return deviceFaceMesh.state.value
 })
-const canStartAgentCapture = computed(
-  () =>
-    cameraSource.value !== 'lab' ||
-    Boolean(
-      localPreviewToken.value &&
-      cameraObservation.value?.state === 'ready' &&
-      !labStreamFailed.value,
-    ),
+const canStartCapture = computed(() =>
+  cameraSource.value === 'device'
+    ? deviceFrameReady.value && !isOpeningDevicePreview.value
+    : Boolean(
+        localPreviewToken.value &&
+        cameraObservation.value?.state === 'ready' &&
+        !labStreamFailed.value,
+      ),
 )
 const eligibleStudents = computed(() =>
   students.value.filter((student) => student.template_status !== 'enrolled'),
@@ -310,14 +349,76 @@ function formatError(error: unknown): string {
   return 'Permintaan tidak dapat diproses. Periksa kamera dan koneksi, lalu coba lagi.'
 }
 
+function formatReviewError(error: unknown): string {
+  const message = formatError(error)
+  if (!(error instanceof ApiError)) return message
+  if (error.code === 'insufficient_distinct_captures') {
+    return (
+      message +
+      ' Belum ada acuan yang disimpan. Pastikan gambar preview bergerak sebelum mulai lagi.'
+    )
+  }
+  if (error.code !== 'insufficient_quality_captures') return message
+  return (
+    message +
+    ' Pemeriksaan ini tidak menyimpan acuan wajah. Ambil ulang dengan satu orang di depan kamera, cahaya dari depan, dan tahan posisi sesaat saat tiap gambar diambil.'
+  )
+}
+
 function delay(milliseconds: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, milliseconds))
 }
 
+function isDeviceTrackUsable(track: MediaStreamTrack): boolean {
+  return track.readyState === 'live' && track.enabled && !track.muted
+}
+
+function hasDeviceFrame(): boolean {
+  const video = videoElement.value
+  return Boolean(
+    stream.value?.getVideoTracks().some(isDeviceTrackUsable) &&
+    video &&
+    video.srcObject === stream.value &&
+    video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+    video.videoWidth > 0 &&
+    video.videoHeight > 0,
+  )
+}
+
+function refreshDeviceFrame(): void {
+  deviceFrameReady.value = hasDeviceFrame()
+}
+
+function resetDeviceFrame(): void {
+  deviceFrameReady.value = false
+}
+
 function stopCamera(): void {
-  stream.value?.getTracks().forEach((track) => track.stop())
+  resumeAfterDevicePermission = false
+  const current = stream.value
   stream.value = null
+  isOpeningDevicePreview.value = false
+  devicePreviewRetry.value = null
+  deviceTrackMuted.value = false
+  resetDeviceFrame()
+  current?.getTracks().forEach((track) => track.stop())
   if (videoElement.value) videoElement.value.srcObject = null
+}
+
+function interruptDeviceCapture(): void {
+  resetDeviceFrame()
+  interruptCameraCapture()
+}
+
+function interruptCameraCapture(): void {
+  identityConfirmed.value = false
+  if (capturePhase.value !== 'countdown' && capturePhase.value !== 'capturing') return
+  flowVersion += 1
+  isStarting.value = false
+  capturePhase.value = 'ready'
+  captureIndex.value = 0
+  pageMessage.value =
+    'Pengambilan dibatalkan karena kamera terhenti. Periksa identitas sebelum mengambil ulang.'
 }
 
 function handleLabStreamLoad(): void {
@@ -331,14 +432,23 @@ function handleLabStreamLoad(): void {
 async function startDevicePreview(): Promise<void> {
   if (
     cameraSource.value !== 'device' ||
+    document.hidden ||
     !selectedStudent.value ||
     !showCaptureCamera.value ||
     !videoElement.value ||
-    stream.value
+    stream.value ||
+    isOpeningDevicePreview.value
   )
     return
-  if (!window.isSecureContext) {
-    devicePreviewError.value = 'Kamera browser hanya tersedia lewat localhost atau HTTPS.'
+  // getUserMedia cannot be aborted. A foreground resume must not open
+  // a second permission request while the invalidated request is pending.
+  if (devicePermissionPending) {
+    resumeAfterDevicePermission = true
+    return
+  }
+  if (!secureDeviceOrigin) {
+    devicePreviewError.value =
+      'Di HP, buka alamat HTTPS yang valid. Alamat HTTP di Wi-Fi tidak bisa membuka kamera.'
     return
   }
   if (!navigator.mediaDevices?.getUserMedia) {
@@ -347,24 +457,60 @@ async function startDevicePreview(): Promise<void> {
   }
   const currentFlow = ++flowVersion
   devicePreviewError.value = null
+  isOpeningDevicePreview.value = true
+  let resumeAfterSettlement = false
   try {
-    const cameraStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: {
-        facingMode: 'user',
-        width: { ideal: 640 },
-        height: { ideal: 480 },
-        aspectRatio: { ideal: 4 / 3 },
-      },
-    })
-    if (currentFlow !== flowVersion) {
+    let cameraStream: MediaStream
+    devicePermissionPending = true
+    try {
+      cameraStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          facingMode: 'user',
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          aspectRatio: { ideal: 4 / 3 },
+        },
+      })
+    } finally {
+      devicePermissionPending = false
+      resumeAfterSettlement = resumeAfterDevicePermission
+      resumeAfterDevicePermission = false
+    }
+    if (currentFlow !== flowVersion || document.hidden) {
       cameraStream.getTracks().forEach((track) => track.stop())
       return
     }
     stream.value = cameraStream
+    const videoTracks = cameraStream.getVideoTracks()
+    deviceTrackMuted.value = !videoTracks.some(isDeviceTrackUsable)
+    for (const track of videoTracks) {
+      track.addEventListener?.('mute', () => {
+        if (stream.value !== cameraStream) return
+        deviceTrackMuted.value = !videoTracks.some(isDeviceTrackUsable)
+        if (deviceTrackMuted.value) interruptDeviceCapture()
+      })
+      track.addEventListener?.('unmute', () => {
+        if (stream.value !== cameraStream) return
+        deviceTrackMuted.value = !videoTracks.some(isDeviceTrackUsable)
+        refreshDeviceFrame()
+      })
+      track.addEventListener?.(
+        'ended',
+        () => {
+          if (stream.value !== cameraStream) return
+          stopCamera()
+          interruptDeviceCapture()
+          devicePreviewError.value =
+            'Kamera perangkat terputus. Muat ulang preview untuk melanjutkan.'
+        },
+        { once: true },
+      )
+    }
     if (!videoElement.value) throw new Error('Preview kamera tidak tersedia.')
     videoElement.value.srcObject = stream.value
     await videoElement.value.play()
+    if (currentFlow === flowVersion) refreshDeviceFrame()
   } catch (error) {
     if (currentFlow !== flowVersion) return
     stopCamera()
@@ -377,6 +523,26 @@ async function startDevicePreview(): Promise<void> {
     } else {
       devicePreviewError.value = 'Preview kamera tidak dapat dibuka. Periksa kamera lalu coba lagi.'
     }
+  } finally {
+    if (currentFlow === flowVersion) isOpeningDevicePreview.value = false
+    else if (resumeAfterSettlement) void startDevicePreview()
+  }
+}
+
+async function retryDevicePreview(event: MouseEvent): Promise<void> {
+  if (!devicePreviewError.value || isOpeningDevicePreview.value || devicePreviewRetry.value) return
+  const button = event.currentTarget
+  const attempt = Symbol()
+  devicePreviewRetry.value = attempt
+  try {
+    await startDevicePreview()
+  } finally {
+    if (devicePreviewRetry.value === attempt) {
+      if (!devicePreviewError.value && document.activeElement === button) {
+        deviceCameraGuidance.value?.focus({ preventScroll: true })
+      }
+      devicePreviewRetry.value = null
+    }
   }
 }
 
@@ -387,11 +553,15 @@ async function openLocalPreviewSession(): Promise<string> {
   const accessToken = auth.getValidAccessToken()
   if (!accessToken)
     throw new Error('Sesi login berakhir. Masuk kembali lalu buka pendaftaran wajah.')
-  const response = await fetchWithPreviewTimeout(`${previewBaseUrl}/v1/session`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${accessToken}` },
-    cache: 'no-store',
-  })
+  const response = await fetchWithPreviewTimeout(
+    `${previewBaseUrl}/v1/session`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}` },
+      cache: 'no-store',
+    },
+    previewJson,
+  )
   if (!response.ok) {
     if (response.status === 403) {
       throw new Error('Preview AI_EDGE hanya tersedia untuk Admin atau Laboran.')
@@ -400,7 +570,7 @@ async function openLocalPreviewSession(): Promise<string> {
       'Agent AI_EDGE tidak merespons. Pastikan service kamera berjalan di komputer ini.',
     )
   }
-  const result = (await response.json()) as { preview_token?: unknown }
+  const result = response.data as { preview_token?: unknown }
   if (typeof result.preview_token !== 'string') {
     throw new Error('Agent AI_EDGE mengirim token preview yang tidak valid.')
   }
@@ -438,15 +608,24 @@ function resumeCameraPreview(): void {
   else void startLocalPreview()
 }
 
-async function fetchLocalPreview(path: '/v1/status' | '/v1/frame.jpg'): Promise<Response> {
+async function fetchLocalPreview<T>(
+  path: '/v1/status' | '/v1/frame.jpg',
+  read: (response: Response) => Promise<T>,
+  onRequest?: (lease: string) => void,
+): Promise<PreviewResult<T>> {
   if (!previewBaseUrl || !localPreviewToken.value) {
     throw new Error('Sesi preview AI_EDGE belum aktif.')
   }
   const requestToken = localPreviewToken.value
-  let response = await fetchWithPreviewTimeout(`${previewBaseUrl}${path}`, {
-    headers: { 'X-Presensi-Preview-Token': requestToken },
-    cache: 'no-store',
-  })
+  onRequest?.(requestToken)
+  let response = await fetchWithPreviewTimeout(
+    `${previewBaseUrl}${path}`,
+    {
+      headers: { 'X-Presensi-Preview-Token': requestToken },
+      cache: 'no-store',
+    },
+    read,
+  )
   if (
     response.status === 401 &&
     localPreviewToken.value === requestToken &&
@@ -462,10 +641,15 @@ async function fetchLocalPreview(path: '/v1/status' | '/v1/frame.jpg'): Promise<
     labStreamKey.value += 1
     labStreamFailed.value = false
     localPreviewError.value = null
-    response = await fetchWithPreviewTimeout(`${previewBaseUrl}${path}`, {
-      headers: { 'X-Presensi-Preview-Token': localPreviewToken.value },
-      cache: 'no-store',
-    })
+    onRequest?.(nextToken)
+    response = await fetchWithPreviewTimeout(
+      `${previewBaseUrl}${path}`,
+      {
+        headers: { 'X-Presensi-Preview-Token': localPreviewToken.value },
+        cache: 'no-store',
+      },
+      read,
+    )
   }
   return response
 }
@@ -474,12 +658,24 @@ async function pollLocalPreviewStatus(generation: number): Promise<void> {
   if (generation !== previewGeneration || cameraSource.value !== 'lab' || !selectedStudent.value) {
     return
   }
+  let requestLease = localPreviewToken.value
+  const isCurrent = () =>
+    generation === previewGeneration && requestLease === localPreviewToken.value
   try {
-    const response = await fetchLocalPreview('/v1/status')
+    const response = await fetchLocalPreview('/v1/status', previewJson, (lease) => {
+      requestLease = lease
+    })
     if (!response.ok) throw new Error('Status kamera AI_EDGE belum tersedia.')
-    const status = (await response.json()) as LocalPreviewStatus
-    if (generation === previewGeneration) {
+    const status = response.data as LocalPreviewStatus
+    if (isCurrent()) {
       localPreviewRecognitionState.value = status.recognition_state ?? null
+      if (
+        !status.camera_open &&
+        status.recognition_state === 'camera_disabled' &&
+        (capturePhase.value === 'countdown' || capturePhase.value === 'capturing')
+      ) {
+        interruptCameraCapture()
+      }
       cameraObservation.value = status.camera_open ? (status.camera_observation ?? null) : null
       localPreviewError.value = status.camera_open
         ? null
@@ -488,7 +684,7 @@ async function pollLocalPreviewStatus(generation: number): Promise<void> {
           : 'Agent belum membuka kamera. Periksa kamera dan service AI_EDGE.'
     }
   } catch (error) {
-    if (generation === previewGeneration) {
+    if (isCurrent()) {
       localPreviewRecognitionState.value = null
       cameraObservation.value = null
       localPreviewError.value =
@@ -596,23 +792,67 @@ function handleLabStreamError(): void {
   scheduleLabStreamRetry()
 }
 
+let classLoadGeneration = 0
+const ENROLLMENT_CLASS_PAGE_SIZE = 100
+
 async function loadClasses(): Promise<void> {
-  if (isSelectionLocked.value) return
-  isLoading.value = true
+  if (isLoading.value || isSelectionLocked.value) return
+  const generation = ++classLoadGeneration
+  isLoadingClasses.value = true
   pageError.value = null
+  captureError.value = null
   try {
-    const result = await listClasses({ limit: 100, offset: 0, is_active: true })
-    classes.value = result.items
-    selectedClassId.value = result.items[0]?.id ?? ''
+    const nextClasses = new Map<string, SchoolClass>()
+    let offset = 0
+    // Do not silently publish a partial selection on a failed later page.
+    for (let page = 0; ; page += 1) {
+      if (page >= 100) throw new Error('Daftar kelas terlalu besar untuk dimuat sekaligus.')
+      const result = await listClasses({
+        limit: ENROLLMENT_CLASS_PAGE_SIZE,
+        offset,
+        is_active: true,
+      })
+      if (generation !== classLoadGeneration) return
+      for (const row of result.items) {
+        if (nextClasses.has(row.id)) {
+          throw new Error('Daftar kelas berubah saat dimuat. Sinkronkan data lagi.')
+        }
+        nextClasses.set(row.id, row)
+      }
+      offset += result.items.length
+      const expectedTotal = result.pagination?.total ?? offset
+      if (offset >= expectedTotal) break
+      if (!result.items.length) {
+        throw new Error('Daftar kelas berubah saat dimuat. Sinkronkan data lagi.')
+      }
+    }
+    classes.value = [...nextClasses.values()]
+    const currentClass = selectedClassId.value
+    if (currentClass && !nextClasses.has(currentClass)) {
+      classSelectionLost.value = true
+    }
+    const nextClass = nextClasses.has(currentClass)
+      ? currentClass
+      : classSelectionLost.value
+        ? ''
+        : (classes.value[0]?.id ?? '')
+    if (currentClass === nextClass) {
+      await loadRoster(nextClass)
+    } else {
+      selectedClassId.value = nextClass
+    }
   } catch (error) {
-    pageError.value = formatError(error)
+    if (generation === classLoadGeneration) {
+      pageError.value = 'Daftar kelas belum bisa disegarkan. ' + formatError(error)
+    }
   } finally {
-    isLoading.value = false
+    if (generation === classLoadGeneration) isLoadingClasses.value = false
   }
 }
 
 let rosterLoadGeneration = 0
 async function loadRoster(classId: string): Promise<void> {
+  cancelVerificationRead()
   const generation = ++rosterLoadGeneration
   const isCurrentRoster = () =>
     generation === rosterLoadGeneration && selectedClassId.value === classId
@@ -622,31 +862,41 @@ async function loadRoster(classId: string): Promise<void> {
   stopLocalPreview()
   isStarting.value = false
   students.value = []
-  activeTemplates.value = []
+  clearActiveTemplateRead()
+  pendingRevokeRefresh.value = null
   selectedStudentId.value = ''
   capturePhase.value = 'ready'
   captureResult.value = null
   identityConfirmed.value = false
+  captureError.value = null
   pageMessage.value = null
   pageError.value = null
-  if (!classId) return
+  rosterLoadFailed.value = false
+  if (!classId) {
+    isLoadingRoster.value = false
+    return
+  }
 
-  isLoading.value = true
+  isLoadingRoster.value = true
   try {
     const roster = await listClassEnrollmentStatus(classId)
     if (!isCurrentRoster()) return
     students.value = roster
     selectedStudentId.value = eligibleStudents.value[0]?.id ?? ''
   } catch (error) {
-    if (isCurrentRoster()) pageError.value = formatError(error)
+    if (isCurrentRoster()) {
+      rosterLoadFailed.value = true
+      pageError.value = 'Daftar siswa belum bisa dimuat. ' + formatError(error)
+    }
   } finally {
-    if (isCurrentRoster()) isLoading.value = false
+    if (isCurrentRoster()) isLoadingRoster.value = false
   }
   if (!isCurrentRoster()) return
   resumeCameraPreview()
 }
 
 onMounted(() => {
+  document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener('pagehide', handlePageHide)
   window.addEventListener('pageshow', handlePageShow)
   void loadClasses()
@@ -656,6 +906,7 @@ watch(cameraSource, (source) => {
   flowVersion += 1
   stopCamera()
   identityConfirmed.value = false
+  captureError.value = null
   labStreamFailed.value = false
   if (source === 'device') {
     stopLocalPreview()
@@ -664,12 +915,19 @@ watch(cameraSource, (source) => {
 })
 
 watch(selectedClassId, (classId, previousClassId) => {
-  if (classId && classId !== previousClassId) void loadRoster(classId)
+  if (classId === previousClassId) return
+  if (classId) classSelectionLost.value = false
+  void loadRoster(classId)
 })
 
 onBeforeUnmount(() => {
+  cancelVerificationRead()
+  clearActiveTemplateRead()
+  pendingRevokeRefresh.value = null
+  document.removeEventListener('visibilitychange', handleVisibilityChange)
   window.removeEventListener('pagehide', handlePageHide)
   window.removeEventListener('pageshow', handlePageShow)
+  classLoadGeneration += 1
   rosterLoadGeneration += 1
   flowVersion += 1
   clearReview()
@@ -677,23 +935,42 @@ onBeforeUnmount(() => {
   stopLocalPreview()
 })
 
-function handlePageHide(event: PageTransitionEvent): void {
-  // A document restored from the back/forward cache must not restore a
-  // biometric draft. Ordinary navigation releases the document itself.
-  if (!event.persisted) return
+function handlePageHide(): void {
+  // A BFCache restore must not resume a biometric draft. An ordinary exit
+  // also needs best-effort Agent lease cleanup; Vue may never unmount it.
+  suspendEnrollment()
+}
+
+function handleVisibilityChange(): void {
+  // A phone may hide the document without navigating or unloading it.
+  // Do not change the behavior of the dedicated AI Edge lab preview here.
+  if (cameraSource.value !== 'device') return
+  if (document.hidden) suspendEnrollment()
+  else if (showCaptureCamera.value) resumeCameraPreview()
+}
+
+function suspendEnrollment(): void {
   const submitted = capturePhase.value === 'confirming' || confirmationUncertain.value
   const wasDraft = isStarting.value || captureReview.value !== null
   flowVersion += 1
+  identityConfirmed.value = false
+  cancelVerificationRead()
   clearReview()
   stopCamera()
   stopLocalPreview()
   if (submitted || wasDraft) {
     capturePhase.value = submitted ? 'verify' : 'ready'
     isStarting.value = false
-    identityConfirmed.value = false
     captureIndex.value = 0
-    pageError.value = null
-    pageMessage.value = null
+    captureError.value = null
+    pageMessage.value =
+      wasDraft && !submitted
+        ? 'Pengambilan dibatalkan karena halaman ditinggalkan. Periksa identitas sebelum mengambil ulang.'
+        : null
+    if (submitted) {
+      verifyExistingEnrollment.value = false
+      enrollmentVerification.value = null
+    }
   }
 }
 
@@ -704,8 +981,19 @@ function handlePageShow(event: PageTransitionEvent): void {
 
 async function captureVideoFrame(): Promise<CapturedEnrollmentFrame> {
   if (cameraSource.value === 'lab') {
-    const response = await fetchLocalPreview('/v1/frame.jpg')
-    if (!response.ok) throw new Error('Frame kamera AI_EDGE belum siap.')
+    let response: PreviewResult<Blob>
+    try {
+      response = await fetchLocalPreview('/v1/frame.jpg', previewBlob)
+    } catch {
+      throw new EnrollmentCaptureError(
+        `Gambar ke-${captureIndex.value} tidak dapat diambil. Periksa koneksi ke AI_EDGE, lalu coba lagi.`,
+      )
+    }
+    if (!response.ok) {
+      throw new EnrollmentCaptureError(
+        `Gambar ke-${captureIndex.value} dari kamera AI_EDGE belum tersedia. Tunggu hingga kamera siap, lalu ambil ulang.`,
+      )
+    }
     const header = response.headers.get(agentFrameSequenceHeader)
     const sequence = Number(header)
     if (!header || !/^[1-9]\d*$/.test(header) || !Number.isSafeInteger(sequence)) {
@@ -713,12 +1001,12 @@ async function captureVideoFrame(): Promise<CapturedEnrollmentFrame> {
         'Urutan gambar dari kamera AI_EDGE tidak dapat diperiksa. Perbarui agent dan coba lagi, atau pilih Kamera perangkat ini.',
       )
     }
-    return { image: await response.blob(), agentSequence: sequence }
+    return { image: response.data, agentSequence: sequence }
   }
 
   const canvas = document.createElement('canvas')
   const video = videoElement.value
-  if (!video || video.videoWidth < 1 || video.videoHeight < 1) {
+  if (!video || !deviceFrameReady.value || !hasDeviceFrame()) {
     throw new Error('Kamera belum siap.')
   }
   canvas.width = video.videoWidth
@@ -744,10 +1032,11 @@ async function startEnrollment(): Promise<void> {
     isLoading.value ||
     isSelectionLocked.value ||
     capturePhase.value !== 'ready' ||
+    (cameraSource.value === 'device' && document.hidden) ||
     !identityConfirmed.value
   )
     return
-  pageError.value = null
+  captureError.value = null
   pageMessage.value = null
   captureResult.value = null
   captureIndex.value = 0
@@ -761,15 +1050,17 @@ async function startEnrollment(): Promise<void> {
       // dengan deteksi YuNet; browser tidak membuka webcam kedua.
       stopCamera()
       if (!localPreviewToken.value || labStreamFailed.value) {
-        throw new Error(localPreviewError.value ?? 'Stream kamera lab belum tersedia.')
+        throw new EnrollmentCaptureError(
+          localPreviewError.value ?? 'Stream kamera lab belum tersedia.',
+        )
       }
       if (cameraObservation.value?.state !== 'ready') {
-        throw new Error(
+        throw new EnrollmentCaptureError(
           cameraObservation.value?.message ??
             'Tunggu sampai deteksi AI_EDGE menemukan satu wajah siap.',
         )
       }
-    } else if (!stream.value || !videoElement.value) {
+    } else if (!canStartCapture.value || !hasDeviceFrame()) {
       throw new EnrollmentCaptureError(
         devicePreviewError.value ?? 'Preview kamera belum siap. Tunggu sebentar.',
       )
@@ -839,7 +1130,15 @@ async function startEnrollment(): Promise<void> {
     }, 10 * 60_000)
     await focusReview()
   } catch (error) {
-    if (currentFlow === flowVersion) resetCapture(formatError(error))
+    if (currentFlow === flowVersion) {
+      if (capturePhase.value === 'checking' && isAlreadyEnrolled(error)) {
+        checkExistingEnrollment()
+      } else {
+        resetCapture(
+          capturePhase.value === 'checking' ? formatReviewError(error) : formatError(error),
+        )
+      }
+    }
   } finally {
     if (currentFlow === flowVersion) isStarting.value = false
   }
@@ -869,11 +1168,12 @@ function resetCapture(error: string | null = null, message: string | null = null
   captureResult.value = null
   identityConfirmed.value = false
   captureIndex.value = 0
-  pageError.value = error
+  captureError.value = error
   pageMessage.value = message
   stopCamera()
   stopLocalPreview()
   resumeCameraPreview()
+  if (error) void nextTick().then(() => captureErrorElement.value?.focus())
 }
 
 function cancelCapture(): void {
@@ -886,15 +1186,102 @@ function cancelCapture(): void {
   void nextTick().then(() => identityCheckbox.value?.focus())
 }
 
-function reloadEnrollmentStatus(): void {
-  window.location.reload()
+function cancelVerificationRead(): void {
+  const active = verificationAbort
+  verificationAbort = null
+  isVerifyingEnrollment.value = false
+  active?.abort()
 }
 
-function showVerifyStatus(message: string): void {
+function isAlreadyEnrolled(error: unknown): boolean {
+  return (
+    error instanceof ApiError && error.status === 409 && error.code === 'templates_already_enrolled'
+  )
+}
+
+function checkExistingEnrollment(): void {
+  showVerifyStatus('Acuan wajah sudah aktif saat permintaan diperiksa.', true)
+  void verifyEnrollmentStatus()
+}
+
+function showVerifyStatus(message: string | null, checkingExisting = false): void {
   clearReview()
-  pageError.value = message
+  verifyExistingEnrollment.value = checkingExisting
+  enrollmentVerification.value = null
+  cancelVerificationRead()
+  captureError.value = message
   capturePhase.value = 'verify'
   void focusReview()
+}
+
+function checkSubmittedEnrollment(): void {
+  if (
+    capturePhase.value !== 'review' ||
+    !confirmationUncertain.value ||
+    (cameraSource.value === 'device' && document.hidden)
+  )
+    return
+  // The operator chose a status read over an identical retry. Drop the draft;
+  // this does not cancel or resend the prior confirmation on the server.
+  showVerifyStatus(null)
+  void verifyEnrollmentStatus()
+}
+
+async function verifyEnrollmentStatus(): Promise<void> {
+  const classId = selectedClassId.value
+  const studentId = selectedStudentId.value
+  if (capturePhase.value !== 'verify' || isVerifyingEnrollment.value || !classId || !studentId) {
+    return
+  }
+  const currentFlow = flowVersion
+  const controller = new AbortController()
+  verificationAbort = controller
+  const isCurrent = () =>
+    verificationAbort === controller &&
+    !controller.signal.aborted &&
+    currentFlow === flowVersion &&
+    capturePhase.value === 'verify' &&
+    classId === selectedClassId.value &&
+    studentId === selectedStudentId.value
+  isVerifyingEnrollment.value = true
+  enrollmentVerification.value = null
+  captureError.value = null
+  try {
+    const roster = await listClassEnrollmentStatus(classId, controller.signal)
+    if (!isCurrent()) return
+    const student = roster.find((entry) => entry.id === studentId)
+    if (!student) {
+      // Keep the original student visible long enough to explain what could
+      // not be checked, rather than silently switching to another student.
+      enrollmentVerification.value = 'student_missing'
+      return
+    }
+    students.value = roster
+    enrollmentVerification.value = student.template_status === 'enrolled' ? 'active' : 'not_active'
+  } catch (error) {
+    if (!isCurrent()) return
+    captureError.value =
+      'Status siswa belum bisa diperiksa. ' + formatError(error) + ' Coba periksa lagi.'
+  } finally {
+    if (verificationAbort === controller) {
+      verificationAbort = null
+      isVerifyingEnrollment.value = false
+    }
+  }
+}
+
+function closeEnrollmentVerification(): void {
+  if (capturePhase.value !== 'verify') return
+  flowVersion += 1
+  cancelVerificationRead()
+  if (enrollmentVerification.value === 'student_missing') {
+    students.value = students.value.filter((student) => student.id !== selectedStudentId.value)
+  }
+  enrollmentVerification.value = null
+  captureError.value = null
+  capturePhase.value = 'ready'
+  selectedStudentId.value = ''
+  identityConfirmed.value = false
 }
 
 async function confirmReviewedEnrollment(): Promise<void> {
@@ -902,13 +1289,14 @@ async function confirmReviewedEnrollment(): Promise<void> {
   const captures = reviewedCaptures
   if (
     capturePhase.value !== 'review' ||
+    (cameraSource.value === 'device' && document.hidden) ||
     !review ||
     !captures ||
     selectedStudentId.value !== review.student_id
   )
     return
   capturePhase.value = 'confirming'
-  pageError.value = null
+  captureError.value = null
   const currentFlow = ++flowVersion
   const previousOutcomeUnknown = confirmationUncertain.value
   try {
@@ -932,6 +1320,10 @@ async function confirmReviewedEnrollment(): Promise<void> {
     await focusReview()
   } catch (error) {
     if (currentFlow !== flowVersion) return
+    if (isAlreadyEnrolled(error)) {
+      checkExistingEnrollment()
+      return
+    }
     const transportUnknown =
       !(error instanceof ApiError) ||
       error.status === 0 ||
@@ -939,9 +1331,9 @@ async function confirmReviewedEnrollment(): Promise<void> {
       error.status >= 500 ||
       error.code === 'empty_response'
     if (transportUnknown && !reviewRetentionElapsed) {
-      pageError.value =
+      captureError.value =
         formatError(error) +
-        ' Status simpan belum terkonfirmasi. Coba kirim ulang konfirmasi yang sama, atau buka kembali halaman untuk memeriksa status siswa.'
+        ' Status simpan belum terkonfirmasi. Pilih periksa status tanpa mengirim ulang (foto sementara dibuang), atau coba lagi konfirmasi yang sama.'
       confirmationUncertain.value = true
       capturePhase.value = 'review'
       await focusReview()
@@ -956,31 +1348,70 @@ async function confirmReviewedEnrollment(): Promise<void> {
 }
 
 function selectStudent(student: EnrollmentStudentStatus): void {
-  if (isSelectionLocked.value) return
+  if (isSelectionLocked.value || pendingRevokeRefresh.value?.studentId === student.id) return
+  pendingRevokeRefresh.value = null
+  pageError.value = null
   selectedStudentId.value = student.id
-  activeTemplates.value = []
+  clearActiveTemplateRead()
   resetCapture()
   if (student.template_status === 'enrolled') void loadActiveTemplates(student.id)
 }
 
+function clearActiveTemplateRead(): void {
+  activeTemplatesAbort?.abort()
+  activeTemplatesAbort = null
+  activeTemplates.value = []
+  activeTemplatesLoadError.value = null
+  isLoadingTemplates.value = false
+}
+
 async function loadActiveTemplates(studentId: string): Promise<void> {
+  clearActiveTemplateRead()
+  const controller = new AbortController()
+  const classId = selectedClassId.value
+  activeTemplatesAbort = controller
   isLoadingTemplates.value = true
+  const isCurrent = () =>
+    activeTemplatesAbort === controller &&
+    !controller.signal.aborted &&
+    selectedClassId.value === classId &&
+    selectedStudentId.value === studentId
   try {
-    const templates = await listFaceTemplates(studentId)
-    if (selectedStudentId.value === studentId) activeTemplates.value = templates
+    const templates = await listFaceTemplates(studentId, controller.signal)
+    if (isCurrent()) activeTemplates.value = templates
   } catch (error) {
-    if (selectedStudentId.value === studentId) pageError.value = formatError(error)
+    if (isCurrent()) {
+      activeTemplatesLoadError.value = 'Daftar acuan belum bisa dimuat. ' + formatError(error)
+    }
   } finally {
-    if (selectedStudentId.value === studentId) isLoadingTemplates.value = false
+    if (isCurrent()) {
+      activeTemplatesAbort = null
+      isLoadingTemplates.value = false
+    }
   }
+}
+
+function retryActiveTemplateRead(): void {
+  const student = selectedStudent.value
+  if (
+    !student ||
+    student.template_status !== 'enrolled' ||
+    pendingRevokeRefresh.value !== null ||
+    isLoadingTemplates.value ||
+    isRevoking.value
+  )
+    return
+  void loadActiveTemplates(student.id)
 }
 
 async function revokeSelectedTemplates(reason: string): Promise<void> {
   const templates = activeTemplates.value
   const student = selectedStudent.value
-  if (templates.length === 0 || !student || isRevoking.value) return
+  if (templates.length === 0 || !student || isRevoking.value || pendingRevokeRefresh.value) return
   isRevoking.value = true
   pageError.value = null
+  pageMessage.value = null
+  const classId = selectedClassId.value
   let alreadyRevokedBatches = 0
   try {
     const templateByBatch = new Map<string, FaceTemplate>()
@@ -1000,31 +1431,78 @@ async function revokeSelectedTemplates(reason: string): Promise<void> {
       }
     }
 
+    // Only enter read-only recovery once every write is acknowledged.
+    pendingRevokeRefresh.value = {
+      classId,
+      studentId: student.id,
+      studentName: student.full_name,
+      acknowledgedBatches: [...templateByBatch.keys()],
+      allAlreadyRevoked: alreadyRevokedBatches === templateByBatch.size,
+    }
+    showRevokeConfirm.value = false
+    revokeReason.value = ''
+    clearActiveTemplateRead()
+    if (capturePhase.value === 'saved') {
+      captureResult.value = null
+      capturePhase.value = 'ready'
+      identityConfirmed.value = false
+    }
+    await refreshRevokedStatus()
+  } catch (error) {
+    pageError.value = formatError(error)
+  } finally {
+    isRevoking.value = false
+  }
+}
+
+async function refreshRevokedStatus(): Promise<void> {
+  const pending = pendingRevokeRefresh.value
+  if (!pending) return
+  try {
     const [updatedRoster, refreshedTemplates] = await Promise.all([
-      listClassEnrollmentStatus(selectedClassId.value),
-      listFaceTemplates(student.id),
+      listClassEnrollmentStatus(pending.classId),
+      listFaceTemplates(pending.studentId),
     ])
+    if (pendingRevokeRefresh.value !== pending) return
+    const updatedStudent = updatedRoster.find((item) => item.id === pending.studentId)
+    const hasActiveTemplates = refreshedTemplates.length > 0
+    if (
+      refreshedTemplates.some((item) =>
+        pending.acknowledgedBatches.includes(item.enrollment_batch_id),
+      ) ||
+      (updatedStudent && (updatedStudent.template_status === 'enrolled') !== hasActiveTemplates)
+    ) {
+      throw new EnrollmentCaptureError('Daftar acuan dan status siswa belum konsisten.')
+    }
     students.value = updatedRoster
-    const updatedStudent = updatedRoster.find((item) => item.id === student.id)
     selectedStudentId.value = updatedStudent?.id ?? ''
     activeTemplates.value = refreshedTemplates
-    if (refreshedTemplates.length === 0) {
-      if (capturePhase.value === 'saved') {
-        captureResult.value = null
-        capturePhase.value = 'ready'
-        identityConfirmed.value = false
-      }
-      pageMessage.value =
-        alreadyRevokedBatches === templateByBatch.size
-          ? `${student.full_name}: acuan wajah sudah dicabut sebelumnya. Status diperbarui.`
-          : `${student.full_name}: semua acuan wajah aktif sudah dicabut. Siswa dapat didaftarkan ulang.`
+    pendingRevokeRefresh.value = null
+    if (!hasActiveTemplates) {
+      pageMessage.value = pending.allAlreadyRevoked
+        ? `${pending.studentName}: acuan wajah sudah dicabut sebelumnya. Status diperbarui.`
+        : `${pending.studentName}: semua acuan wajah aktif sudah dicabut.` +
+          (updatedStudent ? ' Siswa dapat didaftarkan ulang.' : '')
+      if (updatedStudent && updatedStudent.template_status !== 'enrolled') resumeCameraPreview()
     } else {
       pageMessage.value =
-        `${student.full_name}: status disegarkan. ` +
+        `${pending.studentName}: status disegarkan. ` +
         `${refreshedTemplates.length} acuan wajah aktif masih tersisa.`
     }
   } catch (error) {
-    pageError.value = formatError(error)
+    if (pendingRevokeRefresh.value === pending) {
+      pageError.value =
+        'Pencabutan diterima, tetapi status terbaru belum tersedia. ' + formatError(error)
+    }
+  }
+}
+
+async function retryRevokedStatus(): Promise<void> {
+  if (!pendingRevokeRefresh.value || isRevoking.value) return
+  isRevoking.value = true
+  pageError.value = null
+  try {
+    await refreshRevokedStatus()
   } finally {
     isRevoking.value = false
   }
@@ -1046,10 +1524,6 @@ function openRevokeConfirm(): void {
 async function confirmRevoke(): Promise<void> {
   if (!revokeReasonValid.value || isRevoking.value) return
   await revokeSelectedTemplates(revokeReason.value.trim())
-  if (!pageError.value) {
-    showRevokeConfirm.value = false
-    revokeReason.value = ''
-  }
 }
 
 function completeEnrollmentAndContinue(): void {
@@ -1059,10 +1533,12 @@ function completeEnrollmentAndContinue(): void {
   captureResult.value = null
   identityConfirmed.value = false
   stopCamera()
+  clearActiveTemplateRead()
+  pendingRevokeRefresh.value = null
 
   if (nextStudent) {
     selectedStudentId.value = nextStudent.id
-    activeTemplates.value = []
+    void nextTick().then(() => identityCheckbox.value?.focus())
     resumeCameraPreview()
     pageMessage.value = `${nextStudent.full_name} dipilih. Pastikan siswa yang benar sebelum memulai.`
     return
@@ -1097,6 +1573,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           variant="secondary"
           type="button"
           :disabled="isLoading || isSelectionLocked"
+          data-testid="sync-enrollment-master"
           @click="loadClasses"
           >Sinkron Master</UiButton
         >
@@ -1161,7 +1638,18 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           </tr>
           <tr v-else-if="!selectedClassId">
             <td colspan="4" class="st-table__empty">
-              <UiEmptyState title="Belum ada kelas aktif untuk dipilih." />
+              <UiEmptyState
+                :title="
+                  classSelectionLost
+                    ? 'Kelas sebelumnya tidak tersedia. Pilih kelas aktif lain jika ada.'
+                    : 'Belum ada kelas aktif untuk dipilih.'
+                "
+              />
+            </td>
+          </tr>
+          <tr v-else-if="rosterLoadFailed">
+            <td colspan="4" class="st-table__empty">
+              <UiEmptyState title="Gagal memuat siswa. Pilih Sinkron Master untuk mencoba lagi." />
             </td>
           </tr>
           <tr v-else-if="filteredStudents.length === 0">
@@ -1205,7 +1693,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               <UiRowAction
                 :disabled="isSelectionLocked"
                 :data-testid="`enrollment-select-${student.id}`"
-                title="Pilih siswa untuk pendaftaran wajah"
+                :title="
+                  student.template_status === 'enrolled'
+                    ? 'Kelola acuan wajah siswa'
+                    : 'Pilih siswa untuk pendaftaran wajah'
+                "
                 icon="camera"
                 @click="selectStudent(student)"
               >
@@ -1213,7 +1705,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
                   student.id === selectedStudentId
                     ? 'Dipilih ✓'
                     : student.template_status === 'enrolled'
-                      ? 'Ambil Ulang'
+                      ? 'Kelola Acuan'
                       : 'Mulai Pendaftaran'
                 }}
               </UiRowAction>
@@ -1225,7 +1717,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
 
     <UiCard
       v-if="selectedStudent || capturePhase === 'complete'"
-      title="Capture kamera"
+      :title="
+        selectedStudent?.template_status === 'enrolled' && capturePhase === 'ready'
+          ? 'Kelola acuan wajah'
+          : 'Capture kamera'
+      "
       :subtitle="
         selectedStudent
           ? `${selectedStudent.full_name} · ${selectedStudent.student_number}`
@@ -1286,9 +1782,19 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             playsinline
             aria-label="Preview kamera siswa"
             data-testid="enrollment-camera"
+            @loadeddata="refreshDeviceFrame"
+            @playing="refreshDeviceFrame"
+            @canplay="refreshDeviceFrame"
+            @resize="refreshDeviceFrame"
+            @pause="resetDeviceFrame"
+            @waiting="resetDeviceFrame"
+            @stalled="resetDeviceFrame"
+            @emptied="resetDeviceFrame"
           />
           <FaceOverlay
-            v-if="cameraSource === 'device' && deviceFaceMesh.faces.value.length"
+            v-if="
+              cameraSource === 'device' && !deviceTrackMuted && deviceFaceMesh.faces.value.length
+            "
             :faces="deviceFaceMesh.faces.value"
             :image-width="deviceFaceMesh.frameSize.value.width"
             :image-height="deviceFaceMesh.frameSize.value.height"
@@ -1299,7 +1805,9 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             data-testid="enrollment-device-mesh"
           />
           <img
-            v-else-if="labStreamSrc && !labStreamFailed && !localPreviewError"
+            v-else-if="
+              cameraSource === 'lab' && labStreamSrc && !labStreamFailed && !localPreviewError
+            "
             :key="labStreamKey"
             ref="labImageElement"
             :src="labStreamSrc"
@@ -1323,7 +1831,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           />
           <div
             v-if="
-              (cameraSource === 'device' && !stream) ||
+              (cameraSource === 'device' && (!deviceFrameReady || devicePreviewRetry)) ||
               (cameraSource === 'lab' && (!labStreamSrc || labStreamFailed || localPreviewError))
             "
             class="enrollment-view__camera-placeholder"
@@ -1336,6 +1844,9 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             <span v-if="cameraSource === 'device' && devicePreviewError">{{
               devicePreviewError
             }}</span>
+            <span v-else-if="cameraSource === 'device' && deviceTrackMuted">
+              Kamera belum mengirim gambar. Tunggu hingga preview kembali bergerak.
+            </span>
             <span v-else-if="cameraSource === 'device'">Membuka preview kamera…</span>
             <span v-else-if="localPreviewError">{{ localPreviewError }}</span>
             <span v-else-if="isOpeningLocalPreview">Menghubungkan ke kamera AI_EDGE…</span>
@@ -1355,13 +1866,14 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               Coba lagi
             </UiButton>
             <UiButton
-              v-else-if="devicePreviewError"
+              v-else-if="(devicePreviewError || devicePreviewRetry) && secureDeviceOrigin"
               variant="secondary"
               size="sm"
               type="button"
-              @click="startDevicePreview"
+              :aria-disabled="devicePreviewRetry ? 'true' : undefined"
+              @click="retryDevicePreview"
             >
-              Muat ulang preview
+              {{ devicePreviewRetry ? 'Memuat ulang preview…' : 'Muat ulang preview' }}
             </UiButton>
           </div>
           <div
@@ -1382,9 +1894,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           </div>
           <div
             v-else
+            ref="deviceCameraGuidance"
             class="enrollment-view__face-guidance"
             :class="`is-${deviceCameraGuidanceTone}`"
             role="status"
+            tabindex="-1"
             data-testid="enrollment-device-guidance"
           >
             <span class="enrollment-view__face-guidance-dot" aria-hidden="true" />
@@ -1405,7 +1919,20 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           class="enrollment-view__capture-info"
           :class="{ 'enrollment-view__capture-info--wide': !showCaptureCamera }"
         >
-          <p v-if="capturePhase === 'ready'" class="enrollment-view__instruction">
+          <p
+            v-if="captureError"
+            ref="captureErrorElement"
+            class="st-alert st-alert--error"
+            role="alert"
+            tabindex="-1"
+            data-testid="enrollment-capture-error"
+          >
+            {{ captureError }}
+          </p>
+          <p
+            v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
+            class="enrollment-view__instruction"
+          >
             Pastikan wajah dan nama siswa sesuai, terlihat jelas, dan cukup terang sebelum
             melanjutkan.
           </p>
@@ -1519,6 +2046,14 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
                 >Batalkan pemeriksaan</UiButton
               >
               <UiButton
+                v-else
+                variant="secondary"
+                type="button"
+                data-testid="check-enrollment-confirmation-status"
+                @click="checkSubmittedEnrollment"
+                >Periksa status tanpa kirim ulang</UiButton
+              >
+              <UiButton
                 variant="primary"
                 type="button"
                 data-testid="confirm-enrollment-captures"
@@ -1537,18 +2072,50 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             tabindex="-1"
             aria-labelledby="enrollment-verify-title"
           >
-            <h3 id="enrollment-verify-title">Status simpan belum terkonfirmasi</h3>
+            <h3 id="enrollment-verify-title">
+              {{
+                enrollmentVerification === 'active'
+                  ? 'Acuan wajah aktif terverifikasi'
+                  : verifyExistingEnrollment
+                    ? 'Periksa acuan wajah yang sudah terdaftar'
+                    : 'Status simpan belum terkonfirmasi'
+              }}
+            </h3>
             <p>
-              Muat ulang untuk memeriksa status {{ selectedStudent.full_name }} sebelum mencoba
-              pendaftaran baru.
+              Periksa status {{ selectedStudent.full_name }} sebelum mencoba pendaftaran baru.
+              Pemeriksaan ini tidak mengirim gambar atau menyimpan acuan.
             </p>
-            <UiButton
-              variant="secondary"
-              type="button"
-              data-testid="verify-enrollment-status"
-              @click="reloadEnrollmentStatus"
-              >Muat ulang status siswa</UiButton
+            <p
+              v-if="enrollmentVerification"
+              role="status"
+              data-testid="enrollment-verification-result"
             >
+              {{
+                enrollmentVerification === 'active'
+                  ? 'Acuan wajah aktif ditemukan untuk ' + selectedStudent.full_name + '.'
+                  : enrollmentVerification === 'not_active'
+                    ? verifyExistingEnrollment
+                      ? 'Acuan wajah aktif tidak terlihat lagi. Periksa lagi sebelum mengambil ulang.'
+                      : 'Belum terlihat acuan wajah aktif. Hasil kiriman sebelumnya belum dipastikan; periksa lagi sebelum mengambil ulang.'
+                    : 'Siswa ini tidak ditemukan di daftar kelas. Periksa akses atau penempatan siswa sebelum melanjutkan.'
+              }}
+            </p>
+            <div class="enrollment-view__review-actions">
+              <UiButton variant="secondary" type="button" @click="closeEnrollmentVerification"
+                >Kembali ke daftar siswa</UiButton
+              >
+              <UiButton
+                variant="primary"
+                type="button"
+                data-testid="verify-enrollment-status"
+                :aria-busy="isVerifyingEnrollment"
+                :disabled="isVerifyingEnrollment"
+                @click="verifyEnrollmentStatus"
+                >{{
+                  isVerifyingEnrollment ? 'Memeriksa status…' : 'Periksa status siswa'
+                }}</UiButton
+              >
+            </div>
           </section>
           <template v-else-if="capturePhase === 'saved' && captureResult">
             <h3 ref="reviewPanel" tabindex="-1">Acuan wajah disimpan</h3>
@@ -1626,8 +2193,40 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             class="enrollment-view__revoke"
           >
             <p class="st-table__muted">
-              Acuan wajah aktif: {{ isLoadingTemplates ? 'memuat…' : activeTemplates.length }}
+              Acuan wajah aktif:
+              {{
+                pendingRevokeRefresh
+                  ? 'menunggu verifikasi'
+                  : isLoadingTemplates
+                    ? 'memuat…'
+                    : activeTemplatesLoadError
+                      ? 'belum tersedia'
+                      : activeTemplates.length
+              }}
             </p>
+            <p v-if="activeTemplatesLoadError" class="st-alert st-alert--error" role="alert">
+              {{ activeTemplatesLoadError }}
+            </p>
+            <UiButton
+              v-if="activeTemplatesLoadError"
+              variant="outlined"
+              type="button"
+              data-testid="retry-enrollment-templates"
+              :disabled="isLoadingTemplates || isRevoking"
+              @click="retryActiveTemplateRead"
+            >
+              Muat ulang daftar acuan
+            </UiButton>
+            <UiButton
+              v-if="pendingRevokeRefresh"
+              variant="outlined"
+              type="button"
+              data-testid="retry-revoked-enrollment-status"
+              :disabled="isRevoking"
+              @click="retryRevokedStatus"
+            >
+              Muat ulang status pencabutan
+            </UiButton>
             <UiButton
               variant="secondary"
               type="button"
@@ -1638,7 +2237,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               {{ isRevoking ? 'Mencabut…' : 'Cabut acuan wajah untuk daftar ulang' }}
             </UiButton>
             <p
-              v-if="capturePhase === 'saved' && !isLoadingTemplates && !activeTemplates.length"
+              v-if="
+                capturePhase === 'saved' &&
+                !pendingRevokeRefresh &&
+                !activeTemplatesLoadError &&
+                !isLoadingTemplates &&
+                !activeTemplates.length
+              "
               class="st-table__muted"
             >
               Jika daftar acuan belum tersedia, muat ulang halaman dan pilih siswa ini kembali untuk
@@ -1708,11 +2313,9 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             variant="primary"
             type="button"
             data-testid="start-enrollment-capture"
-            :disabled="
-              isLoading || isSelectionLocked || !canStartAgentCapture || !identityConfirmed
-            "
+            :disabled="isLoading || isSelectionLocked || !canStartCapture || !identityConfirmed"
             :title="
-              cameraSource === 'lab' && !canStartAgentCapture ? cameraObservationMessage : undefined
+              cameraSource === 'lab' && !canStartCapture ? cameraObservationMessage : undefined
             "
             @click="startEnrollment"
           >

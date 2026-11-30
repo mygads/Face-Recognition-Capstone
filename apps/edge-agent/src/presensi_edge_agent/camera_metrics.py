@@ -150,13 +150,13 @@ __all__ = [
 
 
 def read_camera_frame(
-    camera: CameraReader, metrics: CameraRuntimeMetrics
+    camera: CameraReader, metrics: CameraRuntimeMetrics | None = None
 ) -> tuple[bool, object | None, float]:
-    """Read one frame and record the successful camera-read latency in ms."""
+    """Read one frame and optionally record its successful read latency in ms."""
     started = time.perf_counter_ns()
     ok, frame = camera.read()
     duration_ms = (time.perf_counter_ns() - started) / 1_000_000
-    if ok and frame is not None:
+    if metrics is not None and ok and frame is not None:
         metrics.record_read_latency(duration_ms)
     return bool(ok), frame, duration_ms
 

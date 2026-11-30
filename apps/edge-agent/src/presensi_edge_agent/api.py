@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import quote
@@ -15,15 +17,59 @@ import httpx
 from presensi_edge_agent.config import ApiSettings
 from recognition_core.opencv_models import SFaceModel
 
+_HTTP_DATE = re.compile(
+    r"(?:[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT"
+    r"|[A-Za-z]{6,9}, \d{2}-[A-Za-z]{3}-\d{2} \d{2}:\d{2}:\d{2} GMT"
+    r"|[A-Za-z]{3} [A-Za-z]{3} (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4})",
+    re.ASCII,
+)
+
+
+def _retry_after_seconds(value: str, *, now: datetime | None = None) -> float | None:
+    """Parse one HTTP Retry-After without letting bad responses delay the queue."""
+    value = value.strip()
+    if not value or len(value) > 128:
+        return None
+    if value.isascii() and value.isdecimal():
+        return float(value)
+    if not _HTTP_DATE.fullmatch(value):
+        return None
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.utcoffset() is None:
+            retry_at = retry_at.replace(tzinfo=UTC)  # HTTP dates without zone use GMT.
+        return max(0.0, (retry_at - (now or datetime.now(UTC))).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
+
 
 class ApiCallError(RuntimeError):
     """Transport failure without request, response body, or credential content."""
 
-    def __init__(self, status_code: int | None, *, retryable: bool) -> None:
+    def __init__(
+        self,
+        status_code: int | None,
+        *,
+        retryable: bool,
+        acknowledgement_uncertain: bool = False,
+        retry_after_seconds: float | None = None,
+    ) -> None:
         self.status_code = status_code
         self.retryable = retryable
+        self.acknowledgement_uncertain = acknowledgement_uncertain
+        self.retry_after_seconds = retry_after_seconds
         label = "network error" if status_code is None else f"HTTP {status_code}"
         super().__init__(label)
+
+    def retry_outbox(self, last_error_status: int | None) -> bool:
+        # The recognition endpoint is idempotent. Replay once if an otherwise
+        # successful response did not prove delivery (e.g. a maintenance
+        # response from a proxy). Two consecutive invalid acknowledgements
+        # are quarantined rather than blocking every later row indefinitely.
+        return self.retryable or (
+            self.acknowledgement_uncertain
+            and (last_error_status is None or not 100 <= last_error_status < 400)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +104,9 @@ class CoreApiClient:
         self._latency_summary_provider: Callable[[], dict[str, float] | None] | None = (
             None
         )
-        self._queue_status_provider: Callable[[], dict[str, object]] | None = None
+        self._queue_status_provider: Callable[[], dict[str, object] | None] | None = (
+            None
+        )
         self._gallery_version_provider: Callable[[], str | None] | None = None
         self._client = client or httpx.Client(
             base_url=settings.base_url,
@@ -82,6 +130,7 @@ class CoreApiClient:
         *,
         payload: dict[str, object] | None = None,
         authenticated: bool = True,
+        honor_retry_after: bool = False,
     ) -> httpx.Response:
         headers: dict[str, str] = {}
         if authenticated:
@@ -106,15 +155,36 @@ class CoreApiClient:
             # 401/403 mean the device credential is rejected: retrying with the
             # same token loops forever, so surface it for re-enrollment instead.
             retryable = status_code in {408, 425, 429} or status_code >= 500
-            raise ApiCallError(status_code, retryable=retryable)
+            hint = None
+            if honor_retry_after and status_code in {429, 503}:
+                values = response.headers.get_list("Retry-After")
+                if len(values) == 1:
+                    hint = _retry_after_seconds(values[0])
+            raise ApiCallError(
+                status_code, retryable=retryable, retry_after_seconds=hint
+            )
         return response
 
     def health(self) -> ApiHealth:
         try:
-            response = self._request("GET", "/health", authenticated=False)
+            response = self._request("GET", "/api/v1/health", authenticated=False)
         except ApiCallError as exc:
             return ApiHealth(reachable=False, status_code=exc.status_code)
-        return ApiHealth(reachable=True, status_code=response.status_code)
+
+        # Probe the versioned Core route served by the web proxy. A redirect
+        # or HTTP 200 from an unrelated fallback page is not process readiness.
+        status_code = response.status_code
+        content_type = response.headers.get("Content-Type", "").partition(";")[0]
+        if status_code != 200 or content_type.strip().lower() != "application/json":
+            return ApiHealth(reachable=False, status_code=status_code)
+        try:
+            payload = response.json()
+        except ValueError:
+            return ApiHealth(reachable=False, status_code=status_code)
+        return ApiHealth(
+            reachable=isinstance(payload, dict) and payload.get("status") == "ok",
+            status_code=status_code,
+        )
 
     def heartbeat(self) -> None:
         payload = dict(self._heartbeat_metadata)
@@ -125,7 +195,11 @@ class CoreApiClient:
         if self._latency_summary_provider is not None:
             payload["latency_summary"] = self._latency_summary_provider()
         if self._queue_status_provider is not None:
-            payload["queue_status"] = self._queue_status_provider()
+            queue_status = self._queue_status_provider()
+            if queue_status is None:
+                payload.pop("queue_status", None)
+            else:
+                payload["queue_status"] = queue_status
         response = self._request(
             "POST",
             f"/api/v1/devices/{self.device_id}/device-heartbeat",
@@ -173,7 +247,7 @@ class CoreApiClient:
         self._latency_summary_provider = provider
 
     def set_queue_status_provider(
-        self, provider: Callable[[], dict[str, object]]
+        self, provider: Callable[[], dict[str, object] | None]
     ) -> None:
         self._queue_status_provider = provider
 
@@ -245,16 +319,46 @@ class CoreApiClient:
             "POST",
             f"/api/v1/devices/{self.device_id}/recognition-events",
             payload=payload,
+            honor_retry_after=True,
         )
+        invalid_ack = ApiCallError(
+            response.status_code, retryable=False, acknowledgement_uncertain=True
+        )
+        if response.status_code != 200:
+            raise invalid_ack
         try:
             result = response.json()
-        except ValueError as exc:
-            # HTTP 200 means the server stored and decided the event; a body
-            # that is not JSON can never be fixed by resending, so fail
-            # closed to the dead-letter path instead of retrying forever.
-            raise ApiCallError(response.status_code, retryable=False) from exc
-        if not isinstance(result, dict):
-            raise ApiCallError(response.status_code, retryable=False)
+            if not isinstance(result, dict):
+                raise invalid_ack
+            if UUID(str(result.get("event_id"))) != UUID(str(payload.get("event_id"))):
+                raise invalid_ack
+            UUID(str(result.get("recognition_event_id")))
+            decision = result.get("decision")
+            attendance = result["attendance"]
+            if decision == "attendance_recorded":
+                if not isinstance(attendance, dict):
+                    raise invalid_ack
+                status = attendance.get("status")
+                if (
+                    not isinstance(status, str)
+                    or status not in {"present", "late", "absent", "excused"}
+                    or UUID(str(attendance.get("student_id")))
+                    != UUID(str(payload.get("student_id")))
+                    or UUID(str(attendance.get("session_id")))
+                    != UUID(str(payload.get("session_id")))
+                ):
+                    raise invalid_ack
+            elif decision != "no_attendance" or attendance is not None:
+                raise invalid_ack
+        except (KeyError, ValueError) as exc:
+            raise invalid_ack from exc
+
+        # Accept the Core decision for this event, not merely any JSON object
+        # with HTTP 200. A false acknowledgement deletes the only queued copy.
+        if result.get("outcome") != payload.get("outcome") or not isinstance(
+            result.get("replayed"), bool
+        ):
+            raise invalid_ack
         return cast(dict[str, Any], result)
 
     def fetch_runtime_configuration(self) -> dict[str, object]:

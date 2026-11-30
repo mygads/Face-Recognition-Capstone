@@ -402,13 +402,63 @@ test('administrator creates, searches, edits, and links master data', async ({ p
   await page.getByTestId('download-import-template').click()
   const template = await templatePromise
   expect(template.suggestedFilename()).toMatch(/\.csv$/i)
-  await page.locator('input[type="file"]').setInputFiles({
+  let releaseOldPreview!: () => void
+  const holdOldPreview = new Promise<void>((resolve) => {
+    releaseOldPreview = resolve
+  })
+  await page.route('**/api/v1/students/import/preview', async (route) => {
+    if (!route.request().postData()?.includes('S-OLD')) return route.fallback()
+    await holdOldPreview
+    return route.fulfill({
+      json: {
+        total_rows: 1,
+        valid_rows: 1,
+        invalid_rows: 0,
+        can_commit: true,
+        rows: [
+          {
+            row_number: 2,
+            student_number: 'S-OLD',
+            full_name: 'Preview file lama',
+            class_code: 'XI-IPA-1',
+            valid: true,
+            errors: [],
+          },
+        ],
+      },
+    })
+  })
+  const upload = page.locator('input[type="file"]')
+  await upload.setInputFiles({
+    name: 'students.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('NIS,Nama,Kelas\nS-OLD,Preview file lama,XI-IPA-1'),
+  })
+  const oldStarted = page.waitForRequest(
+    (request) =>
+      request.url().endsWith('/students/import/preview') &&
+      Boolean(request.postData()?.includes('S-OLD')),
+  )
+  await page.getByRole('button', { name: 'Validasi Format' }).click()
+  await oldStarted
+  const oldCompleted = page.waitForResponse(
+    (response) =>
+      response.url().endsWith('/students/import/preview') &&
+      Boolean(response.request().postData()?.includes('S-OLD')),
+  )
+  await upload.setInputFiles({
     name: 'students.csv',
     mimeType: 'text/csv',
     buffer: Buffer.from('NIS,Nama,Kelas\nS-200,Imported Synthetic Student,XI-IPA-1'),
   })
   await page.getByRole('button', { name: 'Validasi Format' }).click()
   await expect(page.getByRole('row', { name: /S-200/ })).toContainText('Valid')
+  releaseOldPreview()
+  await (await oldCompleted).finished()
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  )
+  await expect(page.getByRole('row', { name: /S-OLD/ })).toHaveCount(0)
   await page.getByRole('button', { name: 'Konfirmasi Impor' }).click()
   await expect(page.locator('p.st-alert--success')).toContainText(
     'siswa berhasil diimpor bersama relasi kelasnya',

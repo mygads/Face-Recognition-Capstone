@@ -84,14 +84,14 @@ beforeEach(() => {
     items: [
       { id: 'class-1', code: 'XII-RPL-1', name: 'Kelas XII RPL 1', academic_year: '2026/2027' },
     ],
-    pagination: { total: 1 },
+    pagination: { total: 1, offset: 0, limit: 100 },
   })
   api.listLaboratories.mockResolvedValue({
     items: [
       { id: 'lab-1', code: 'LAB-RPL1', name: 'Lab Komputer 1' },
       { id: 'lab-2', code: 'LAB-FIS', name: 'Lab Fisika' },
     ],
-    pagination: { total: 2 },
+    pagination: { total: 2, offset: 0, limit: 100 },
   })
   api.listScheduleTeachers.mockResolvedValue([
     { id: 'teacher-1', full_name: 'Dewi Lestari', opening_mode: 'automatic' },
@@ -153,6 +153,66 @@ describe('schedule view (Stitch B02-09/10)', () => {
     expect(allQuery.starts_on).toBeUndefined()
     expect(allQuery.ends_on).toBeUndefined()
     wrapper.unmount()
+  })
+
+  it('mengabaikan hasil hari lama setelah filter status baru selesai', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      type Response = { items: (typeof schedule)[]; pagination: { total: number } }
+      let finishSlow!: (value: Response) => void
+      api.listSchedules
+        .mockReturnValueOnce(new Promise<Response>((resolve) => (finishSlow = resolve)))
+        .mockResolvedValueOnce({
+          items: [{ ...schedule, id: 'new-sched', subject: 'Jadwal terbaru', is_active: false }],
+          pagination: { total: 1 },
+        })
+      await w.get('select[aria-label="Filter hari"]').setValue('0')
+      await w.get('select[aria-label="Filter status"]').setValue('inactive')
+      await flushPromises()
+      expect(w.text()).toContain('Jadwal terbaru')
+      finishSlow({
+        items: [{ ...schedule, id: 'old-sched', subject: 'Jadwal hasil hari lama' }],
+        pagination: { total: 11 },
+      })
+      await flushPromises()
+      expect(w.text()).toContain('Jadwal terbaru')
+      expect(w.text()).not.toContain('Jadwal hasil hari lama')
+      expect(w.text()).not.toContain('Halaman 1 dari 2')
+      expect((api.listSchedules.mock.calls[1][1] as AbortSignal).aborted).toBe(true)
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('menyembunyikan kartu lama saat pencarian gagal dan mengulang pencarian yang sama', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('Praktikum Web')
+      api.listSchedules.mockRejectedValueOnce(new Error('fixture 503')).mockResolvedValueOnce({
+        items: [{ ...schedule, id: 'result-sched', subject: 'Praktikum Kimia' }],
+        pagination: { total: 1 },
+      })
+      await w.get('input[aria-label="Cari jadwal"]').setValue('kimia')
+      await w.get('form[role="search"]').trigger('submit.prevent')
+      await flushPromises()
+      expect(w.get('[role="alert"]').text()).toContain('Jadwal belum dapat dimuat')
+      expect(w.text()).not.toContain('Praktikum Web')
+      expect(w.find('nav[aria-label="Navigasi halaman jadwal"]').exists()).toBe(false)
+      await w.get('[data-testid="retry-schedule-list"]').trigger('click')
+      await flushPromises()
+      expect(api.listSchedules.mock.calls[2][0]).toEqual(api.listSchedules.mock.calls[1][0])
+      expect(api.listSchedules.mock.calls[2][0]).toMatchObject({ search: 'kimia', offset: 0 })
+      expect(w.text()).toContain('Praktikum Kimia')
+      expect(w.find('[role="alert"]').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
   })
 
   it('menampilkan satu dialog saja saat detail beralih ke ubah atau hapus', async () => {
@@ -226,6 +286,112 @@ describe('schedule view (Stitch B02-09/10)', () => {
     expect(teacher.attributes('disabled')).toBeDefined()
     expect(teacher.element.value).toBe('teacher-1')
     wrapper.unmount()
+  })
+
+  it('makes active class and laboratory options on page 101 selectable', async () => {
+    const makePage = (kind: string, offset: number) => {
+      const ids = offset === 0 ? Array.from({ length: 100 }, (_, index) => index + 1) : [101]
+      return {
+        items: ids.map((id) => ({ id: `${kind}-${id}`, name: `${kind} ${id}`, code: `QA-${id}` })),
+        pagination: { offset, limit: 100, total: 101 },
+      }
+    }
+    api.listClasses.mockImplementation(async ({ offset }) => makePage('class', offset))
+    api.listLaboratories.mockImplementation(async ({ offset }) => makePage('lab', offset))
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      await w
+        .findAll('button')
+        .find((button) => button.text().includes('Tambah Jadwal'))!
+        .trigger('click')
+      const form = w.get('[role="dialog"]')
+      expect(form.find('option[value="class-101"]').exists()).toBe(true)
+      expect(form.find('option[value="lab-101"]').exists()).toBe(true)
+      const selects = form.findAll('select')
+      await selects[0].setValue('class-101')
+      await selects[2].setValue('lab-101')
+      expect(selects[0].element.value).toBe('class-101')
+      expect(selects[2].element.value).toBe('lab-101')
+      const expected = [
+        { limit: 100, offset: 0, is_active: true },
+        { limit: 100, offset: 100, is_active: true },
+      ]
+      expect(api.listClasses.mock.calls.map(([query]) => query)).toEqual(expected)
+      expect(api.listLaboratories.mock.calls.map(([query]) => query)).toEqual(expected)
+      expect(api.createSchedule).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('does not let users create or edit against a partial catalog and retries its reads', async () => {
+    let fail = true
+    api.listClasses.mockImplementation(async ({ offset }) => {
+      if (offset && fail) throw new Error('Synthetic catalog page failed')
+      return {
+        items: (offset ? [101] : Array.from({ length: 100 }, (_, index) => index + 1)).map(
+          (id) => ({
+            id: `class-${id}`,
+            code: `Q-${id}`,
+            name: `Kelas ${id}`,
+          }),
+        ),
+        pagination: { total: 101, offset, limit: 100 },
+      }
+    })
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      const add = w.findAll('button').find((button) => button.text().includes('Tambah Jadwal'))!
+      const edit = w
+        .findAll('.st-schedule__actions button')
+        .find((button) => button.text().includes('Ubah'))!
+      expect(w.get('[role="alert"]').text()).toContain('Pilihan jadwal belum dapat dimuat')
+      expect(add.attributes('disabled')).toBeDefined()
+      expect(edit.attributes('disabled')).toBeDefined()
+      await edit.trigger('click')
+      expect(w.find('[role="dialog"]').exists()).toBe(false)
+      fail = false
+      await w
+        .findAll('button')
+        .find((button) => button.text() === 'Muat ulang pilihan')!
+        .trigger('click')
+      await flushPromises()
+      expect(w.find('[role="alert"]').exists()).toBe(false)
+      expect(edit.attributes('disabled')).toBeUndefined()
+      expect(api.listClasses.mock.calls.map(([query]) => query.offset)).toEqual([0, 100, 0, 100])
+      await edit.trigger('click')
+      expect(w.get('[role="dialog"]').find('option[value="class-101"]').exists()).toBe(true)
+      expect(api.updateSchedule).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('does not load editor catalogs for a read-only laborant', async () => {
+    const pinia = piniaTeacher()
+    const auth = useAuthStore(pinia)
+    auth.$patch({
+      account: { ...auth.account!, roles: ['LABORANT'], permissions: ['schedule_read'] },
+    })
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [pinia, r] } })
+    try {
+      await flushPromises()
+      expect(w.text()).toContain('Akses baca saja')
+      expect(w.text()).toContain('Praktikum Web')
+      expect(api.listClasses).not.toHaveBeenCalled()
+      expect(api.listLaboratories).not.toHaveBeenCalled()
+      expect(api.listScheduleTeachers).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
   })
 
   it('menawarkan muat ulang jika data pilihan belum tersedia', async () => {
@@ -338,3 +504,114 @@ describe('schedule view (Stitch B02-09/10)', () => {
     wrapper.unmount()
   })
 })
+
+it.each([true, false])(
+  'retries scoped teachers in the same draft (original teacher remains=%s)',
+  async (stillEligible) => {
+    const first = { id: 'teacher-1', full_name: 'Guru Satu' }
+    const chosen = { id: 'teacher-2', full_name: 'Guru Dua' }
+    api.listScheduleTeachers.mockResolvedValue([first, chosen])
+    const pinia = piniaTeacher()
+    const auth = useAuthStore(pinia)
+    auth.$patch({
+      account: {
+        ...auth.account!,
+        roles: ['LABORANT'],
+        permissions: ['schedule_read', 'schedule_manage'],
+      },
+    })
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [pinia, r] } })
+    try {
+      await flushPromises()
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('Tambah Jadwal'))!
+        .trigger('click')
+      const dialog = wrapper.get('[role="dialog"]')
+      const selects = dialog.findAll('select')
+      await selects[0].setValue('class-1')
+      await selects[2].setValue('lab-1')
+      const date = dialog.get<HTMLInputElement>('input[name="effective_from"]')
+      await date.setValue('2026-12-01')
+      await flushPromises()
+      await selects[3].setValue(chosen.id)
+      await dialog.get('input[name="subject"]').setValue('Praktikum yang belum disimpan')
+      api.listScheduleTeachers.mockRejectedValueOnce(new Error('Network error'))
+      await date.setValue('2026-12-02')
+      await flushPromises()
+      const save = () =>
+        dialog.findAll('button').find((button) => button.text() === 'Simpan jadwal')!
+      await save().trigger('click')
+      await flushPromises()
+      expect(api.createSchedule).not.toHaveBeenCalled()
+      expect(api.updateSchedule).not.toHaveBeenCalled()
+      api.listScheduleTeachers.mockResolvedValueOnce(stillEligible ? [first, chosen] : [first])
+      await dialog.get('[data-testid="retry-scoped-teachers"]').trigger('click')
+      await flushPromises()
+      expect(api.listScheduleTeachers).toHaveBeenLastCalledWith({
+        class_id: 'class-1',
+        laboratory_id: 'lab-1',
+        effective_on: '2026-12-02',
+      })
+      expect(selects[3].element.value).toBe(stillEligible ? chosen.id : '')
+      expect(date.element.value).toBe('2026-12-02')
+      expect(dialog.get<HTMLInputElement>('input[name="subject"]').element.value).toBe(
+        'Praktikum yang belum disimpan',
+      )
+      if (!stillEligible) {
+        await save().trigger('click')
+        await flushPromises()
+      }
+      expect(api.createSchedule).not.toHaveBeenCalled()
+      expect(api.updateSchedule).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)
+
+it.each([
+  ['2026-11-30T16:30:00Z', '2026-11-30', '0'],
+  ['2026-11-30T17:30:00Z', '2026-12-01', '1'],
+])(
+  'defaults a new draft to the Jakarta calendar day at %s without changing an existing schedule',
+  async (instant, day, weekdayIndex) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(instant))
+    const r = router()
+    await r.push('/app/schedules')
+    const wrapper = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    const effectiveFrom = () =>
+      wrapper.get<HTMLInputElement>('input[name="effective_from"]').element.value
+    const weekday = () =>
+      wrapper
+        .get('[role="dialog"]')
+        .findAll<HTMLSelectElement>('select')
+        .find((select) => select.text().includes('Senin'))?.element.value
+    try {
+      await flushPromises()
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text().includes('Tambah Jadwal'))!
+        .trigger('click')
+      expect(effectiveFrom()).toBe(day)
+      expect(weekday()).toBe(weekdayIndex)
+      await wrapper.get('[role="dialog"] button[aria-label="Tutup"]').trigger('click')
+      await wrapper.get('.st-schedule__actions button').trigger('click')
+      await wrapper
+        .get('[role="dialog"]')
+        .findAll('button')
+        .find((button) => button.text() === 'Ubah Jadwal')!
+        .trigger('click')
+      expect(effectiveFrom()).toBe(schedule.effective_from)
+      expect(weekday()).toBe(String(schedule.weekday))
+      expect(api.createSchedule).not.toHaveBeenCalled()
+      expect(api.updateSchedule).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  },
+)

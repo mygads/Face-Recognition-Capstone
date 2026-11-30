@@ -3,6 +3,7 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuthStore } from '../stores/auth'
+import { ApiError } from '../api/client'
 import MasterDataView from './MasterDataView.vue'
 
 const api = vi.hoisted(() => ({
@@ -35,7 +36,15 @@ const api = vi.hoisted(() => ({
 }))
 
 vi.mock('../api/client', () => ({
-  ApiError: class ApiError extends Error {},
+  ApiError: class ApiError extends Error {
+    constructor(
+      readonly status: number,
+      readonly code: string,
+      message: string,
+    ) {
+      super(message)
+    }
+  },
   ...api,
 }))
 
@@ -116,11 +125,14 @@ function piniaWith(role: 'ADMIN' | 'TEACHER') {
   return pinia
 }
 
-async function mountAt(path: string, role: 'ADMIN' | 'TEACHER' = 'ADMIN') {
+async function mountAt(path: string, role: 'ADMIN' | 'TEACHER' = 'ADMIN', attachTo?: HTMLElement) {
   const router = testRouter(path)
   router.push(path)
   await router.isReady()
-  const wrapper = mount(MasterDataView, { global: { plugins: [piniaWith(role), router] } })
+  const wrapper = mount(MasterDataView, {
+    attachTo,
+    global: { plugins: [piniaWith(role), router] },
+  })
   await flushPromises()
   return { wrapper, router }
 }
@@ -171,6 +183,229 @@ beforeEach(() => {
 })
 
 describe('master data view (Stitch B02)', () => {
+  it('distinguishes failed laborant read from no assignments without refetching the healthy device list', async () => {
+    api.listLabLaborants.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'Temporary'))
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    try {
+      expect(wrapper.text()).toContain('Detail Lab Kimia 1')
+      expect(wrapper.text()).toContain('Belum ada perangkat terhubung.')
+      expect(wrapper.text()).not.toContain('Belum ada laboran ditugaskan.')
+      expect(wrapper.get('[data-testid="lab-staff-error"]').text()).toContain('belum dapat dimuat')
+      api.listLabLaborants.mockResolvedValueOnce({
+        items: [{ user_id: 'synthetic-staff', full_name: 'Petugas QA', email: null }],
+      })
+      await wrapper.get('[data-testid="retry-lab-staff"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Petugas QA')
+      expect(api.listDevices).toHaveBeenCalledTimes(1)
+      expect(api.listLabLaborants.mock.calls.map(([id]) => id)).toEqual(['lab-1', 'lab-1'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps identity and staff usable during a failed device read and retries the selected lab only', async () => {
+    api.listDevices.mockRejectedValueOnce(new ApiError(503, 'unavailable', 'Temporary'))
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    try {
+      expect(wrapper.text()).toContain('Detail Lab Kimia 1')
+      expect(wrapper.text()).toContain('Belum ada laboran ditugaskan.')
+      expect(wrapper.text()).not.toContain('Belum ada perangkat terhubung.')
+      expect(wrapper.get('[data-testid="lab-devices-error"]').text()).toContain(
+        'belum dapat dimuat',
+      )
+      await wrapper.get('[data-testid="retry-lab-devices"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Belum ada perangkat terhubung.')
+      expect(api.listLabLaborants).toHaveBeenCalledTimes(1)
+      expect(api.listDevices.mock.calls.map(([query]) => query)).toEqual([
+        { limit: 100, offset: 0, laboratory_id: 'lab-1' },
+        { limit: 100, offset: 0, laboratory_id: 'lab-1' },
+      ])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('uses the selected laboratory filter and can display devices after the first scoped page', async () => {
+    const all = Array.from({ length: 101 }, (_, i) => ({
+      device_id: 'fixture-device-' + i,
+      name: 'Perangkat QA ' + i,
+      laboratory_id: 'lab-1',
+    }))
+    api.listDevices.mockImplementation(({ offset, limit, laboratory_id }) =>
+      Promise.resolve({
+        items: laboratory_id === 'lab-1' ? all.slice(offset, offset + limit) : [],
+        pagination: { total: 101, limit, offset },
+      }),
+    )
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    try {
+      expect(wrapper.text()).toContain('Perangkat QA 100')
+      expect(api.listDevices.mock.calls.map(([query]) => query.offset)).toEqual([0, 100])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('katalog pilihan kelas memuat halaman berikutnya untuk filter dan formulir siswa', async () => {
+    const items = Array.from({ length: 101 }, (_, index) => ({
+      ...kelas,
+      id: `kelas-${index}`,
+      code: `Kode-${index}`,
+    }))
+    api.listClasses.mockImplementation(async ({ offset }: { offset: number }) => ({
+      items: items.slice(offset, offset + 100),
+      pagination: { total: items.length, limit: 100, offset },
+    }))
+    const { wrapper } = await mountAt('/app/master-data/students')
+    try {
+      expect(api.listClasses.mock.calls.map(([query]) => query.offset)).toEqual([0, 100])
+      expect(
+        wrapper.get('select[aria-label="Filter kelas"] option[value="kelas-100"]').text(),
+      ).toContain('Kode-100')
+      await wrapper.get('[data-testid="add-student-button"]').trigger('click')
+      expect(
+        wrapper
+          .get('select[aria-label="Rombongan Belajar (Kelas)"] option[value="kelas-100"]')
+          .text(),
+      ).toContain('Kode-100')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('opsi anggota aktif menolak halaman parsial dan memuat siswa ke-101 setelah dicoba lagi', async () => {
+    const items = Array.from({ length: 101 }, (_, index) => ({
+      ...student,
+      id: `anggota-${index}`,
+      student_number: `S-${index}`,
+    }))
+    let fail = true
+    api.listStudents.mockImplementation(async ({ offset }: { offset: number }) => {
+      if (offset === 100 && fail) throw new Error('Halaman kedua gagal')
+      return {
+        items: items.slice(offset, offset + 100),
+        pagination: { total: items.length, limit: 100, offset },
+      }
+    })
+    api.enrollStudent.mockResolvedValue({})
+    const { wrapper } = await mountAt('/app/master-data/classes/class-1')
+    try {
+      const select = wrapper.get('select[aria-label="Pilih siswa untuk ditambahkan"]')
+      expect(select.attributes('disabled')).toBeDefined()
+      expect(select.find('option[value="anggota-0"]').exists()).toBe(false)
+      expect(wrapper.get('[role="alert"]').text()).toContain(
+        'Pilihan siswa aktif belum dapat dimuat',
+      )
+      fail = false
+      await wrapper.get('[data-testid="retry-master-student-options"]').trigger('click')
+      await flushPromises()
+      expect(select.find('option[value="anggota-100"]').exists()).toBe(true)
+      expect(select.attributes('disabled')).toBeUndefined()
+      await select.setValue('anggota-100')
+      await wrapper
+        .findAll('form')
+        .find((form) => form.find('select[aria-label="Pilih siswa untuk ditambahkan"]').exists())!
+        .trigger('submit.prevent')
+      await flushPromises()
+      expect(api.enrollStudent).toHaveBeenCalledExactlyOnceWith('class-1', 'anggota-100')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('opsi kelas-lab memakai katalog lengkap termasuk relasi yang sudah ada pada halaman berikutnya', async () => {
+    const items = Array.from({ length: 102 }, (_, index) => ({
+      ...kelas,
+      id: `kelas-${index}`,
+      code: `Kode-${index}`,
+    }))
+    api.listClasses.mockImplementation(async ({ offset }: { offset: number }) => ({
+      items: items.slice(offset, offset + 100),
+      pagination: { total: items.length, limit: 100, offset },
+    }))
+    api.listClassLaboratories.mockResolvedValue({
+      items: [{ class_id: 'kelas-101', laboratory_id: 'lab-1' }],
+    })
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    try {
+      const select = wrapper.get('select[aria-label="Pilih kelas untuk dilayani lab ini"]')
+      expect(select.find('option[value="kelas-100"]').exists()).toBe(true)
+      expect(select.find('option[value="kelas-101"]').exists()).toBe(false)
+      expect(wrapper.find('button[aria-label="Lepas relasi Kode-101"]').exists()).toBe(true)
+      await select.setValue('kelas-100')
+      await wrapper
+        .findAll('form')
+        .find((form) =>
+          form.find('select[aria-label="Pilih kelas untuk dilayani lab ini"]').exists(),
+        )!
+        .trigger('submit.prevent')
+      await flushPromises()
+      expect(api.addClassLaboratory).toHaveBeenCalledExactlyOnceWith('kelas-100', 'lab-1')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('gagal memuat relasi kelas-lab tidak ditampilkan sebagai kosong dan dapat dicoba lagi', async () => {
+    api.listClassLaboratories.mockRejectedValueOnce(new Error('Tidak tersedia'))
+    const { wrapper } = await mountAt('/app/master-data/laboratories/lab-1')
+    try {
+      const select = wrapper.get('select[aria-label="Pilih kelas untuk dilayani lab ini"]')
+      expect(select.attributes('disabled')).toBeDefined()
+      expect(wrapper.text()).not.toContain('Belum ada pemetaan kelas.')
+      expect(wrapper.get('[role="alert"]').text()).toContain(
+        'Daftar kelas dan relasinya belum dapat dimuat',
+      )
+      await wrapper
+        .findAll('button')
+        .find((button) => button.text() === 'Coba lagi muat pilihan kelas')!
+        .trigger('click')
+      await flushPromises()
+      expect(select.attributes('disabled')).toBeUndefined()
+      expect(wrapper.text()).toContain('Belum ada pemetaan kelas.')
+      expect(api.listClassLaboratories).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('opsi siswa lambat dari detail kelas lama tidak mengubah kelas baru', async () => {
+    let release!: (value: {
+      items: (typeof student)[]
+      pagination: { total: number; offset: number; limit: number }
+    }) => void
+    api.getClass.mockImplementation(async (id: string) => ({
+      ...kelas,
+      id,
+      code: id === 'class-1' ? 'Kelas Lama' : 'Kelas Baru',
+      students: [],
+    }))
+    api.listStudents
+      .mockImplementationOnce(() => new Promise((resolve) => (release = resolve)))
+      .mockResolvedValue({
+        items: [{ ...student, id: 'student-new' }],
+        pagination: { total: 1, offset: 0, limit: 100 },
+      })
+    const { wrapper, router } = await mountAt('/app/master-data/classes/class-1')
+    try {
+      await router.push('/app/master-data/classes/class-2')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Kelas Baru')
+      release({
+        items: [{ ...student, id: 'student-old' }],
+        pagination: { total: 1, offset: 0, limit: 100 },
+      })
+      await flushPromises()
+      const select = wrapper.get('select[aria-label="Pilih siswa untuk ditambahkan"]')
+      expect(select.find('option[value="student-new"]').exists()).toBe(true)
+      expect(select.find('option[value="student-old"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('menampilkan daftar siswa dengan kelas dan menyembunyikan aksi tulis dari guru', async () => {
     const { wrapper } = await mountAt('/app/master-data/students', 'TEACHER')
     expect(wrapper.text()).toContain('Synthetic Student')
@@ -414,6 +649,58 @@ describe('master data view (Stitch B02)', () => {
     wrapper.unmount()
   })
 
+  it.each([false, true])(
+    'blocks deactivation plus a new membership (later year=%s) but permits status-only changes',
+    async (laterYear) => {
+      const destination = {
+        ...kelas,
+        id: 'class-2',
+        code: 'X MIPA 2',
+        academic_year: laterYear ? '2027-2028' : kelas.academic_year,
+      }
+      api.listStudents.mockResolvedValue({
+        items: [{ ...student, classes: [kelas] }],
+        pagination: { total: 1, limit: 10, offset: 0 },
+      })
+      api.listClasses.mockResolvedValue({
+        items: [kelas, destination],
+        pagination: { total: 2, limit: 100, offset: 0 },
+      })
+      const { wrapper } = await mountAt('/app/master-data/students', 'ADMIN')
+      try {
+        await wrapper
+          .findAll('button')
+          .find((b) => b.text() === 'Edit')!
+          .trigger('click')
+        await flushPromises()
+        const select = wrapper.get('select[aria-label="Rombongan Belajar (Kelas)"]')
+        await select.setValue(destination.id)
+        await wrapper.get('input[name="is_active"][value="false"]').setValue(true)
+        const save = () => wrapper.findAll('button').find((b) => b.text() === 'Simpan')!
+        await save().trigger('click')
+        await flushPromises()
+        expect(api.updateStudent).not.toHaveBeenCalled()
+        expect(api.moveStudentToClass).not.toHaveBeenCalled()
+        expect(api.enrollStudent).not.toHaveBeenCalled()
+        expect(api.removeStudentFromClass).not.toHaveBeenCalled()
+        expect(wrapper.text()).toContain('Siswa nonaktif tidak dapat ditambahkan atau dipindahkan')
+        await select.setValue(kelas.id)
+        await save().trigger('click')
+        await flushPromises()
+        expect(api.updateStudent).toHaveBeenCalledExactlyOnceWith(student.id, {
+          student_number: student.student_number,
+          full_name: student.full_name,
+          is_active: false,
+        })
+        expect(api.moveStudentToClass).not.toHaveBeenCalled()
+        expect(api.enrollStudent).not.toHaveBeenCalled()
+        expect(api.removeStudentFromClass).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
   it('impor menampilkan baris bermasalah dan menahan konfirmasi', async () => {
     const { wrapper } = await mountAt('/app/master-data/students', 'ADMIN')
     await wrapper
@@ -442,6 +729,178 @@ describe('master data view (Stitch B02)', () => {
     expect(commit.attributes('disabled')).toBeDefined()
     expect(api.commitStudentImport).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  async function prepareImport() {
+    api.previewStudentImport.mockResolvedValueOnce({
+      total_rows: 1,
+      valid_rows: 1,
+      invalid_rows: 0,
+      can_commit: true,
+      rows: [
+        {
+          row_number: 2,
+          student_number: 'NIS-001',
+          full_name: 'Siswa Uji',
+          class_code: 'XI IPA 1',
+          valid: true,
+          errors: [],
+        },
+      ],
+    })
+    const result = await mountAt('/app/master-data/students')
+    const { wrapper } = result
+    await wrapper.get('[data-testid="import-students-button"]').trigger('click')
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      configurable: true,
+      value: [new File(['fixture'], 'test.csv', { type: 'text/csv' })],
+    })
+    await input.trigger('change')
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === 'Validasi Format')!
+      .trigger('click')
+    await flushPromises()
+    return {
+      ...result,
+      confirm: () =>
+        wrapper.findAll('button').find((button) => button.text() === 'Konfirmasi Impor')!,
+    }
+  }
+
+  it.each(['timeout', 'invalid-success-response'] as const)(
+    'hasil impor yang belum dipastikan tidak bisa dikirim ulang dari preview lama (%s)',
+    async (scenario) => {
+      if (scenario === 'timeout') {
+        api.commitStudentImport.mockRejectedValueOnce(new ApiError(0, 'request_timeout', 'Timeout'))
+      } else {
+        api.commitStudentImport.mockResolvedValueOnce({
+          imported_count: 1,
+          class_memberships_created: 0,
+        })
+      }
+      const { wrapper, confirm } = await prepareImport()
+      try {
+        await confirm().trigger('click')
+        await flushPromises()
+        expect(wrapper.find('[aria-label="Pratinjau impor siswa"]').exists()).toBe(false)
+        expect(confirm()).toBeUndefined()
+        expect(wrapper.get('[data-testid="import-unknown-result"]').text()).toContain(
+          'mungkin sudah tersimpan',
+        )
+        expect(wrapper.text()).not.toContain('berhasil diimpor')
+        expect(api.commitStudentImport).toHaveBeenCalledTimes(1)
+        const reads = api.listStudents.mock.calls.length
+        await wrapper.get('[data-testid="verify-uncertain-import"]').trigger('click')
+        await flushPromises()
+        expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+        expect(wrapper.get('[data-testid="import-check-notice"]').text()).toContain('relasi kelas')
+        expect(api.listStudents).toHaveBeenCalledTimes(reads + 1)
+        expect(api.commitStudentImport).toHaveBeenCalledTimes(1)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it.each(['import_rows_invalid', 'import_conflict'])(
+    'memerlukan validasi baru setelah server menolak preview lama (%s)',
+    async (code) => {
+      api.commitStudentImport.mockRejectedValueOnce(
+        new ApiError(409, code, 'Tidak ada data yang disimpan.'),
+      )
+      const { wrapper, confirm } = await prepareImport()
+      try {
+        await confirm().trigger('click')
+        await flushPromises()
+        expect(wrapper.find('[aria-label="Pratinjau impor siswa"]').exists()).toBe(false)
+        expect(confirm()).toBeUndefined()
+        expect(wrapper.get('[role="alert"]').text()).toContain('Validasi ulang berkas')
+        expect(wrapper.get('[role="alert"]').text()).toContain('Tidak ada data yang disimpan')
+        expect(wrapper.text()).toContain('Validasi Format')
+        expect(api.commitStudentImport).toHaveBeenCalledTimes(1)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('menyatakan berhasil hanya jika jumlah siswa dan relasi keduanya sesuai preview', async () => {
+    api.commitStudentImport.mockResolvedValueOnce({
+      imported_count: 1,
+      class_memberships_created: 1,
+    })
+    const { wrapper, confirm } = await prepareImport()
+    try {
+      await confirm().trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('1 siswa berhasil diimpor bersama relasi kelasnya')
+      expect(api.commitStudentImport).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('requires validation for the exact selected file even when an older preview arrives late', async () => {
+    const validPreview = (number: string) => ({
+      total_rows: 1,
+      valid_rows: 1,
+      invalid_rows: 0,
+      can_commit: true,
+      rows: [
+        {
+          row_number: 2,
+          student_number: number,
+          full_name: 'Siswa Uji',
+          class_code: 'TEST',
+          valid: true,
+          errors: [],
+        },
+      ],
+    })
+    let late!: (result: ReturnType<typeof validPreview>) => void
+    let saved!: (result: { imported_count: number; class_memberships_created: number }) => void
+    api.previewStudentImport
+      .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+      .mockResolvedValueOnce(validPreview('S-FRESH'))
+    api.commitStudentImport.mockImplementationOnce(
+      () => new Promise((resolve) => (saved = resolve)),
+    )
+    const { wrapper } = await mountAt('/app/master-data/students', 'ADMIN')
+    try {
+      await wrapper.get('[data-testid="import-students-button"]').trigger('click')
+      const input = wrapper.get<HTMLInputElement>('input[type="file"]')
+      const first = new File(['synthetic A'], 'siswa.csv', { type: 'text/csv' })
+      const second = new File(['synthetic B'], 'siswa.csv', { type: 'text/csv' })
+      const button = (label: string) =>
+        wrapper.findAll('button').find((item) => item.text() === label)
+      const pick = async (file: File) => {
+        Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
+        await input.trigger('change')
+      }
+      await pick(first)
+      await button('Validasi Format')!.trigger('click')
+      await pick(second)
+      late(validPreview('S-OLD'))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('S-OLD')
+      expect(button('Konfirmasi Impor')).toBeUndefined()
+      await button('Validasi Format')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('S-FRESH')
+      await button('Konfirmasi Impor')!.trigger('click')
+      expect(api.commitStudentImport.mock.calls[0]?.[0]).toBe(second)
+      expect(input.attributes('disabled')).toBeDefined()
+      expect(button('Batal')?.attributes('disabled')).toBeDefined()
+      saved({ imported_count: 1, class_memberships_created: 1 })
+      await flushPromises()
+      expect(wrapper.find('input[type="file"]').exists()).toBe(false)
+      expect(api.commitStudentImport).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('tombol unduh template mengunduh CSV contoh', async () => {
@@ -685,3 +1144,95 @@ describe('master data view (Stitch B02)', () => {
     wrapper.unmount()
   })
 })
+
+it('retries a failed selected laboratory header without displaying the previous laboratory', async () => {
+  const labB = { ...lab, id: 'lab-2', name: 'Lab B Sintetis' }
+  const { wrapper, router } = await mountAt('/app/master-data/laboratories/lab-1', 'ADMIN')
+  try {
+    expect(wrapper.text()).toContain('Detail ' + lab.name)
+    api.getLaboratory.mockRejectedValueOnce(new Error('Temporary lab header failure'))
+    await router.push('/app/master-data/laboratories/lab-2')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain(`Detail ${lab.name}`)
+    expect(wrapper.text()).not.toContain('Pilih laboratorium')
+    expect(wrapper.get('[data-testid="lab-detail-read-error"]').text()).toContain(
+      'Detail laboratorium belum dapat dimuat',
+    )
+    const catalogueReads = api.listLaboratories.mock.calls.length
+    api.getLaboratory.mockResolvedValueOnce(labB)
+    await wrapper.get('[data-testid="retry-lab-detail"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Detail Lab B Sintetis')
+    expect(api.getLaboratory.mock.calls.map(([id]) => id)).toEqual(['lab-1', 'lab-2', 'lab-2'])
+    expect(api.listLaboratories.mock.calls.length).toBe(catalogueReads)
+    expect(api.listLabLaborants.mock.calls.map(([id]) => id)).toEqual(['lab-1', 'lab-2'])
+    expect(api.removeClassLaboratory).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each([
+  [false, false],
+  [true, false],
+  [false, true],
+])(
+  'focuses import outcome only for a focused validation (valid=%s, moved=%s)',
+  async (valid, moved) => {
+    const { wrapper } = await mountAt('/app/master-data/students', 'ADMIN', document.body)
+    let finish!: () => void
+    api.previewStudentImport.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () =>
+            resolve({
+              total_rows: 1,
+              valid_rows: valid ? 1 : 0,
+              invalid_rows: valid ? 0 : 1,
+              can_commit: valid,
+              rows: [
+                {
+                  row_number: 2,
+                  student_number: 'S-1',
+                  full_name: valid ? 'Siswa Sintetis' : '',
+                  class_code: 'TEST',
+                  valid,
+                  errors: valid ? [] : ['Nama siswa wajib diisi.'],
+                },
+              ],
+            })
+        }),
+    )
+    try {
+      await wrapper
+        .findAll('button')
+        .find((item) => item.text().includes('Impor Siswa'))!
+        .trigger('click')
+      await flushPromises()
+      const file = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(file.element, 'files', {
+        value: [new File(['sintetis'], 'test.csv', { type: 'text/csv' })],
+      })
+      await file.trigger('change')
+      const validate = wrapper
+        .findAll<HTMLButtonElement>('button')
+        .find((item) => item.text() === 'Validasi Format')!
+      validate.element.focus()
+      expect(document.activeElement).toBe(validate.element)
+      await validate.trigger('click')
+      await validate.trigger('click')
+      if (moved) file.element.focus()
+      finish()
+      await flushPromises()
+      const summary = wrapper.find('[data-testid="import-preview-summary"]')
+      expect(document.activeElement).toBe(
+        moved ? file.element : summary.exists() ? summary.element : validate.element,
+      )
+      expect(summary.text()).toContain(valid ? '1 baris valid' : '1 baris perlu diperbaiki')
+      expect(api.previewStudentImport).toHaveBeenCalledTimes(1)
+      expect(api.commitStudentImport).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)

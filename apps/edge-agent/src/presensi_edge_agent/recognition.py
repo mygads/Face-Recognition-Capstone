@@ -213,13 +213,19 @@ class LocalRecognizer:
                 )
             return decision
 
-    def apply_configuration(self, config: EdgeConfig) -> None:
+    def apply_configuration(
+        self, config: EdgeConfig, *, before_publish: Callable[[], None] | None = None
+    ) -> None:
         next_pipeline = (
             build_pipeline(config)
             if config.recognition.min_top1_similarity is not None
             and config.recognition.min_top1_top2_margin is not None
             else None
         )
+        # Build can fail without touching the durable revision. The commit
+        # callback runs before publication and does not hold the frame lock.
+        if before_publish is not None:
+            before_publish()
         with self._pipeline_lock:
             self.pipeline = next_pipeline
 
@@ -229,3 +235,4 @@ class LocalRecognizer:
                 return
             temporal_engine = cast(Any, self.pipeline.temporal_decision)
             temporal_engine.reset_track(self.track_id)
+            self.pipeline.target_tracker.clear(self.track_id)

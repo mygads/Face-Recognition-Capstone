@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
 import UiInput from '../components/ui/UiInput.vue'
@@ -43,64 +43,91 @@ const zeroOpeningWindow = computed(
 )
 const error = ref<string | null>(null)
 const message = ref<string | null>(null)
-const savingSection = ref<'session' | 'ews' | null>(null)
-const isLoading = ref(false)
+type PolicySection = 'session' | 'ews'
+const savingSection = ref<PolicySection | null>(null)
+const loading = ref<Record<PolicySection, boolean>>({ session: false, ews: false })
+const loadErrors = ref<Record<PolicySection, string | null>>({ session: null, ews: null })
+const reads: Partial<Record<PolicySection, AbortController>> = {}
+const isLoading = computed(() => loading.value.session || loading.value.ews)
 
-function formatError(err: unknown): string {
+function formatError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) return err.message
-  return 'Kebijakan belum dapat dimuat.'
+  return fallback
+}
+
+async function loadSection(section: PolicySection): Promise<void> {
+  if (loading.value[section] || savingSection.value === section) return
+  const controller = new AbortController()
+  reads[section] = controller
+  loading.value[section] = true
+  loadErrors.value[section] = null
+  try {
+    if (section === 'session') {
+      const saved = await getSessionOpeningPolicy(controller.signal)
+      if (controller.signal.aborted) return
+      policy.value = saved
+      form.value = {
+        auto_open_minutes_before: saved.auto_open_minutes_before,
+        auto_open_minutes_after: saved.auto_open_minutes_after,
+        default_grace_period_minutes: saved.default_grace_period_minutes,
+      }
+    } else {
+      const saved = await getAtRiskPolicy(controller.signal)
+      if (controller.signal.aborted) return
+      atRisk.value = saved
+      ewsForm.value = {
+        window_days: saved.window_days ?? 30,
+        absence_pct_threshold: saved.absence_pct_threshold ?? 20,
+        late_count_threshold: saved.late_count_threshold ?? 3,
+      }
+    }
+  } catch (err) {
+    if (controller.signal.aborted) return
+    const label = section === 'session' ? 'Kebijakan sesi' : 'Ambang EWS'
+    loadErrors.value[section] =
+      `${label} belum dapat dimuat. ${formatError(err, 'Coba muat ulang panel ini.')}`
+  } finally {
+    if (reads[section] === controller) {
+      delete reads[section]
+      loading.value[section] = false
+    }
+  }
 }
 
 async function load(): Promise<void> {
   if (isLoading.value || savingSection.value) return
-  isLoading.value = true
   message.value = null
   error.value = null
-  try {
-    const [sessionPolicy, riskPolicy] = await Promise.all([
-      getSessionOpeningPolicy(),
-      getAtRiskPolicy(),
-    ])
-    policy.value = sessionPolicy
-    atRisk.value = riskPolicy
-    form.value = {
-      auto_open_minutes_before: policy.value.auto_open_minutes_before,
-      auto_open_minutes_after: policy.value.auto_open_minutes_after,
-      default_grace_period_minutes: policy.value.default_grace_period_minutes,
-    }
-    ewsForm.value = {
-      window_days: atRisk.value.window_days ?? 30,
-      absence_pct_threshold: atRisk.value.absence_pct_threshold ?? 20,
-      late_count_threshold: atRisk.value.late_count_threshold ?? 3,
-    }
-  } catch (err) {
-    error.value = formatError(err)
-  } finally {
-    isLoading.value = false
-  }
+  await Promise.all([loadSection('session'), loadSection('ews')])
 }
 
-async function save(section: 'session' | 'ews'): Promise<void> {
-  if (savingSection.value || isLoading.value || !policy.value || !atRisk.value) return
+async function save(section: PolicySection): Promise<void> {
+  if (savingSection.value || loading.value[section] || loadErrors.value[section]) return
+  const savedPolicy = policy.value
+  if (section === 'session' ? !savedPolicy : !atRisk.value) return
   savingSection.value = section
   message.value = null
   error.value = null
   try {
-    if (section === 'session') {
-      policy.value = await saveSessionOpeningPolicy({ mode: policy.value.mode, ...form.value })
+    if (section === 'session' && savedPolicy) {
+      policy.value = await saveSessionOpeningPolicy({ mode: savedPolicy.mode, ...form.value })
       message.value = 'Kebijakan tersimpan. Waktu pembukaan dan toleransi berlaku untuk sesi baru.'
-    } else {
+    } else if (section === 'ews') {
       atRisk.value = await updateAtRiskPolicy({ ...ewsForm.value })
       message.value = 'Ambang EWS tersimpan.'
     }
   } catch (err) {
-    error.value = formatError(err)
+    error.value = formatError(err, 'Perubahan belum dapat disimpan.')
   } finally {
     savingSection.value = null
   }
 }
 
 onMounted(() => void load())
+onBeforeUnmount(() => {
+  reads.session?.abort()
+  reads.ews?.abort()
+})
 </script>
 
 <template>
@@ -124,24 +151,28 @@ onMounted(() => void load())
     <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
     <p v-if="message" class="st-alert st-alert--success" role="status">{{ message }}</p>
 
-    <div v-if="policy && atRisk" class="st-kpi">
+    <div v-if="(policy && !loadErrors.session) || (atRisk && !loadErrors.ews)" class="st-kpi">
       <UiStat
+        v-if="policy && !loadErrors.session"
         label="Mulai boleh buka otomatis"
         :value="`${policy.auto_open_minutes_before} menit`"
         caption="Sebelum jadwal dimulai"
       />
       <UiStat
+        v-if="policy && !loadErrors.session"
         label="Batas tepat waktu"
         :value="`+${policy.default_grace_period_minutes} menit`"
         caption="Sejak jadwal mulai (otomatis) atau sesi dibuka (manual)"
         tone="success"
       />
       <UiStat
+        v-if="policy && !loadErrors.session"
         label="Batas buka otomatis"
         :value="`+${policy.auto_open_minutes_after} menit`"
         caption="Sesudah jadwal mulai"
       />
       <UiStat
+        v-if="atRisk && !loadErrors.ews"
         label="Ambang EWS"
         :value="`${atRisk.absence_pct_threshold}% / ${atRisk.late_count_threshold}×`"
         caption="Persentase absen / jumlah terlambat"
@@ -149,13 +180,28 @@ onMounted(() => void load())
       />
     </div>
 
-    <div v-if="policy && atRisk" class="st-grid2">
+    <div class="st-grid2">
       <UiCard
         title="Waktu dan toleransi sesi"
         subtitle="Aturan ini berlaku untuk sesi baru. Sesi tetap berakhir pada jam selesai di jadwal."
       >
-        <form class="st-form" @submit.prevent="save('session')">
-          <fieldset class="policy-fields" :disabled="!!savingSection || isLoading">
+        <div v-if="loadErrors.session || loading.session" class="st-form">
+          <p v-if="loadErrors.session" class="st-alert st-alert--error" role="alert">
+            {{ loadErrors.session }}
+          </p>
+          <p v-else class="st-table__muted" role="status">Memuat kebijakan sesi…</p>
+          <UiButton
+            v-if="loadErrors.session"
+            type="button"
+            variant="secondary"
+            data-testid="policy-retry-session"
+            @click="loadSection('session')"
+          >
+            Muat ulang kebijakan sesi
+          </UiButton>
+        </div>
+        <form v-else-if="policy" class="st-form" @submit.prevent="save('session')">
+          <fieldset class="policy-fields" :disabled="!!savingSection">
             <legend class="policy-legend">Parameter sesi</legend>
             <label class="st-field"
               ><span>Buka otomatis (menit sebelum jadwal)</span>
@@ -213,7 +259,7 @@ onMounted(() => void load())
             <UiButton
               type="submit"
               variant="primary"
-              :disabled="!!savingSection || isLoading"
+              :disabled="!!savingSection"
               data-testid="policy-save"
             >
               {{ savingSection === 'session' ? 'Menyimpan…' : 'Simpan kebijakan' }}
@@ -225,8 +271,23 @@ onMounted(() => void load())
         title="Ambang peringatan dini (EWS)"
         subtitle="Tentukan kapan siswa masuk daftar peringatan dini."
       >
-        <form class="st-form" @submit.prevent="save('ews')">
-          <fieldset class="policy-fields" :disabled="!!savingSection || isLoading">
+        <div v-if="loadErrors.ews || loading.ews" class="st-form">
+          <p v-if="loadErrors.ews" class="st-alert st-alert--error" role="alert">
+            {{ loadErrors.ews }}
+          </p>
+          <p v-else class="st-table__muted" role="status">Memuat ambang EWS…</p>
+          <UiButton
+            v-if="loadErrors.ews"
+            type="button"
+            variant="secondary"
+            data-testid="policy-retry-ews"
+            @click="loadSection('ews')"
+          >
+            Muat ulang ambang EWS
+          </UiButton>
+        </div>
+        <form v-else-if="atRisk" class="st-form" @submit.prevent="save('ews')">
+          <fieldset class="policy-fields" :disabled="!!savingSection">
             <legend class="policy-legend">Parameter peringatan dini</legend>
             <label class="st-field"
               ><span>Jendela analisis (hari)</span>
@@ -269,7 +330,7 @@ onMounted(() => void load())
             <UiButton
               type="submit"
               variant="primary"
-              :disabled="!!savingSection || isLoading"
+              :disabled="!!savingSection"
               data-testid="policy-save-ews"
             >
               {{ savingSection === 'ews' ? 'Menyimpan…' : 'Simpan ambang EWS' }}

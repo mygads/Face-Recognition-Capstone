@@ -104,3 +104,29 @@ def test_cosine_matcher_rejects_non_finite_threshold_inputs() -> None:
     matcher = CosineSimilarityMatcher(minimum_similarity=0.5)
     with pytest.raises(ValueError, match="between -1 and 1"):
         matcher.passes_threshold(float("nan"))
+
+
+@pytest.mark.parametrize("force_scalar", [False, True])
+def test_matcher_preserves_canonical_uuid_tie_order_and_truncation(
+    force_scalar: bool,
+) -> None:
+    matcher = CosineSimilarityMatcher()
+    if force_scalar:
+        matcher._numpy = None
+    tied_ids = [
+        UUID("ffffffff-0000-0000-0000-000000000000"),
+        UUID("00000001-ffff-ffff-ffff-ffffffffffff"),
+        UUID("00000002-0000-0000-0000-000000000000"),
+        UUID("00000001-0000-0000-0000-000000000000"),
+    ]
+    gallery = [
+        GalleryEntry(student_id, _embedding((1.0, 0.0))) for student_id in tied_ids
+    ]
+    gallery.append(GalleryEntry(UUID(int=0), _embedding((0.0, 1.0))))
+    probe = _embedding((1.0, 0.0))
+    expected = sorted(tied_ids, key=str)
+
+    ranked = matcher.match(probe, gallery, limit=len(gallery))
+    assert [candidate.student_id for candidate in ranked] == [*expected, UUID(int=0)]
+    assert [candidate.similarity for candidate in ranked] == [1.0] * 4 + [0.0]
+    assert matcher.match(probe, gallery, limit=2) == ranked[:2]

@@ -6,13 +6,14 @@ import json
 import os
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import UTC, datetime
 from threading import Barrier
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy import create_engine, delete, event, func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -258,6 +259,37 @@ def _assert_nothing_persisted(factory: sessionmaker[Session]) -> None:
         assert session.scalar(select(func.count()).select_from(AuditLog)) == 0
 
 
+def test_byte_identical_captures_cannot_supply_three_distinct_frames(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+) -> None:
+    factory, processor = enrollment_runtime
+    first, second = _captures(2)
+    repeated = ("captures", ("different-filename.jpg", first[1][1], "image/jpeg"))
+    response = _review([first, repeated, second])
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "insufficient_distinct_captures"
+    assert processor.calls == 0
+    _assert_nothing_persisted(factory)
+
+
+def test_duplicate_capture_is_not_embedded_or_used_twice_when_batch_has_three_unique(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+) -> None:
+    factory, processor = enrollment_runtime
+    first, second, third = _captures(3)
+    files = [first, second, first, third]
+    preview = _review(files)
+    assert preview.status_code == 200
+    body = preview.json()
+    assert (body["accepted_frames"], body["rejected_frames"]) == (3, 1)
+    assert processor.calls == 3
+    _assert_nothing_persisted(factory)
+    result = _confirm(body["review_token"], files)
+    assert result.status_code == 201
+    assert result.json()["template_count"] == 3
+    assert processor.calls == 6
+
+
 def test_abandoned_review_and_legacy_payload_do_not_enroll(
     enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
 ) -> None:
@@ -351,6 +383,49 @@ def test_failed_enrollment_commit_rolls_back_templates_and_audit(
     assert failed.json()["error"]["code"] == "enrollment_conflict"
     _assert_nothing_persisted(factory)
     assert _confirm(preview.json()["review_token"], files).status_code == 201
+
+
+@pytest.mark.parametrize(
+    "enrollment_db_url", [False, True], ids=["sqlite", "postgresql"], indirect=True
+)
+def test_lost_database_commit_acknowledgment_is_retryable_without_duplicate_write(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, _processor = enrollment_runtime
+    files = _captures()
+    preview = _review(files)
+    assert preview.status_code == 200
+    token = preview.json()["review_token"]
+    real_commit = Session.commit
+
+    def commit_then_lose_acknowledgment(session: Session) -> None:
+        real_commit(session)
+        raise OperationalError(
+            None,
+            None,
+            RuntimeError("synthetic connection diagnostic"),
+            connection_invalidated=True,
+        )
+
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(Session, "commit", commit_then_lose_acknowledgment)
+        failed = _confirm(token, files)
+
+    assert failed.status_code == 503
+    assert failed.json()["error"]["code"] == "enrollment_commit_unconfirmed"
+    assert "synthetic connection diagnostic" not in failed.text
+    with factory() as session:
+        audit = session.scalars(select(AuditLog)).one()
+        saved_batch = audit.id
+        assert session.scalar(select(func.count()).select_from(FaceTemplate)) == 4
+
+    replay = _confirm(token, files)
+    assert replay.status_code == 201
+    assert replay.json()["enrollment_batch_id"] == str(saved_batch)
+    with factory() as session:
+        assert session.scalar(select(func.count()).select_from(FaceTemplate)) == 4
+        assert session.scalar(select(func.count()).select_from(AuditLog)) == 1
 
 
 @pytest.mark.parametrize(
@@ -703,6 +778,76 @@ def test_revoke_enrollment_batch_allows_reenrollment(
             )
         ).all()
         assert len(active) == 4
+
+
+def test_template_metadata_selects_only_response_fields(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+) -> None:
+    factory, _processor = enrollment_runtime
+    batch_id = uuid4()
+    timestamp = datetime(2026, 11, 30, tzinfo=UTC)
+    ids = sorted(uuid4() for _ in range(3))
+    with factory.begin() as session:
+        for index, template_id in enumerate(ids):
+            session.add(
+                FaceTemplate(
+                    id=template_id,
+                    student_id=TARGET_STUDENT_ID,
+                    enrollment_batch_id=batch_id,
+                    model_name="synthetic-metadata",
+                    model_version="fixture",
+                    created_at=timestamp,
+                    revoked_at=timestamp if index == 1 else None,
+                    quality_metadata={"score": 0.9, "nested": {"skip": True}},
+                    embedding_ciphertext=b"placeholder",
+                    encryption_key_id="fixture-key",
+                    embedding_dimension=1,
+                )
+            )
+
+    statements: list[str] = []
+
+    def capture_sql(
+        _conn: object, _cursor: object, statement: str, *_args: object
+    ) -> None:
+        if "FROM face_templates" in statement and "ORDER BY" in statement:
+            statements.append(statement)
+
+    engine = factory.kw["bind"]
+    event.listen(engine, "before_cursor_execute", capture_sql)
+    try:
+        path = f"/api/v1/face-templates?student_id={TARGET_STUDENT_ID}&limit=1&offset=1"
+        active = _request("GET", path)
+        all_templates = _request("GET", path + "&include_revoked=true")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_sql)
+
+    for response, index, total in ((active, 2, 2), (all_templates, 1, 3)):
+        assert response.status_code == 200, response.text
+        assert response.json() == {
+            "items": [
+                {
+                    "id": str(ids[index]),
+                    "student_id": str(TARGET_STUDENT_ID),
+                    "enrollment_batch_id": str(batch_id),
+                    "model_name": "synthetic-metadata",
+                    "model_version": "fixture",
+                    "created_at": "2026-11-30T00:00:00Z",
+                    "revoked_at": "2026-11-30T00:00:00Z" if index == 1 else None,
+                    "quality_metadata": {"score": 0.9},
+                }
+            ],
+            "pagination": {"limit": 1, "offset": 1, "total": total},
+        }
+    assert len(statements) == 2
+    for statement in statements:
+        projection = statement.split("FROM face_templates", 1)[0]
+        for field in (
+            "embedding_ciphertext",
+            "encryption_key_id",
+            "embedding_dimension",
+        ):
+            assert field not in projection
 
 
 def test_template_metadata_route_is_rate_limited_per_operator(

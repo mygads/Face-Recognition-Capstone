@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
-import { getSourceFrame } from './useFaceLandmarks'
+import { mount } from '@vue/test-utils'
+import { defineComponent, h, nextTick, ref } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getSourceFrame, useFaceLandmarks } from './useFaceLandmarks'
 
 describe('getSourceFrame', () => {
   it('accepts decoded MJPEG image frames while the stream request is still open', () => {
@@ -20,5 +22,193 @@ describe('getSourceFrame', () => {
     } as HTMLImageElement
 
     expect(getSourceFrame(image)).toEqual({ ready: false, width: 0, height: 0 })
+  })
+})
+
+describe('visual worker lifecycle', () => {
+  const source = () => ({ naturalWidth: 320, naturalHeight: 240 }) as HTMLImageElement
+  const workers: MockWorker[] = []
+  const mesh = [{ x: 0.3, y: 0.2, width: 0.4, height: 0.4 }]
+  const bitmap = () => ({ close: vi.fn() }) as unknown as ImageBitmap
+  const createBitmap = vi.fn()
+  let cleanup: (() => void) | undefined
+  let visibility = false
+
+  class MockWorker extends EventTarget {
+    postMessage = vi.fn()
+    terminate = vi.fn()
+    constructor() {
+      super()
+      workers.push(this)
+    }
+
+    ready() {
+      this.dispatchEvent(new MessageEvent('message', { data: { type: 'ready', delegate: 'CPU' } }))
+    }
+
+    result() {
+      this.dispatchEvent(
+        new MessageEvent('message', {
+          data: {
+            type: 'result',
+            faces: mesh,
+            width: 320,
+            height: 240,
+            inferenceMs: 12,
+            delegate: 'CPU',
+          },
+        }),
+      )
+    }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    visibility = false
+    vi.spyOn(document, 'hidden', 'get').mockImplementation(() => visibility)
+    workers.length = 0
+    createBitmap.mockReset().mockImplementation(async () => bitmap())
+    vi.stubGlobal('createImageBitmap', createBitmap)
+    vi.stubGlobal('Worker', MockWorker)
+  })
+
+  afterEach(() => {
+    cleanup?.()
+    cleanup = undefined
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+    vi.useRealTimers()
+  })
+
+  function setup() {
+    const image = ref<HTMLImageElement | null>(source())
+    const enabled = ref(true)
+    let output!: ReturnType<typeof useFaceLandmarks<HTMLImageElement>>
+    const wrapper = mount(
+      defineComponent({
+        setup() {
+          output = useFaceLandmarks(image, enabled)
+          return () => h('div')
+        },
+      }),
+    )
+    cleanup = () => wrapper.unmount()
+    return { ...output, image, enabled }
+  }
+
+  function setHidden(hidden: boolean) {
+    visibility = hidden
+    document.dispatchEvent(new Event('visibilitychange'))
+  }
+
+  it('does not leave a worker stuck loading forever', async () => {
+    const output = setup()
+    expect(output.state.value).toBe('loading')
+    await vi.advanceTimersByTimeAsync(31_000)
+    expect(output.state.value).toBe('unavailable')
+    expect(output.errorMessage.value).toMatch(/terlalu lama/)
+    expect(workers[0]?.terminate).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    expect(createBitmap).not.toHaveBeenCalled()
+  })
+
+  it('drops the last overlay and stops polling after a frame timeout', async () => {
+    const output = setup()
+    workers[0]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    workers[0]?.result()
+    expect(output.faces.value).toEqual(mesh)
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(output.state.value).toBe('unavailable')
+    expect(output.faces.value).toEqual([])
+    expect(output.delegate.value).toBeNull()
+    expect(createBitmap).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not resurface a result from before a tab was hidden', async () => {
+    const output = setup()
+    workers[0]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    setHidden(true)
+    workers[0]?.result()
+    expect(output.faces.value).toEqual([])
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(createBitmap).toHaveBeenCalledOnce()
+    setHidden(false)
+    expect(workers).toHaveLength(2)
+    workers[1]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    workers[1]?.result()
+    expect(output.faces.value).toEqual(mesh)
+  })
+
+  it('starts no worker when mounted hidden', () => {
+    setHidden(true)
+    const output = setup()
+    expect(workers).toHaveLength(0)
+    expect(output.state.value).toBe('idle')
+    setHidden(false)
+    expect(workers).toHaveLength(1)
+  })
+
+  it('starts in automatic mode and retries a failed overlay once on CPU by request', async () => {
+    const output = setup()
+    expect(workers[0]?.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'initialize', preferCpu: false }),
+    )
+    workers[0]?.dispatchEvent(new Event('error'))
+    expect(output.state.value).toBe('unavailable')
+    expect(workers[0]?.terminate).toHaveBeenCalledOnce()
+    output.retry()
+    output.retry()
+    expect(workers).toHaveLength(2)
+    expect(workers[1]?.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'initialize', preferCpu: true }),
+    )
+    workers[1]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    workers[1]?.result()
+    expect(output.delegate.value).toBe('CPU')
+    expect(output.faces.value).toEqual(mesh)
+  })
+
+  it('closes a rejected transfer and clears both timers and diagnostics', async () => {
+    const bad = bitmap()
+    createBitmap.mockResolvedValueOnce(bad)
+    const output = setup()
+    workers[0]?.postMessage.mockImplementationOnce(() => {
+      throw new Error('transfer rejected')
+    })
+    workers[0]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    expect(bad.close).toHaveBeenCalledOnce()
+    expect(output.state.value).toBe('unavailable')
+    expect(output.faces.value).toEqual([])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('releases a late bitmap without disturbing replacement work', async () => {
+    let resolve!: (value: ImageBitmap) => void
+    const late = bitmap()
+    createBitmap.mockImplementationOnce(
+      () =>
+        new Promise<ImageBitmap>((r) => {
+          resolve = r
+        }),
+    )
+    const output = setup()
+    workers[0]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    output.image.value = source()
+    await nextTick()
+    workers[1]?.ready()
+    await vi.advanceTimersByTimeAsync(70)
+    resolve(late)
+    await vi.advanceTimersByTimeAsync(150)
+    expect(late.close).toHaveBeenCalledOnce()
+    expect(createBitmap).toHaveBeenCalledTimes(2)
+    expect(workers[0]?.postMessage).toHaveBeenCalledTimes(1)
+    expect(workers[1]?.postMessage).toHaveBeenCalledTimes(2)
   })
 })

@@ -4,13 +4,15 @@ import hashlib
 import json
 import math
 import os
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, Query, Response, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
@@ -102,37 +104,35 @@ def list_class_enrollment_status(
 
     _ecr(session, principal, class_id)
 
+    # Roster membership and enrollment status must come from one snapshot:
+    # deactivation can remove the student and revoke their templates together.
+    template_rank = func.max(
+        case(
+            (FaceTemplate.student_id.is_(None), 0),
+            (FaceTemplate.revoked_at.is_(None), 2),
+            else_=1,
+        )
+    ).label("template_rank")
+    statuses: tuple[EnrollmentStatus, ...] = (
+        "not_enrolled",
+        "needs_reenrollment",
+        "enrolled",
+    )
     students = session.execute(
-        select(Student.id, Student.student_number, Student.full_name)
+        select(Student.id, Student.student_number, Student.full_name, template_rank)
         .join(ClassStudent, ClassStudent.student_id == Student.id)
+        .outerjoin(FaceTemplate, FaceTemplate.student_id == Student.id)
         .where(ClassStudent.class_id == class_id, Student.is_active.is_(True))
+        .group_by(Student.id, Student.student_number, Student.full_name)
         .order_by(Student.student_number, Student.id)
     ).all()
-    student_ids = [student.id for student in students]
-    template_rows = (
-        session.execute(
-            select(FaceTemplate.student_id, FaceTemplate.revoked_at).where(
-                FaceTemplate.student_id.in_(student_ids)
-            )
-        ).all()
-        if student_ids
-        else []
-    )
-    statuses: dict[UUID, EnrollmentStatus] = {
-        student_id: "not_enrolled" for student_id in student_ids
-    }
-    for student_id, revoked_at in template_rows:
-        if revoked_at is None:
-            statuses[student_id] = "enrolled"
-        elif statuses[student_id] == "not_enrolled":
-            statuses[student_id] = "needs_reenrollment"
 
     return [
         EnrollmentStudentStatusResponse(
             id=student.id,
             student_number=student.student_number,
             full_name=student.full_name,
-            template_status=statuses[student.id],
+            template_status=statuses[student.template_rank],
         )
         for student in students
     ]
@@ -335,8 +335,18 @@ class _ProcessedCaptures:
 def _process_enrollment_captures(
     processor: EnrollmentProcessor, uploaded_frames: list[bytes]
 ) -> _ProcessedCaptures:
+    # An advancing camera sequence does not guarantee different image bytes:
+    # a stalled driver may repeat the same JPEG. Count each upload only once.
+    # The receipt still binds the original ordered upload for confirmation.
+    unique_frames = tuple(dict.fromkeys(uploaded_frames))
+    if len(unique_frames) < MIN_ACCEPTED_TEMPLATES:
+        raise ApiProblem(
+            422,
+            "insufficient_distinct_captures",
+            "Minimal tiga gambar berbeda diperlukan. Periksa preview lalu ambil ulang.",
+        )
     results: list[EnrollmentFrameResult] = []
-    for data in uploaded_frames:
+    for data in unique_frames:
         try:
             result = processor.process(data, model_version="configured")
         except Exception as exc:
@@ -374,7 +384,7 @@ def _process_enrollment_captures(
         model_name,
         model_version,
         len(accepted),
-        len(results) - len(accepted),
+        len(uploaded_frames) - len(accepted),
         chosen,
     )
 
@@ -557,10 +567,19 @@ def _persist_enrollment(
     )
     try:
         session.commit()
-    except Exception as exc:
-        session.rollback()
+    except SQLAlchemyError as exc:
+        # A connection failure around COMMIT may lose the acknowledgment
+        # after PostgreSQL committed. Rollback cannot determine the outcome.
+        with suppress(SQLAlchemyError):
+            session.rollback()
+        if isinstance(exc, IntegrityError):
+            raise ApiProblem(
+                409, "enrollment_conflict", "Enrollment tidak dapat disimpan."
+            ) from exc
         raise ApiProblem(
-            409, "enrollment_conflict", "Enrollment tidak dapat disimpan."
+            503,
+            "enrollment_commit_unconfirmed",
+            "Status simpan belum dapat dipastikan.",
         ) from exc
     return EnrollmentCaptureResultResponse(
         student_id=student_id,
@@ -691,8 +710,19 @@ def list_face_templates(
         query = query.where(FaceTemplate.revoked_at.is_(None))
         count_query = count_query.where(FaceTemplate.revoked_at.is_(None))
     total = session.scalar(count_query) or 0
-    rows = session.scalars(
-        query.order_by(FaceTemplate.created_at.desc(), FaceTemplate.id)
+    # This metadata route does not need to load encrypted descriptors.
+    rows = session.execute(
+        query.with_only_columns(
+            FaceTemplate.id,
+            FaceTemplate.student_id,
+            FaceTemplate.enrollment_batch_id,
+            FaceTemplate.model_name,
+            FaceTemplate.model_version,
+            FaceTemplate.quality_metadata,
+            FaceTemplate.created_at,
+            FaceTemplate.revoked_at,
+        )
+        .order_by(FaceTemplate.created_at.desc(), FaceTemplate.id)
         .limit(limit)
         .offset(offset)
     ).all()

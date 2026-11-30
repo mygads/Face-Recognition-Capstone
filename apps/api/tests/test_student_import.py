@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
-from uuid import UUID
+from threading import Event
+from time import monotonic, sleep
+from typing import cast
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from openpyxl import Workbook
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import Connection, Engine, create_engine, event, func, select, text
+from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
@@ -22,12 +29,25 @@ from presensi_api.main import app
 
 
 @pytest.fixture
-def api_database() -> Generator[sessionmaker[Session], None, None]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+def api_database(
+    request: pytest.FixtureRequest,
+) -> Generator[sessionmaker[Session], None, None]:
+    namespace_engine = None
+    schema = f"student_import_{uuid4().hex}"
+    if getattr(request, "param", False):
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -43,9 +63,15 @@ def api_database() -> Generator[sessionmaker[Session], None, None]:
     )
     app.dependency_overrides[get_db_session] = override_db
     app.dependency_overrides[get_current_user] = lambda: principal
-    yield factory
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield factory
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as connection:
+                connection.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def add_class(factory: sessionmaker[Session], code: str = "XI-A") -> UUID:
@@ -262,3 +288,152 @@ def test_import_template_returns_csv_with_header_and_examples(
     lines = response.text.strip().splitlines()
     assert lines[0].lstrip("\ufeff") == "NIS/NISN;Nama Lengkap;Kode Kelas"
     assert len(lines) >= 3
+
+
+@pytest.mark.parametrize("api_database", [True], indirect=True)
+def test_import_revalidates_class_after_concurrent_deactivation(
+    api_database: sessionmaker[Session],
+) -> None:
+    closing_class = add_class(api_database, "XI-CLOSING")
+    add_class(api_database, "XI-A")
+    content = (
+        "NIS,Nama,Kelas\n"
+        "S-A,Synthetic Student A,XI-A\n"
+        "S-B,Synthetic Student B,XI-CLOSING\n"
+    ).encode()
+    preview = upload_request("/api/v1/students/import/preview", content)
+    assert preview.status_code == 200
+    assert preview.json()["can_commit"] is True
+    engine = cast(Engine, api_database.kw["bind"])
+    class_lookup = Event()
+    importer_pid: int | None = None
+
+    def observe_lookup(
+        connection: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        if "FROM classes" in statement and "lower(classes.code)" in statement:
+            driver = connection.connection.driver_connection
+            assert driver is not None
+            nonlocal importer_pid
+            importer_pid = driver.info.backend_pid
+            class_lookup.set()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        event.listen(engine, "before_cursor_execute", observe_lookup)
+        try:
+            with api_database.begin() as editor:
+                # Same class row lock and update as the normal admin PATCH.
+                target = editor.get(SchoolClass, closing_class, with_for_update=True)
+                assert target is not None
+                target.is_active = False
+                editor.flush()
+
+                importing = pool.submit(
+                    upload_request, "/api/v1/students/import/commit", content
+                )
+                assert class_lookup.wait(5)
+                assert importer_pid is not None
+                deadline = monotonic() + 5
+                with engine.connect() as observer:
+                    while not importing.done():
+                        if observer.scalar(
+                            text("SELECT cardinality(pg_blocking_pids(:pid))"),
+                            {"pid": importer_pid},
+                        ):
+                            break
+                        if monotonic() >= deadline:
+                            pytest.fail(
+                                "import did not finish or wait for the class lock"
+                            )
+                        sleep(0.01)
+
+            result = importing.result(timeout=5)
+        finally:
+            event.remove(engine, "before_cursor_execute", observe_lookup)
+
+    assert result.status_code == 409, result.text
+    assert result.json()["error"]["code"] == "import_rows_invalid"
+    assert result.json()["error"]["details"][0]["field"] == "rows.3"
+    with api_database() as check:
+        assert check.scalar(select(func.count()).select_from(Student)) == 0
+        assert check.scalar(select(func.count()).select_from(ClassStudent)) == 0
+
+
+@pytest.mark.parametrize("api_database", [True], indirect=True)
+def test_class_deactivation_can_follow_an_import_that_locked_first(
+    api_database: sessionmaker[Session],
+) -> None:
+    class_id = add_class(api_database)
+    content = b"NIS,Nama,Kelas\nS-A,Synthetic Student A,XI-A\n"
+    class_validated = Event()
+    let_import_continue = Event()
+    edit_started = Event()
+    editor_pid: int | None = None
+    engine = cast(Engine, api_database.kw["bind"])
+
+    def pause_import_validation(
+        _connection: Connection,
+        _cursor: DBAPICursor,
+        statement: str,
+        _parameters: object,
+        _context: ExecutionContext | None,
+        _executemany: bool,
+    ) -> None:
+        if "FROM classes" in statement and "lower(classes.code)" in statement:
+            class_validated.set()
+            assert let_import_continue.wait(10)
+
+    def deactivate_class() -> None:
+        nonlocal editor_pid
+        with api_database.begin() as editor:
+            editor_pid = editor.scalar(text("SELECT pg_backend_pid()"))
+            edit_started.set()
+            target = editor.get(SchoolClass, class_id, with_for_update=True)
+            assert target is not None
+            target.is_active = False
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        event.listen(engine, "after_cursor_execute", pause_import_validation)
+        try:
+            importing = pool.submit(
+                upload_request, "/api/v1/students/import/commit", content
+            )
+            try:
+                assert class_validated.wait(5)
+                editing = pool.submit(deactivate_class)
+                assert edit_started.wait(5)
+                assert editor_pid is not None
+                deadline = monotonic() + 5
+                with engine.connect() as observer:
+                    while not observer.scalar(
+                        text("SELECT cardinality(pg_blocking_pids(:pid))"),
+                        {"pid": editor_pid},
+                    ):
+                        if editing.done() or monotonic() >= deadline:
+                            pytest.fail("class editor did not wait for import")
+                        sleep(0.01)
+            finally:
+                let_import_continue.set()
+            result = importing.result(timeout=5)
+            editing.result(timeout=5)
+        finally:
+            event.remove(engine, "after_cursor_execute", pause_import_validation)
+
+    assert result.status_code == 201, result.text
+    assert result.json() == {"imported_count": 1, "class_memberships_created": 1}
+    with api_database() as check:
+        target = check.get(SchoolClass, class_id)
+        assert target is not None and target.is_active is False
+        assert (
+            check.scalar(
+                select(func.count())
+                .select_from(ClassStudent)
+                .where(ClassStudent.class_id == class_id)
+            )
+            == 1
+        )

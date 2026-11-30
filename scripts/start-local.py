@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +38,71 @@ def npm_command(*arguments: str) -> list[str]:
     return ["npm", *arguments]
 
 
+def version_tuple(value: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"v?([0-9]+)(?:\.([0-9]+)\.([0-9]+))?", value.strip())
+    if not match:
+        raise ValueError("Expected a stable version number.")
+    major, minor, patch = match.groups()
+    return int(major), int(minor or 0), int(patch or 0)
+
+
+def engine_accepts(version: tuple[int, int, int], requirement: str) -> bool:
+    matches = []
+    for alternative in requirement.split("||"):
+        match = re.fullmatch(r"\s*(\^|>=)([0-9]+(?:\.[0-9]+\.[0-9]+)?)\s*", alternative)
+        if not match:
+            raise ValueError("Unsupported engine range; check apps/web/package.json.")
+        operator, minimum_text = match.groups()
+        minimum = version_tuple(minimum_text)
+        matches.append(
+            version >= minimum
+            and (operator != "^" or (minimum[0] > 0 and version[0] == minimum[0]))
+        )
+        if operator == "^" and minimum[0] == 0:
+            raise ValueError("Unsupported engine range; check apps/web/package.json.")
+    return any(matches)
+
+
+def validate_web_tools() -> None:
+    manifest = WEB_ROOT / "package.json"
+    try:
+        engines = json.loads(manifest.read_text(encoding="utf-8"))["engines"]
+        if not isinstance(engines, dict):
+            raise TypeError("Invalid engines object.")
+        requirements = [engines[tool] for tool in ("node", "npm")]
+        if not all(isinstance(requirement, str) for requirement in requirements):
+            raise ValueError("Invalid engine value.")
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise ValueError(
+            "Cannot read Node/npm requirements in apps/web/package.json."
+        ) from error
+    for command, tool, requirement in zip(
+        (["node", "--version"], npm_command("--version")),
+        ("node", "npm"),
+        requirements,
+        strict=True,
+    ):
+        try:
+            probe = subprocess.run(
+                command,
+                cwd=ROOT,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            installed = version_tuple(probe.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            raise ValueError(
+                f"Cannot verify installed {tool}; required {requirement}."
+            ) from error
+        if not engine_accepts(installed, requirement):
+            raise ValueError(
+                f"{tool} {probe.stdout.strip()} does not meet {requirement} "
+                "(apps/web/package.json)."
+            )
+
+
 def ensure_web_dependencies() -> bool:
     node_modules = WEB_ROOT / "node_modules"
     installed_lock = node_modules / ".package-lock.json"
@@ -50,14 +119,8 @@ def ensure_web_dependencies() -> bool:
 
 
 def read_local_ai_profile() -> str | None:
-    if not ENV_FILE.is_file():
-        return None
-    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
-        key, separator, value = line.partition("=")
-        if separator and key.strip() == LOCAL_AI_PROFILE_KEY:
-            profile = value.strip().lower()
-            return profile if profile in {"edge", "central"} else None
-    return None
+    profile = (read_local_env_setting(LOCAL_AI_PROFILE_KEY) or "").lower()
+    return profile if profile in {"edge", "central"} else None
 
 
 def save_local_ai_profile(profile: str) -> None:
@@ -67,7 +130,9 @@ def save_local_ai_profile(profile: str) -> None:
 def read_local_env_setting(name: str) -> str | None:
     if not ENV_FILE.exists():
         return None
-    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+    if not ENV_FILE.is_file():
+        raise ValueError(".env must refer to a regular local file.")
+    for line in reversed(ENV_FILE.read_text(encoding="utf-8").splitlines()):
         key, separator, value = line.partition("=")
         if separator and key.strip() == name:
             return value.strip()
@@ -75,19 +140,53 @@ def read_local_env_setting(name: str) -> str | None:
 
 
 def save_local_env_setting(name: str, value: str) -> None:
-    if not ENV_FILE.exists():
-        ENV_FILE.write_text(ENV_EXAMPLE.read_text(encoding="utf-8"), encoding="utf-8")
-        print("Created .env from .env.example.")
-    lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+    # Resolve linked local configuration before replacement so the link survives.
+    target = ENV_FILE.resolve()
+    try:
+        target_stat = target.stat()
+    except FileNotFoundError:
+        target_stat = None
+    if target_stat is not None and not stat.S_ISREG(target_stat.st_mode):
+        raise ValueError(".env must refer to a regular local file.")
+    original = (target if target_stat is not None else ENV_EXAMPLE).read_bytes()
+    existing = original.decode("utf-8")
+    lines = existing.splitlines(keepends=True)
     replacement = f"{name}={value}"
-    for index, line in enumerate(lines):
-        key, separator, _value = line.partition("=")
+    # For duplicate plain assignments the last entry is effective. Keeping
+    # preceding lines intact preserves operator comments and file formatting.
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        content = line.rstrip("\r\n")
+        key, separator, _value = content.partition("=")
         if separator and key.strip() == name:
-            lines[index] = replacement
+            lines[index] = replacement + line[len(content) :]
             break
     else:
-        lines.append(replacement)
-    ENV_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        newline = "\r\n" if "\r\n" in existing else "\n"
+        if lines and not lines[-1].endswith(("\r", "\n")):
+            lines.append(newline)
+        lines.append(replacement + newline)
+    updated = "".join(lines).encode("utf-8")
+    if target_stat is not None and updated == original:
+        return
+
+    # Stage on the same filesystem. If a write/flush fails, the existing file
+    # remains intact; on first launch no partial .env is published.
+    fd, staged_name = tempfile.mkstemp(prefix=".env.presensi-", dir=target.parent)
+    staged = Path(staged_name)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(updated)
+            output.flush()
+            if target_stat is not None and os.name != "nt":
+                os.fchmod(output.fileno(), stat.S_IMODE(target_stat.st_mode))
+            os.fsync(output.fileno())
+        staged.replace(target)
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink()
+    if target_stat is None:
+        print("Created .env from .env.example.")
 
 
 def local_models_are_verified() -> bool:
@@ -231,21 +330,17 @@ def main() -> int:
             "Missing host tools: "
             + ", ".join(missing)
             + ". Install Docker Desktop/Engine with Compose, Node.js 22 or 24, "
-            "and npm first.",
+            "and npm matching apps/web/package.json first.",
             file=sys.stderr,
         )
         return 2
 
     try:
+        validate_web_tools()
         local_profile = choose_local_ai_profile(args.profile)
-    except ValueError as error:
-        print(error, file=sys.stderr)
-        return 2
-
-    try:
         models_ready = setup_local_models(local_profile, args.model_setup)
-    except ValueError as error:
-        print(error, file=sys.stderr)
+    except (OSError, ValueError) as error:
+        print(f"Local setup could not complete: {error}", file=sys.stderr)
         return 2
     if not models_ready:
         print(
@@ -287,22 +382,36 @@ def main() -> int:
         if args.compose_project is not None:
             print(f"Stop the named project if it partially started: {stop_command}")
         return 1
-    if not ensure_web_dependencies():
-        print(
-            "Web dependency installation failed. PostgreSQL and API may still "
-            "be running."
+
+    def report_web_failure(message: str) -> None:
+        print(f"{message} PostgreSQL and API may still be running.", file=sys.stderr)
+        print(f"Stop the API and database later with: {stop_command}", file=sys.stderr)
+
+    try:
+        web_dependencies_ready = ensure_web_dependencies()
+    except OSError:
+        report_web_failure(
+            "Could not prepare web dependencies. Check the npm launcher and filesystem."
         )
-        if args.compose_project is not None:
-            print(f"Stop the API and database later with: {stop_command}")
+        return 1
+    if not web_dependencies_ready:
+        report_web_failure("Web dependency installation failed.")
         return 1
 
-    print("Open http://127.0.0.1:5173. Press Ctrl+C to stop Vite.")
+    print("Starting Vite. Open the URL printed by Vite only after it reports ready.")
+    print("Press Ctrl+C to stop Vite.")
     print(f"Stop the API and database later with: {stop_command}")
     try:
-        return run(npm_command("--prefix", "apps/web", "run", "dev"))
+        result = run(npm_command("--prefix", "apps/web", "run", "dev"))
     except KeyboardInterrupt:
         print("Vite stopped. PostgreSQL and API remain running.")
         return 0
+    except OSError:
+        report_web_failure("Could not start Vite. Check the npm launcher.")
+        return 1
+    if result != 0:
+        report_web_failure("Vite exited with an error. Do not use its URL.")
+    return result
 
 
 if __name__ == "__main__":

@@ -2184,6 +2184,11 @@ export interface components {
             recorded_at: string | null;
             /** Note */
             note?: string | null;
+            /**
+             * Minutes Late
+             * @description Whole minutes since session opened for a late row with a known arrival.
+             */
+            minutes_late?: number | null;
         };
         /** AttendanceSessionCreateRequest */
         AttendanceSessionCreateRequest: {
@@ -3905,6 +3910,8 @@ export interface components {
             record_note?: string | null;
             /** Recorded At */
             recorded_at?: string | null;
+            /** Occurred At */
+            occurred_at?: string | null;
             /** Minutes Late */
             minutes_late?: number | null;
             /** Attendance Record Id */
@@ -20181,6 +20188,10 @@ export interface operations {
             query: {
                 starts_on: string;
                 ends_on: string;
+                /** @description Inclusive cutoff for when a session opened. */
+                opened_through?: string | null;
+                /** @description Only include sessions closed by this inclusive cutoff. Legacy closed sessions without a close timestamp use their opening time. */
+                closed_through?: string | null;
                 student_id?: string | null;
                 student_number?: string | null;
                 class_id?: string | null;
@@ -20754,6 +20765,10 @@ export interface operations {
             query: {
                 starts_on: string;
                 ends_on: string;
+                /** @description Inclusive cutoff for when a session opened. */
+                opened_through?: string | null;
+                /** @description Only include sessions closed by this inclusive cutoff. Legacy closed sessions without a close timestamp use their opening time. */
+                closed_through?: string | null;
                 student_id?: string | null;
                 student_number?: string | null;
                 class_id?: string | null;
@@ -20903,6 +20918,10 @@ export interface operations {
             query: {
                 starts_on: string;
                 ends_on: string;
+                /** @description Inclusive cutoff for when a session opened. */
+                opened_through?: string | null;
+                /** @description Only include sessions closed by this inclusive cutoff. Legacy closed sessions without a close timestamp use their opening time. */
+                closed_through?: string | null;
                 student_id?: string | null;
                 student_number?: string | null;
                 class_id?: string | null;

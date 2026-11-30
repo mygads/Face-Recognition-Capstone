@@ -1,30 +1,55 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Generator
-from uuid import UUID
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
 from presensi_api.db.base import Base
-from presensi_api.db.models import Role, User, UserRole
+from presensi_api.db.models import (
+    AuditLog,
+    ClassLaboratory,
+    Laboratory,
+    Role,
+    SchoolClass,
+    User,
+    UserRole,
+)
 from presensi_api.db.session import get_db_session
 from presensi_api.main import app
 
 
 @pytest.fixture
-def api_database() -> Generator[sessionmaker[Session], None, None]:
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+def api_database(
+    request: pytest.FixtureRequest,
+) -> Generator[sessionmaker[Session], None, None]:
+    namespace_engine = None
+    schema = f"staged_mapping_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -61,9 +86,15 @@ def api_database() -> Generator[sessionmaker[Session], None, None]:
                 ),
             ]
         )
-    yield factory
-    app.dependency_overrides.clear()
-    engine.dispose()
+    try:
+        yield factory
+    finally:
+        app.dependency_overrides.clear()
+        engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as connection:
+                connection.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def request(
@@ -250,6 +281,60 @@ def test_class_laboratories_not_shadowed_by_account_id_route(
     response = request("GET", "/api/v1/accounts/class-laboratories")
     assert response.status_code == 200, response.text
     assert response.json() == {"items": []}
+
+
+@pytest.mark.parametrize("api_database", ["postgresql"], indirect=True)
+def test_concurrent_same_class_laboratory_mapping_is_idempotent(
+    api_database: sessionmaker[Session],
+) -> None:
+    with api_database.begin() as db:
+        klass = SchoolClass(
+            code="X-SYN", name="Synthetic Class", grade=10, academic_year="2026-2027"
+        )
+        lab = Laboratory(code="LAB-SYN", name="Synthetic Lab")
+        db.add_all([klass, lab])
+        db.flush()
+        class_id, laboratory_id = klass.id, lab.id
+
+    before_insert = Barrier(2)
+
+    def wait_for_both_requests(db: Session) -> None:
+        if any(isinstance(row, ClassLaboratory) for row in db.new):
+            # Both admins have requested the same mapping before either writes.
+            before_insert.wait(timeout=15)
+
+    event.listen(api_database.class_, "before_commit", wait_for_both_requests)
+    payload = {"class_id": str(class_id), "laboratory_id": str(laboratory_id)}
+
+    def map_laboratory() -> httpx.Response:
+        async def send() -> httpx.Response:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                base_url="http://testserver",
+            ) as client:
+                return await client.post(
+                    "/api/v1/accounts/class-laboratories", json=payload
+                )
+
+        return asyncio.run(send())
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(map_laboratory) for _ in range(2)]
+            responses = [future.result(timeout=30) for future in futures]
+    finally:
+        event.remove(api_database.class_, "before_commit", wait_for_both_requests)
+    assert [response.status_code for response in responses] == [201, 201]
+    assert all(response.json() == payload for response in responses)
+    with api_database() as db:
+        mappings = db.scalars(select(ClassLaboratory)).all()
+        assert len(mappings) == 1
+        assert mappings[0].class_id == class_id
+        assert mappings[0].laboratory_id == laboratory_id
+        audit = db.scalars(
+            select(AuditLog).where(AuditLog.action == "class.laboratory_mapped")
+        ).one()
+        assert audit.after_state == {"laboratory_id": str(laboratory_id)}
 
 
 def test_set_password_updates_hash_and_revokes_sessions(

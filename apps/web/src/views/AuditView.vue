@@ -2,7 +2,7 @@
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
 import UiPagination from '../components/ui/UiPagination.vue'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ApiError, listAccounts, listAuditActivity, type AuditEntry } from '../api/client'
 import { formatDateTimeLocal } from '../utils/dateFormat'
 import UiButton from '../components/ui/UiButton.vue'
@@ -19,18 +19,18 @@ const pageSize = 20
 const currentPage = ref(1)
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const applied = ref({ action: '', entityType: '' })
-const actorNames = ref<Record<string, string>>({})
+type ActorDirectoryEntry = { name: string; email: string }
+const actorNames = ref<Record<string, ActorDirectoryEntry>>({})
 
-function actorLabel(id: string | null | undefined): string {
-  if (!id) return '-'
-  return actorNames.value[id] ?? id
+function actorDirectoryEntry(id: string | null | undefined): ActorDirectoryEntry | undefined {
+  return id ? actorNames.value[id] : undefined
 }
 
 async function loadActorNames(): Promise<void> {
   try {
     const page = await listAccounts({ limit: 100, offset: 0 })
-    const map: Record<string, string> = {}
-    for (const a of page.items) map[a.id] = `${a.full_name} · ${a.email}`
+    const map: Record<string, ActorDirectoryEntry> = {}
+    for (const a of page.items) map[a.id] = { name: a.full_name, email: a.email }
     actorNames.value = map
   } catch {
     actorNames.value = {}
@@ -40,30 +40,51 @@ const action = ref('')
 const entityType = ref('')
 const isLoading = ref(false)
 const error = ref<string | null>(null)
+let auditRequest: AbortController | null = null
+let requestedPage = 1
+const hasCurrentResults = computed(() => !isLoading.value && !error.value)
 
 function formatError(err: unknown): string {
   if (err instanceof ApiError) return err.message
   return 'Audit belum dapat dimuat.'
 }
 
-async function load(nextPage = currentPage.value): Promise<void> {
+function cancelAuditRead(): void {
+  const previous = auditRequest
+  auditRequest = null
+  previous?.abort()
+}
+
+async function load(nextPage = requestedPage): Promise<void> {
+  cancelAuditRead()
+  const controller = new AbortController()
+  auditRequest = controller
+  const isCurrent = () => auditRequest === controller
+  requestedPage = nextPage
   isLoading.value = true
   error.value = null
+  expandedId.value = null
   try {
-    const page = await listAuditActivity({
-      action: applied.value.action || undefined,
-      entity_type: applied.value.entityType || undefined,
-      limit: pageSize,
-      offset: (nextPage - 1) * pageSize,
-    })
+    const page = await listAuditActivity(
+      {
+        action: applied.value.action || undefined,
+        entity_type: applied.value.entityType || undefined,
+        limit: pageSize,
+        offset: (nextPage - 1) * pageSize,
+      },
+      controller.signal,
+    )
+    if (!isCurrent()) return
     items.value = page.items
     total.value = page.pagination.total
     currentPage.value = nextPage
-    expandedId.value = null
   } catch (err) {
-    error.value = formatError(err)
+    if (isCurrent()) error.value = formatError(err)
   } finally {
-    isLoading.value = false
+    if (isCurrent()) {
+      auditRequest = null
+      isLoading.value = false
+    }
   }
 }
 
@@ -82,6 +103,7 @@ onMounted(() => {
   void loadActorNames()
   void load()
 })
+onBeforeUnmount(cancelAuditRead)
 </script>
 
 <template>
@@ -92,7 +114,9 @@ onMounted(() => {
       description="Riwayat perubahan data dan tindakan terkait presensi. Informasi sensitif disamarkan."
     >
       <template #actions>
-        <UiButton variant="secondary" type="button" @click="load()">Muat ulang</UiButton>
+        <UiButton variant="secondary" type="button" :disabled="isLoading" @click="load()"
+          >Muat ulang</UiButton
+        >
       </template>
     </UiPageHeader>
     <UiCard title="Filter audit">
@@ -130,11 +154,24 @@ onMounted(() => {
         </div>
       </form>
     </UiCard>
-    <p v-if="isLoading" class="st-table__muted">Memuat…</p>
-    <p v-if="error" class="st-alert st-alert--error" role="alert">{{ error }}</p>
-    <p class="st-table__muted" data-testid="audit-total">Total {{ total }} peristiwa</p>
+    <p v-if="hasCurrentResults" class="st-table__muted" data-testid="audit-total">
+      Total {{ total }} peristiwa
+    </p>
     <UiCard title="Peristiwa">
-      <UiDataTable caption="Peristiwa audit" :busy="isLoading">
+      <p v-if="isLoading" class="st-table__muted" role="status">Memuat audit…</p>
+      <div v-else-if="error" class="st-alert st-alert--error">
+        <p role="alert">{{ error }}</p>
+        <UiButton
+          type="button"
+          variant="secondary"
+          size="sm"
+          data-testid="retry-audit-list"
+          @click="load()"
+        >
+          Muat ulang peristiwa audit
+        </UiButton>
+      </div>
+      <UiDataTable v-else caption="Peristiwa audit">
         <thead>
           <tr>
             <th scope="col">Tanggal dan waktu</th>
@@ -148,16 +185,8 @@ onMounted(() => {
           <tr v-if="!items.length">
             <td colspan="5" class="st-table__empty">
               <UiEmptyState
-                :title="
-                  isLoading
-                    ? 'Memuat audit…'
-                    : error
-                      ? 'Audit belum dapat dimuat'
-                      : 'Tidak ada peristiwa audit'
-                "
-                :description="
-                  !isLoading && !error ? 'Ubah filter atau klik Reset filter.' : undefined
-                "
+                title="Tidak ada peristiwa audit"
+                description="Ubah filter atau klik Reset filter."
               />
             </td>
           </tr>
@@ -167,10 +196,15 @@ onMounted(() => {
               <td>{{ a.action }}</td>
               <td>{{ a.entity_type }}</td>
               <td>
-                <strong>{{ actorLabel(a.actor_user_id).split(' · ')[0] }}</strong
-                ><br /><span class="st-table__muted st-table__mono">{{
-                  actorLabel(a.actor_user_id).split(' · ')[1] ?? a.actor_user_id ?? '-'
-                }}</span>
+                <strong>{{
+                  actorDirectoryEntry(a.actor_user_id)?.name ?? a.actor_user_id ?? '-'
+                }}</strong>
+                <template v-if="actorDirectoryEntry(a.actor_user_id)?.email">
+                  <br />
+                  <span class="st-table__muted st-table__mono">{{
+                    actorDirectoryEntry(a.actor_user_id)?.email
+                  }}</span>
+                </template>
               </td>
               <td class="st-table__actions">
                 <UiRowAction
@@ -194,11 +228,12 @@ onMounted(() => {
         </tbody>
       </UiDataTable>
       <UiPagination
+        v-show="hasCurrentResults"
         :page="currentPage"
         :total-pages="totalPages"
         :page-size="pageSize"
         :total="total"
-        :disabled="isLoading"
+        :disabled="!hasCurrentResults"
         label="peristiwa audit"
         @update:page="load"
       />

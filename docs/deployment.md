@@ -77,10 +77,19 @@ bila driver webcam eksklusif.
 
 ```powershell
 # Windows
-py -3 scripts/start-local.py
+py -3 scripts/start-local.py --edge --compose-project presensi-local-dev
 # Ubuntu
-python3 scripts/start-local.py
+python3 scripts/start-local.py --edge --compose-project presensi-local-dev
 ```
+
+Gunakan direktori clone baru dan port yang tidak sedang dipakai. Perintah ini
+menunggu Core dan PostgreSQL sehat sebelum memulai Vite. Jika gagal, cek status
+proyek Compose yang ditampilkan, jangan hapus volume. Jalankan ulang perintah
+yang sama dari clone yang sama. Update lokal `.env` diterapkan dengan mengganti
+file secara utuh setelah salinan baru selesai ditulis, bukan menimpa isinya
+langsung. Jangan jalankan dua setup atau edit `.env` bersamaan di clone itu.
+Untuk berhenti, ikuti
+[perintah dengan nama proyek yang sama](../README.md#3-mulai-dari-clone-github).
 
 Ganti profile: `--profile edge` / `--profile central`. Lewati/ambil model
 menyusul: `--skip-model-download` / `--download-models` (~39 MB,
@@ -139,14 +148,28 @@ dc() {
 Proteksi env: salin `infra/deployment/ai-edge.env.example` →
 `.env.ai-edge` (`root:root`, `0600`); isi `PRESENSI_RELEASE_TAG` (revisi
 terreview), `PRESENSI_MODELS_DIR` absolut, `POSTGRES_IMAGE` digest yang
-disetujui, password DB owner ≠ password role API, `JWT_SECRET` ≥32 byte acak,
+disetujui, username dan password DB owner berbeda dari role API,
+`JWT_SECRET` ≥32 byte acak,
 keyring `PRESENSI_FACE_TEMPLATE_KEYS` + active key ID. Simpan di secret
 manager sekolah; backup DB tanpa keyring tak bisa memulihkan template.
+Init database baru menolak username atau password DB yang sama. Script init
+tidak dijalankan lagi untuk volume lama; cek login/role API dan izin schema
+secara terpisah sebelum upgrade, jangan hapus volume untuk mengulang init.
 
-Model: provision ke `/srv/presensi/models` via downloader checksum-pinned,
-verifikasi (`sha256sum --check SHA256SUMS`); versi SFace YAML edge =
-`PRESENSI_ENROLLMENT_MODEL_VERSION` API; sama di semua PC lab. Threshold
-kosong = agent waiting, tanpa recognition.
+Model: dari root rilis, jalankan downloader dengan akun yang boleh menulis
+direktori model yang disetujui. Cocokkan path dengan `PRESENSI_MODELS_DIR`:
+
+```bash
+python3 scripts/download_face_models.py --directory /srv/presensi/models
+python3 scripts/download_face_models.py --directory /srv/presensi/models --check
+```
+
+`--check` memverifikasi ukuran dan SHA-256 kedua model terhadap nilai yang
+dipatok di rilis, tanpa mengunduh atau menulis file. Jangan lanjut jika
+salah satu model hilang atau tidak cocok. Pastikan akun API dapat membaca
+file pada mount read-only. Versi SFace YAML edge harus sama dengan
+`PRESENSI_ENROLLMENT_MODEL_VERSION` API di semua PC lab. Threshold kosong =
+agent waiting, tanpa recognition.
 
 ```bash
 dc config --quiet && dc build api && dc up -d db
@@ -194,24 +217,122 @@ tersembunyi, unit `presensi-edge-agent-ai-edge.service` → enable --now;
 cek `active (running)` + device Online di dashboard. Windows hanya demo
 supervised (service wrapper sekolah, akun non-admin, ACL `C:\ProgramData\Presensi`).
 
-Backup GPG harian (contoh satu varian; jadwalkan, alert bila gagal, drill
-restore terisolasi ≥ kuartalan):
+Backup GPG harian (contoh GNU/Linux; jadwalkan, alert bila gagal, dan
+drill restore terisolasi minimal tiap kuartal). Simpan passphrase backup
+dan seluruh keyring template, termasuk kunci historis, secara terpisah di
+secret manager sekolah. Catat referensi versi rahasia (bukan nilainya),
+SHA kode, revisi Alembic, dan jumlah template aktif yang diketahui dari
+snapshot yang sama. Jangan menjalankan perintah ini dengan shell tracing.
+
+Untuk backup terjadwal maupun restore, jalankan sebagai akun operator
+khusus dengan direktori GPG (`GNUPGHOME`) yang hanya bisa diakses akun
+itu. Secret manager harus menyediakan satu baris passphrase backup pada
+file reguler sementara (bukan symlink) milik akun job, tanpa CRLF, mode `0600` atau `0400`. Tempatkan file dalam direktori terkendali akun job
+atau secret manager; pembaruan file harus atomik, bukan menulis isinya
+saat proses berjalan. Atur `PRESENSI_BACKUP_PASSPHRASE_FILE` ke **path absolut** file tersebut, bukan
+isi passphrase. Jangan simpan nilainya dalam command line, environment,
+log, atau repo. GPG membaca credential melalui file descriptor terpisah
+sehingga dump tetap masuk lewat stdin, tidak membuka prompt, dan tidak
+memakai passphrase dari cache. Gagal mengakses credential, runtime GPG
+atau database harus menghasilkan exit nonzero yang ditangkap scheduler.
+Sediakan autentikasi PostgreSQL noninteraktif yang disetujui untuk akun dump
+di container dan akun restore pada instans uji. Kredensial ini terpisah dari
+passphrase GPG. Opsi `--no-password` menolak koneksi yang membutuhkan
+prompt; jika autentikasi gagal, perbaiki kredensial, jangan hapus opsi itu.
+Gunakan `pg_restore` yang kompatibel dengan versi `pg_dump` pada container.
 
 ```bash
-set -o pipefail
-STAMP=$(date -u +%Y%m%dT%H%M%SZ); BACKUP_DIR=/srv/backups/presensi
-install -d -m 0700 "$BACKUP_DIR"
-dc exec -T db sh -ec \
-  'pg_dump --format=custom --no-owner --no-privileges --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
-  | gpg --symmetric --cipher-algo AES256 --output "$BACKUP_DIR/presensi-$STAMP.dump.gpg"
-sha256sum "$BACKUP_DIR/presensi-$STAMP.dump.gpg"
-gpg --decrypt "$BACKUP_DIR/presensi-$STAMP.dump.gpg" | pg_restore --list >/dev/null
+(
+  set -euo pipefail
+  umask 077
+  STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+  BACKUP_DIR=${BACKUP_DIR:-/srv/backups/presensi}
+  backup_gpg="$PWD/scripts/core_backup_gpg.py"  # jalankan dari root rilis
+  install -d -m 0700 "$BACKUP_DIR"
+  staged=$(mktemp -d "$BACKUP_DIR/.presensi-partial.XXXXXXXX")
+  trap 'rm -rf -- "$staged"' EXIT
+  dc exec -T db sh -ec \
+    'pg_dump --no-password --format=custom --no-owner --no-privileges --username="$POSTGRES_USER" --dbname="$POSTGRES_DB"' \
+    | python3 "$backup_gpg" encrypt "$staged/presensi.dump.gpg"
+  # pg_restore --list hanya membaca TOC; tetap konsumsi seluruh stream agar
+  # GPG memeriksa sampai akhir dan tidak dihentikan oleh broken pipe.
+  python3 "$backup_gpg" decrypt "$staged/presensi.dump.gpg" \
+    | { pg_restore --list >/dev/null && cat >/dev/null; }
+  (cd "$staged"; sha256sum presensi.dump.gpg > SHA256SUMS)
+  # Publikasikan dump dan checksum bersama setelah semua pemeriksaan lulus.
+  mv -T -- "$staged" "$BACKUP_DIR/presensi-$STAMP"
+)
 ```
 
-Restore mengganti isi DB — konfirmasi dua operator + rilis kode/keyring yang
-cocok. Upgrade: backup dulu, checkout rilis terreview, rebuild, migrasi via
-service `migrate`, verifikasi health + smoke sesi; rollback = symlink/rilis
-sebelumnya + restore dump bila skema berubah.
+TOC, checksum, dan pemeriksaan GPG bukan bukti bahwa data bisa dipulihkan.
+Untuk drill, salin arsip ke lingkungan uji, buat **instans PostgreSQL
+terpisah** dengan database uji baru dan kosong dari `template0`, lalu set
+`PGHOST`, `PGPORT`, `PGUSER`, dan `RESTORE_DATABASE` hanya untuk instans itu.
+`psql` mengecek target yang sama sebelum restore dan menolak skema kustom,
+objek dalam schema public, extension tambahan, event trigger, publikasi,
+atau large object yang sudah ada. Jangan gunakan koneksi aplikasi aktif,
+`pg_restore --clean`, atau membuka database uji untuk sesi lain di antara
+cek dan restore. Pemeriksaan ini bukan pengganti isolasi instans. Contoh:
+
+```bash
+(
+  set -euo pipefail
+  : "${PGHOST:?host uji wajib}" "${PGPORT:?port uji wajib}" \
+    "${PGUSER:?akun uji wajib}" "${RESTORE_DATABASE:?nama DB uji wajib}"
+  # Nama DB sederhana, bukan DSN yang bisa mengganti host/port uji.
+  [[ $RESTORE_DATABASE =~ ^presensi_restore_[a-z0-9_]{1,40}$ ]]
+  backup_gpg="$PWD/scripts/core_backup_gpg.py"  # jalankan dari root rilis
+  restore_check="$PWD/scripts/check_restore_target.sql"
+  cd /path/to/verified/backup-directory
+  sha256sum --check SHA256SUMS
+  python3 "$backup_gpg" decrypt presensi.dump.gpg >/dev/null
+  target_ready=$(
+    psql -X -qAt --no-password --set=ON_ERROR_STOP=1 \
+      --host="$PGHOST" --port="$PGPORT" --username="$PGUSER" \
+      --dbname="$RESTORE_DATABASE" --set=expected_database="$RESTORE_DATABASE" \
+      --file="$restore_check"
+  )
+  if [[ "$target_ready" != t ]]; then
+    echo 'Restore dibatalkan: sediakan database uji baru dari template0.' >&2
+    exit 2
+  fi
+  python3 "$backup_gpg" decrypt presensi.dump.gpg \
+    | pg_restore --no-password --single-transaction --exit-on-error --no-owner --no-privileges \
+        --host="$PGHOST" --port="$PGPORT" --username="$PGUSER" \
+        --dbname="$RESTORE_DATABASE"
+)
+```
+
+Restore dengan `--no-owner --no-privileges` tidak membawa hak akses
+aplikasi dari sumber. Pada **instans uji**, siapkan role aplikasi terbatas
+dan grant sesuai model pemisahan owner/migrator dari deployment; jangan
+memberi role aplikasi hak CREATE pada schema public. Set koneksi menggunakan
+**login role aplikasi uji itu sendiri**, bukan akun yang melakukan restore
+atau `SET ROLE` dari akun owner. Ambil keyring dari secret manager **hanya**
+untuk hasil restore uji, lalu gunakan kode pada revisi yang tercatat:
+
+```bash
+python -m presensi_api.verify_restore \
+  --expected-db "$RESTORE_DATABASE" --expected-revision "$BACKUP_REVISION" \
+  --expected-active-templates "$BACKUP_ACTIVE_TEMPLATES" \
+  --expected-app-role "$RESTORE_APP_ROLE"
+```
+
+Verifier membaca database dengan transaksi read-only dan tidak menampilkan
+identitas, kunci atau embedding. Lulus berarti nama DB, revisi, jumlah dan
+dekripsi seluruh template aktif cocok. Dengan `--expected-app-role`, ia juga
+memastikan login dan role efektif cocok serta role itu tidak dapat CREATE
+di schema public. Jangan hilangkan opsi ini untuk sign-off restore
+aplikasi; tanpa opsi, hasilnya hanya pemeriksaan isi backup. Nama DB bukan
+bukti host terisolasi. Uji hak tulis aplikasi lewat login dan alur presensi
+sintetis, serta konfirmasi DB sumber dan data kontrol tidak berubah.
+Catat durasi, hasil dan batas pemulihan. Jumlah nol hanya sah jika snapshot
+yang diverifikasi memang kosong.
+
+Restore produksi adalah perubahan terpisah: memerlukan persetujuan dua
+operator dan rilis/keyring yang cocok. Upgrade: backup dulu, checkout rilis
+terreview, rebuild, jalankan migrator, lalu verifikasi sesi. Jangan anggap
+rollback kode saja membalikkan migrasi DB.
 
 ### Pilot Windows untuk PC kamera AI Edge
 
@@ -402,11 +523,18 @@ kamera 1080p.
   enrollment 2–3 sudut + pencahayaan daripada frame 1080p yang hanya
   menaikkan CPU.
 - **Outbox**: `max_retry_seconds` 60 (backoff cap) + `max_outbox_events`
-  50000; pantau `dead_letter_events` di dashboard — antrean mati >0 berarti
-  kredensial/model bermasalah, bukan jaringan. Dead-letter dibatasi
+  50000. Pengiriman event AI Edge/STB mempertahankan FIFO. Untuk HTTP
+  429/503, jadwal retry tersimpan di SQLite mengikuti nilai `Retry-After`
+  yang valid (detik atau HTTP-date) bila lebih lama dari backoff lokal.
+  Jeda terapan tidak melebihi `max_retry_seconds`. Petunjuk yang rusak atau
+  kedaluwarsa tidak mengubah backoff. Pantau `dead_letter_events`; respons
+  yang tidak bisa dikonfirmasi perlu direkonsiliasi dengan Core, bukan
+  langsung dianggap gagal tercatat. Dead-letter dibatasi
   `runtime.max_dead_letter_events` (default 5000; env
-  `PRESENSI_EDGE_MAX_DEAD_LETTER_EVENTS`) — baris tertua otomatis dipangkas
-  agar PC lab tak kehabisan disk dalam hitungan bulan; `purge_dead_letter()`
+  `PRESENSI_EDGE_MAX_DEAD_LETTER_EVENTS`) — baris terminal tertua dipangkas
+  ketika batas terlampaui, termasuk saat agent dibuka ulang dengan batas lebih kecil;
+  event pending tidak ikut dipangkas.
+  Operasi `purge_dead_letter()` tetap
   tersedia untuk bersih-bersih manual pasca-diagnostik.
 - **Konsensus temporal (anti macet-diam)**: tiap burst STB memakai track
   id baru sehingga konsensus harus tercapai dalam SATU burst —

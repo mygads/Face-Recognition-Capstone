@@ -108,6 +108,7 @@ def test_start_local_passes_project_and_prints_matching_stop_command(
         start_local, "os", SimpleNamespace(name="nt" if windows else "posix")
     )
     monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
     monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda profile: profile)
     monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
     monkeypatch.setattr(start_local, "ensure_web_dependencies", lambda: True)
@@ -135,7 +136,7 @@ def test_start_local_passes_project_and_prints_matching_stop_command(
     launcher = "py -3" if windows else "python3"
     output = capsys.readouterr().out
     assert f"{launcher} scripts/dev.py dev-down --compose-project lab-pilot" in output
-    assert "http://127.0.0.1:5173" in output
+    assert "only after it reports ready" in output
 
 
 def test_start_local_bad_project_stops_before_host_checks(
@@ -156,6 +157,7 @@ def test_start_local_failed_up_prints_named_cleanup(
     monkeypatch: MonkeyPatch, capsys: CaptureFixture[str]
 ) -> None:
     monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
     monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda _profile: "edge")
     monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
     monkeypatch.setattr(start_local, "run", lambda _command: 1)
@@ -167,3 +169,265 @@ def test_start_local_failed_up_prints_named_cleanup(
     assert (
         "scripts/dev.py dev-down --compose-project lab-pilot" in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("preexisting", [False, True])
+def test_failed_replacement_never_publishes_partial_env(
+    monkeypatch: MonkeyPatch, tmp_path: Path, preexisting: bool
+) -> None:
+    env_file = tmp_path / ".env"
+    example = tmp_path / ".env.example"
+    original = b"PRESENSI_LOCAL_AI_PROFILE=central\r\nKEEP=tail"
+    example.write_bytes(original)
+    if preexisting:
+        env_file.write_bytes(original)
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    monkeypatch.setattr(start_local, "ENV_EXAMPLE", example)
+
+    def interrupted(staged: Path, target: Path) -> Path:
+        assert target == env_file
+        assert staged.read_bytes() == b"PRESENSI_LOCAL_AI_PROFILE=edge\r\nKEEP=tail"
+        raise OSError("synthetic interrupted replace")
+
+    with monkeypatch.context() as interrupted_write:
+        interrupted_write.setattr(Path, "replace", interrupted)
+        with pytest.raises(OSError, match="synthetic interrupted replace"):
+            start_local.choose_local_ai_profile("edge")
+
+    assert env_file.exists() is preexisting
+    if preexisting:
+        assert env_file.read_bytes() == original
+    assert example.read_bytes() == original
+    assert not list(tmp_path.glob(".env.presensi-*"))
+
+    assert start_local.choose_local_ai_profile("edge") == "edge"
+    assert env_file.read_bytes() == b"PRESENSI_LOCAL_AI_PROFILE=edge\r\nKEEP=tail"
+
+
+def test_same_profile_retry_does_not_replace_env(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    original = b"# managed by operator\r\nPRESENSI_LOCAL_AI_PROFILE=edge\r\nKEEP=tail"
+    env_file.write_bytes(original)
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    monkeypatch.setattr(Path, "replace", lambda *_: pytest.fail("replaced on retry"))
+
+    assert start_local.choose_local_ai_profile("edge") == "edge"
+    assert env_file.read_bytes() == original
+
+
+def test_existing_env_link_and_referent_mode_survive_update(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    backing_file = tmp_path / "local-config"
+    backing_file.write_bytes(b"KEEP=tail\r\n# final comment")
+    backing_file.chmod(0o640)
+    try:
+        env_file.symlink_to(backing_file)
+    except OSError:
+        pytest.skip("creating local symlinks is not permitted")
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+
+    assert start_local.choose_local_ai_profile("edge") == "edge"
+    assert env_file.is_symlink()
+    assert (
+        backing_file.read_bytes()
+        == b"KEEP=tail\r\n# final comment\r\nPRESENSI_LOCAL_AI_PROFILE=edge\r\n"
+    )
+    if start_local.os.name != "nt":
+        assert backing_file.stat().st_mode & 0o777 == 0o640
+
+
+def test_dotenv_storage_failure_stops_before_docker(
+    monkeypatch: MonkeyPatch, tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    env_file = tmp_path / ".env"
+    original = b"PRESENSI_LOCAL_AI_PROFILE=central\n"
+    env_file.write_bytes(original)
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
+    monkeypatch.setattr(start_local, "run", lambda *_: pytest.fail("started a service"))
+    monkeypatch.setattr("sys.argv", ["scripts/start-local.py", "--edge"])
+
+    def failed_flush(_fd: int) -> None:
+        raise OSError("synthetic storage failure")
+
+    monkeypatch.setattr(start_local.os, "fsync", failed_flush)
+    assert start_local.main() == 2
+    assert "synthetic storage failure" in capsys.readouterr().err
+    assert env_file.read_bytes() == original
+    assert not list(tmp_path.glob(".env.presensi-*"))
+
+
+def test_restart_respects_last_profile_in_operator_env(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        b"PRESENSI_LOCAL_AI_PROFILE=central\r\nPRESENSI_LOCAL_AI_PROFILE=edge\r\n"
+    )
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    assert start_local.choose_local_ai_profile(None) == "edge"
+
+
+def test_profile_switch_updates_effective_entry_without_touching_other_lines(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    env_file = tmp_path / ".env"
+    prefix = b"PRESENSI_LOCAL_AI_PROFILE=edge\r\n# retained\r\nOTHER=kept\r\n"
+    env_file.write_bytes(prefix + b"PRESENSI_LOCAL_AI_PROFILE=central")
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    assert start_local.choose_local_ai_profile("edge") == "edge"
+    assert env_file.read_bytes() == prefix + b"PRESENSI_LOCAL_AI_PROFILE=edge"
+
+
+def test_restart_rejects_nonfile_env_before_read(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(start_local, "ENV_FILE", tmp_path)
+    with pytest.raises(ValueError, match="regular local file"):
+        start_local.choose_local_ai_profile(None)
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_vite_exit_preserves_status_and_reports_backend_state(
+    monkeypatch: MonkeyPatch, capsys: CaptureFixture[str], interrupted: bool
+) -> None:
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
+    monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda _profile: "edge")
+    monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
+    monkeypatch.setattr(start_local, "ensure_web_dependencies", lambda: True)
+    monkeypatch.setattr(
+        "sys.argv", ["start-local.py", "--compose-project", "synthetic-qa"]
+    )
+
+    def run(command: list[str]) -> int:
+        if "scripts/dev.py" in command:
+            return 0
+        if interrupted:
+            raise KeyboardInterrupt
+        return 19
+
+    monkeypatch.setattr(start_local, "run", run)
+
+    assert start_local.main() == (0 if interrupted else 19)
+    result = capsys.readouterr()
+    assert "only after it reports ready" in result.out
+    assert "http://127.0.0.1:5173" not in result.out
+    if interrupted:
+        assert "Vite stopped. PostgreSQL and API remain running." in result.out
+        assert not result.err
+    else:
+        assert "Vite exited with an error" in result.err
+        assert "dev-down --compose-project synthetic-qa" in result.err
+
+
+@pytest.mark.parametrize(
+    ("node", "npm", "accepted"),
+    [
+        ("v22.22.1", "10.0.0", False),
+        ("v22.22.2", "10.0.0", True),
+        ("v24.14.0", "10.0.0", False),
+        ("v24.15.0", "10.0.0", True),
+        ("v25.0.0", "10.0.0", False),
+        ("v26.0.0", "10.0.0", True),
+        ("v26.0.0", "9.9.9", False),
+    ],
+)
+def test_manifest_tool_boundaries(
+    monkeypatch: MonkeyPatch, tmp_path: Path, node: str, npm: str, accepted: bool
+) -> None:
+    (tmp_path / "package.json").write_text(
+        '{"engines":{"node":"^22.22.2 || ^24.15.0 || >=26.0.0","npm":">=10"}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(start_local, "WEB_ROOT", tmp_path)
+
+    def probe(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert kwargs["timeout"] == 10
+        assert command in (["node", "--version"], start_local.npm_command("--version"))
+        return SimpleNamespace(stdout=node if command[0] == "node" else npm)
+
+    monkeypatch.setattr(start_local.subprocess, "run", probe)
+    if accepted:
+        start_local.validate_web_tools()
+    else:
+        with pytest.raises(ValueError, match="does not meet"):
+            start_local.validate_web_tools()
+
+
+def test_unusable_node_preflight_does_not_touch_env_or_compose(
+    monkeypatch: MonkeyPatch, tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    env_file = tmp_path / ".env"
+    (tmp_path / "package.json").write_text(
+        '{"engines":{"node":"^22.22.2","npm":">=10"}}', encoding="utf-8"
+    )
+    monkeypatch.setattr(start_local, "WEB_ROOT", tmp_path)
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr("sys.argv", ["start-local.py", "--edge"])
+    monkeypatch.setattr(start_local, "run", lambda *_args: pytest.fail("startup ran"))
+    monkeypatch.setattr(
+        start_local.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout="v22.0.0"),
+    )
+    assert start_local.main() == 2
+    assert not env_file.exists()
+    assert "node v22.0.0 does not meet ^22.22.2" in capsys.readouterr().err
+
+
+def test_engine_check_does_not_ignore_unsupported_alternative() -> None:
+    with pytest.raises(ValueError, match="Unsupported engine range"):
+        start_local.engine_accepts((24, 15, 0), ">=24.0.0 || unsupported")
+
+
+@pytest.mark.parametrize(
+    ("install_failed", "message"),
+    [
+        (True, "Could not prepare web dependencies"),
+        (False, "Could not start Vite"),
+    ],
+)
+def test_web_spawn_error_reports_stopping_same_compose_project(
+    monkeypatch: MonkeyPatch,
+    capsys: CaptureFixture[str],
+    install_failed: bool,
+    message: str,
+) -> None:
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
+    monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda _profile: "edge")
+    monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
+    monkeypatch.setattr(
+        "sys.argv", ["start-local.py", "--compose-project", "synthetic-qa"]
+    )
+
+    calls: list[list[str]] = []
+
+    def run(command: list[str]) -> int:
+        calls.append(command)
+        if "scripts/dev.py" in command:
+            return 0
+        raise PermissionError("synthetic process error")
+
+    def dependencies() -> bool:
+        if install_failed:
+            raise FileNotFoundError("synthetic unavailable npm")
+        return True
+
+    monkeypatch.setattr(start_local, "run", run)
+    monkeypatch.setattr(start_local, "ensure_web_dependencies", dependencies)
+
+    assert start_local.main() == 1
+    assert len(calls) == (1 if install_failed else 2)
+    stderr = capsys.readouterr().err
+    assert message in stderr
+    assert "PostgreSQL and API may still be running" in stderr
+    assert "dev-down --compose-project synthetic-qa" in stderr
+    assert "synthetic" not in stderr.replace("synthetic-qa", "")

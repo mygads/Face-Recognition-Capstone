@@ -48,13 +48,66 @@ describe('Kebijakan presensi: draf per panel', () => {
     expect(w.get('.st-kpi').text()).toContain('55%')
     w.unmount()
   })
-  it('tidak menawarkan simpan nilai default ketika muat kebijakan gagal', async () => {
+  it('keeps session policy usable during an EWS read failure and retries only EWS without losing the session draft', async () => {
+    api.getAtRiskPolicy.mockRejectedValueOnce(new Error())
+    const w = mount(AttendancePolicyView)
+    try {
+      await flushPromises()
+      expect(w.get('[role="alert"]').text()).toContain('Ambang EWS')
+      expect(w.find('[data-testid="policy-save-ews"]').exists()).toBe(false)
+      const before = w.get<HTMLInputElement>('[data-testid="policy-before"]')
+      await before.setValue('10')
+      await w.get('[data-testid="policy-retry-ews"]').trigger('click')
+      await flushPromises()
+      expect(w.find('[role="alert"]').exists()).toBe(false)
+      expect(w.get('[data-testid="policy-save-ews"]').element).toBeDefined()
+      expect(before.element.value).toBe('10')
+      expect(api.getSessionOpeningPolicy).toHaveBeenCalledTimes(1)
+      expect(api.getAtRiskPolicy).toHaveBeenCalledTimes(2)
+      expect(api.updateAtRiskPolicy).not.toHaveBeenCalled()
+      expect(api.saveSessionOpeningPolicy).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('lets admins update EWS when the session policy read fails, without ever submitting unverified session defaults', async () => {
     api.getSessionOpeningPolicy.mockRejectedValueOnce(new Error())
     const w = mount(AttendancePolicyView)
-    await flushPromises()
-    expect(w.find('[role="alert"]').exists()).toBe(true)
-    expect(w.find('form').exists()).toBe(false)
-    w.unmount()
+    try {
+      await flushPromises()
+      expect(w.get('[role="alert"]').text()).toContain('Kebijakan sesi')
+      expect(w.find('[data-testid="policy-save"]').exists()).toBe(false)
+      await w.get('[data-testid="policy-ews-absent"]').setValue('55')
+      await w.get('form').trigger('submit')
+      await flushPromises()
+      expect(api.updateAtRiskPolicy).toHaveBeenCalledExactlyOnceWith({
+        ...risk,
+        absence_pct_threshold: 55,
+      })
+      expect(api.saveSessionOpeningPolicy).not.toHaveBeenCalled()
+      expect(w.text()).toContain('55%')
+      expect(w.get('[role="alert"]').text()).toContain('Kebijakan sesi')
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('renders the independently loaded section even while the other read is pending and aborts that read on unmount', async () => {
+    let pendingSignal: AbortSignal | undefined
+    api.getAtRiskPolicy.mockImplementationOnce((signal: AbortSignal) => {
+      pendingSignal = signal
+      return new Promise(() => {})
+    })
+    const w = mount(AttendancePolicyView)
+    try {
+      await flushPromises()
+      expect(w.get<HTMLButtonElement>('[data-testid="policy-save"]').element.disabled).toBe(false)
+      expect(w.find('[data-testid="policy-save-ews"]').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
+    expect(pendingSignal?.aborted).toBe(true)
   })
 
   it('matches EWS API limits and explains what a zero lateness threshold does', async () => {

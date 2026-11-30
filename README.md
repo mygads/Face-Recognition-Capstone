@@ -33,7 +33,8 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 ## 3. Mulai dari clone GitHub
 
 Prasyarat: Git, Python 3.11+, Node.js/npm sesuai
-[`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2.
+[`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2
+yang mendukung `docker compose up --wait --wait-timeout`.
 Di Windows, mulai Docker Desktop dengan backend WSL2 dan mode Linux
 containers. Di Ubuntu, mulai Docker Engine dengan plugin Compose.
 Pastikan `git --version`, `docker compose version`, `node --version`, dan
@@ -64,8 +65,17 @@ Bila mengikuti rilis yang sudah disetujui, checkout SHA rilis itu sebelum
 startup dan simpan SHA di catatan UAT. Profile `--edge` menyiapkan Core API,
 Postgres, dan Vite; proses kamera Edge di PC lab terpisah. Run pertama
 menghasilkan rahasia lokal di `.env` (jangan commit), migrasi, dan bootstrap
-akun kosong. Bila unduhan model tertunda, UI/API tetap bisa diperiksa;
-pendaftaran/pengenalan tidak dianggap siap.
+akun kosong. Sebelum membuka Vite, startup menunggu pemeriksaan kesehatan
+stack Compose yang sama setelah migrasi/bootstrap, maksimal 120 detik.
+Jika gagal, ikuti perintah `docker compose ... ps` yang ditampilkan;
+jangan hapus volume. Pemeriksaan ini tidak membuktikan kamera, model,
+atau presensi otomatis siap. Bila unduhan model tertunda, UI/API tetap bisa diperiksa;
+pendaftaran/pengenalan tidak dianggap siap. Pada pengembangan lokal, bila
+aset overlay mesh Face Landmarker belum ada dan server unduhan tidak
+terjangkau, Vite tetap berjalan tanpa overlay setelah percobaan unduh
+maksimal 10 detik. CI menjalankan build produksi; build tetap memerlukan
+aset checksum-terverifikasi. Berkas model yang sudah ada tetapi
+rusak tidak dipakai saat unduh penggantinya gagal.
 
 Buka `http://127.0.0.1:5173` (API `http://127.0.0.1:8000`). Login awal:
 `admin@local.test` / `1234abcd`, wajib ganti password (min 12 karakter).
@@ -152,7 +162,8 @@ Catatan: `docs/final-audit.md` (2026-10-02) sudah basi dan dihapus saat
 konsolidasi docs; snapshot PASS-nya tercatat sebagai arsip di backlog, bukan
 klaim berlaku kini. Ikuti gate [Quality checks](.github/workflows/quality.yml)
 untuk commit yang sedang ditinjau, termasuk migrasi Postgres, lint/type/unit,
-serta Playwright. Hasil software tidak menggantikan uji kamera, rollback
+serta Playwright termasuk login dan dashboard melalui Core nyata dengan
+akun sintetis pada database CI sementara. Hasil software tidak menggantikan uji kamera, rollback
 installer, liveness, atau validasi presensi otomatis di lab.
 
 Untuk PC kamera Windows yang diawasi operator, ikuti [Pilot AI Edge di Windows](docs/windows-lab-pilot.md). Panduan itu mencakup satu perintah dengan bundle, checklist, rollback dan fallback manual. Windows pilot bukan bukti siap produksi atau siap presensi wajah otomatis.

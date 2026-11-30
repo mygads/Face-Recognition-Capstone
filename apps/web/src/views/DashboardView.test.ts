@@ -123,7 +123,7 @@ const laboranAccount = (extra: string[] = []) => ({
 })
 
 beforeEach(() => {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
   api.listLaboratories.mockResolvedValue({ items: labs })
   api.listDevices.mockResolvedValue({ items: devices, pagination: { total: 1 } })
   api.listAttendanceSessions.mockResolvedValue({ items: sessions, pagination: { total: 1 } })
@@ -233,6 +233,58 @@ describe('dashboard admin ala Stitch B01-03', () => {
     wrapper.unmount()
   })
 
+  it('menghitung kamera dari halaman berikutnya, bukan hanya 100 kamera pertama', async () => {
+    const first = Array.from({ length: 100 }, (_, index) => ({
+      ...devices[0],
+      device_id: `dev-${index}`,
+      health_status: 'offline',
+    }))
+    api.listDevices
+      .mockResolvedValueOnce({ items: first, pagination: { total: 101 } })
+      .mockResolvedValueOnce({
+        items: [{ ...devices[0], device_id: 'dev-last' }],
+        pagination: { total: 101 },
+      })
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    try {
+      await flushPromises()
+      expect(api.listDevices).toHaveBeenCalledWith({ limit: 100, offset: 100 })
+      expect(wrapper.get('[data-testid="dashboard-device-kpi"]').text()).toContain('1 / 101')
+      expect(wrapper.text()).toContain('1/101 Kamera Siap')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('tidak menganggap inventaris parsial lengkap saat halaman lanjutan gagal', async () => {
+    const first = Array.from({ length: 100 }, (_, index) => ({
+      ...devices[0],
+      device_id: `dev-${index}`,
+    }))
+    api.listDevices
+      .mockResolvedValueOnce({ items: first, pagination: { total: 101 } })
+      .mockRejectedValueOnce(new Error('page unavailable'))
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    try {
+      await flushPromises()
+      const kpi = wrapper.get('[data-testid="dashboard-device-kpi"]')
+      expect(kpi.text()).toBe('Belum diketahui')
+      expect(wrapper.text()).not.toContain('Belum Ada Perangkat')
+      const retry = wrapper.findAll('button').find((button) => button.text() === 'Muat ulang')
+      api.listDevices.mockResolvedValueOnce({ items: devices, pagination: { total: 1 } })
+      expect(retry).toBeDefined()
+      await retry?.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[data-testid="dashboard-device-kpi"]').text()).toContain('1 / 1')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('membedakan kegagalan memuat data dari nilai nol dan menyediakan percobaan ulang', async () => {
     api.listDevices.mockRejectedValueOnce(new Error('device data unavailable'))
     const wrapper = mount(DashboardView, {
@@ -332,26 +384,118 @@ describe('dashboard laboran ala Stitch B01-06/B01-07', () => {
     expect(wrapper.text()).not.toContain('Tersinkron')
   })
 
-  it('hanya menampilkan data antrean dari perangkat online dengan laporan', async () => {
+  it('includes both complete recent warning queue reports, not offline or incomplete reports', async () => {
+    const recent = new Date().toISOString()
+    const offline = new Date(Date.now() - 300_000).toISOString()
     api.listDevices.mockResolvedValue({
       items: [
-        { ...devices[0], pending_events: 3, dead_letter_events: 2 },
+        { ...devices[0], last_seen_at: recent, pending_events: 1, dead_letter_events: 0 },
         {
           ...devices[0],
-          device_id: 'dev-2',
+          device_id: 'dev-backlog',
+          name: 'Kamera Antrean Penuh',
+          health_status: 'warning',
+          last_seen_at: recent,
+          pending_events: 50,
+          dead_letter_events: 0,
+        },
+        {
+          ...devices[0],
+          device_id: 'dev-failed',
+          name: 'Kamera Gagal Kirim',
+          health_status: 'warning',
+          last_seen_at: recent,
+          pending_events: 3,
+          dead_letter_events: 2,
+        },
+        {
+          ...devices[0],
+          device_id: 'dev-offline',
+          name: 'Kamera Offline',
           health_status: 'offline',
+          last_seen_at: offline,
           pending_events: 99,
           dead_letter_events: 99,
         },
+        {
+          ...devices[0],
+          device_id: 'dev-incomplete',
+          name: 'Kamera Data Belum Lengkap',
+          health_status: 'warning',
+          last_seen_at: recent,
+          pending_events: 80,
+          dead_letter_events: null,
+        },
       ],
+      pagination: { total: 5 },
     })
     const wrapper = mount(DashboardView, {
       global: { plugins: [piniaWith(laboranAccount()), testRouter()] },
     })
-    await flushPromises()
-    expect(wrapper.text()).toContain('3 menunggu')
-    expect(wrapper.text()).toContain('2 gagal dikirim')
-    expect(wrapper.text()).toContain('1 dari 2 perangkat')
-    expect(wrapper.text()).not.toContain('99 menunggu')
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('54 menunggu')
+      expect(wrapper.text()).toContain('2 gagal dikirim')
+      expect(wrapper.text()).toContain('3 dari 5 perangkat')
+      expect(wrapper.text()).not.toContain('99 gagal dikirim')
+      const cameraRows = wrapper.findAll('.st-listrow').map((row) => row.text())
+      expect(cameraRows.find((row) => row.includes('Pintu Masuk 01'))).toContain('Kamera siap')
+      expect(cameraRows.find((row) => row.includes('Kamera Antrean Penuh'))).toContain(
+        'Perlu perhatian',
+      )
+      expect(cameraRows.find((row) => row.includes('Kamera Gagal Kirim'))).toContain(
+        'Perlu perhatian',
+      )
+    } finally {
+      wrapper.unmount()
+    }
   })
+})
+
+it.each([false, true])(
+  'does not claim a complete active-session status if one feed fails (known rows=%s)',
+  async (knownRows) => {
+    api.listAttendanceSessions.mockImplementation(async ({ status }) => {
+      if (status === 'active') throw new Error('Active feed temporarily unavailable')
+      return {
+        items: knownRows ? [{ ...sessions[0], status: 'manual_override' }] : [],
+        pagination: { total: knownRows ? 1 : 0 },
+      }
+    })
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid="dashboard-active-session-status"]').text()).toBe(
+        knownRows ? 'Data sebagian' : 'Belum diketahui',
+      )
+      expect(wrapper.text()).not.toContain('Tidak ada sesi aktif')
+      if (knownRows) expect(wrapper.text()).toContain(sessions[0].subject)
+      else expect(wrapper.text()).toContain('Status sesi belum dapat dipastikan')
+      expect(api.listAttendanceSessions).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
+    }
+  },
+)
+
+it.each([
+  ['teacher', teacherAccount],
+  ['laborant', laboranAccount(['session_view'])],
+])('does not claim zero sessions if one feed fails on the %s dashboard', async (_role, user) => {
+  api.listAttendanceSessions.mockImplementation(async ({ status }) => {
+    if (status === 'manual_override') throw new Error('Manual feed temporarily unavailable')
+    return { items: [], pagination: { total: 0 } }
+  })
+  const wrapper = mount(DashboardView, { global: { plugins: [piniaWith(user), testRouter()] } })
+  try {
+    await flushPromises()
+    expect(wrapper.text()).toContain('Status sesi belum dapat dipastikan')
+    expect(wrapper.text()).not.toContain('Tidak ada sesi aktif')
+    expect(wrapper.text()).not.toContain('0 sesi berjalan')
+    expect(api.listAttendanceSessions).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+  }
 })

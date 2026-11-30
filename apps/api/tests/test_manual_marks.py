@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -404,24 +404,27 @@ def _teacher_with_correction_grant() -> AuthenticatedUser:
     )
 
 
+@pytest.mark.parametrize("replace_arrival", [False, True])
 def test_closed_session_correction_with_grant_updates_ai_record(
     manual_marks_database: tuple[sessionmaker[Session], dict[str, UUID]],
+    replace_arrival: bool,
 ) -> None:
     """Koreksi pascasesi berizin: catatan AI diperbarui, provenance manual."""
     factory, ids = manual_marks_database
     lab_id = _lab_id(factory)
-    _seed_ai_record(factory, ids["session"], ids["first"], lab_id)
+    event_id, original = _seed_ai_record(factory, ids["session"], ids["first"], lab_id)
+    adjusted = original - timedelta(seconds=1)
     _close_session(factory, ids["session"])
     app.dependency_overrides[get_current_user] = _teacher_with_correction_grant
     try:
-        corrected = post_mark(
-            ids["session"],
-            {
-                "student_id": str(ids["first"]),
-                "status": "late",
-                "note": "ralat pascasesi oleh guru",
-            },
-        )
+        payload: dict[str, object] = {
+            "student_id": str(ids["first"]),
+            "status": "late",
+            "note": "ralat pascasesi oleh guru",
+        }
+        if replace_arrival:
+            payload["occurred_at"] = adjusted.isoformat()
+        corrected = post_mark(ids["session"], payload)
     finally:
         del app.dependency_overrides[get_current_user]
     assert corrected.status_code == 201, corrected.text
@@ -438,15 +441,29 @@ def test_closed_session_correction_with_grant_updates_ai_record(
         assert audit.before_state is not None
         assert audit.before_state["session_status"] == "closed"
         assert audit.before_state["source"] == "face_recognition"
+        assert audit.before_state["occurred_at"] == original.isoformat()
+        assert audit.after_state is not None
+        expected = adjusted if replace_arrival else original
+        assert audit.after_state["occurred_at"] == expected.isoformat()
+        assert datetime.fromisoformat(record["occurred_at"]) == expected
+        ai_event = db.get(RecognitionEvent, event_id)
+        assert ai_event is not None
+        assert ai_event.occurred_at.replace(tzinfo=UTC) == original
 
 
+@pytest.mark.parametrize("known_arrival", [False, True])
 def test_closed_session_new_mark_requires_reason(
     manual_marks_database: tuple[sessionmaker[Session], dict[str, UUID]],
+    known_arrival: bool,
 ) -> None:
     """Catatan baru pada sesi tertutup wajib beralasan (422), lalu 201."""
     factory, ids = manual_marks_database
     _close_session(factory, ids["session"])
     app.dependency_overrides[get_current_user] = _teacher_with_correction_grant
+    with factory() as db:
+        session = db.get(AttendanceSession, ids["session"])
+        assert session is not None
+        arrival = session.opened_at.replace(tzinfo=UTC)
     try:
         without_reason = post_mark(
             ids["session"],
@@ -454,18 +471,26 @@ def test_closed_session_new_mark_requires_reason(
         )
         assert without_reason.status_code == 422
         assert without_reason.json()["error"]["code"] == "reason_required"
-        with_reason = post_mark(
-            ids["session"],
-            {
-                "student_id": str(ids["second"]),
-                "status": "present",
-                "note": "siswa menyusul setelah sesi ditutup",
-            },
-        )
+        payload: dict[str, object] = {
+            "student_id": str(ids["second"]),
+            "status": "present",
+            "note": "siswa menyusul setelah sesi ditutup",
+        }
+        if known_arrival:
+            payload["occurred_at"] = arrival.isoformat()
+        with_reason = post_mark(ids["session"], payload)
     finally:
         del app.dependency_overrides[get_current_user]
     assert with_reason.status_code == 201, with_reason.text
     assert with_reason.json()["record"]["source"] == "manual"
+    with factory() as db:
+        audit = db.scalars(
+            select(AuditLog).where(AuditLog.action == "attendance.manual_marked")
+        ).one()
+        assert audit.after_state is not None
+        assert audit.after_state["occurred_at"] == (
+            arrival.isoformat() if known_arrival else None
+        )
 
 
 def test_teacher_closed_session_correction_uses_default_session_view_permission(

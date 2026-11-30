@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import random
 import sqlite3
 import threading
@@ -29,6 +30,7 @@ class QueuedEvent:
     event_id: UUID
     payload: dict[str, object]
     attempts: int
+    last_error_status: int | None = None
 
 
 _ALLOWED_PAYLOAD_FIELDS = {
@@ -68,6 +70,7 @@ class EventOutbox:
             raise ValueError("max_dead_letter must be positive.")
         self.max_dead_letter = max_dead_letter
         self._lock = threading.RLock()
+        self._capacity_version = 0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
@@ -114,6 +117,19 @@ class EventOutbox:
             "ON edge_event_outbox(status, queue_seq)"
         )
         self._db.commit()
+        self._apply_startup_dead_letter_cap()
+
+    def _apply_startup_dead_letter_cap(self) -> None:
+        # A restart can load a smaller cap. Avoid a write transaction if
+        # the persisted terminal rows already comply.
+        with self._lock, self._db:
+            overflow = self._db.execute(
+                "SELECT 1 FROM edge_event_outbox WHERE status = 'dead_letter' "
+                "LIMIT 1 OFFSET ?",
+                (self.max_dead_letter,),
+            ).fetchone()
+            if overflow is not None:
+                self._trim_dead_letter()
 
     def close(self) -> None:
         with self._lock:
@@ -136,6 +152,8 @@ class EventOutbox:
         event_id_text, encoded = self._payload_json(payload)
         now = datetime.now(UTC).isoformat()
         with self._lock, self._db:
+            # Serialize capacity and deduplication checks across SQLite connections.
+            self._db.execute("BEGIN IMMEDIATE")
             current = self._db.execute(
                 "SELECT payload_json FROM edge_event_outbox WHERE event_id = ?",
                 (event_id_text,),
@@ -174,7 +192,8 @@ class EventOutbox:
                 # later events are never skipped ahead of the head event.
                 return []
             rows = self._db.execute(
-                "SELECT event_id, payload_json, attempts, next_attempt_at "
+                "SELECT event_id, payload_json, attempts, next_attempt_at, "
+                "last_error_status "
                 "FROM edge_event_outbox WHERE status = 'pending' "
                 "ORDER BY queue_seq LIMIT ?",
                 (limit,),
@@ -192,6 +211,8 @@ class EventOutbox:
                     raise ValueError("Outbox row payload is not an object.")
                 event_id = UUID(str(row["event_id"]))
                 attempts = int(row["attempts"])
+                last_status = row["last_error_status"]
+                last_error_status = None if last_status is None else int(last_status)
             except (TypeError, ValueError) as exc:
                 # A stored row that no longer decodes (disk corruption, manual
                 # tampering, legacy junk) must never poison the whole queue:
@@ -212,18 +233,27 @@ class EventOutbox:
                     event_id=event_id,
                     payload=cast(dict[str, object], payload),
                     attempts=attempts,
+                    last_error_status=last_error_status,
                 )
             )
         for event_id_text in corrupt:
             self.dead_letter(event_id_text, status_code=None)
         return result
 
+    @property
+    def capacity_version(self) -> int:
+        """In-memory hint: this instance may have freed a pending slot."""
+        return self._capacity_version
+
     def acknowledge(self, event_id: UUID) -> None:
-        with self._lock, self._db:
-            self._db.execute(
-                "DELETE FROM edge_event_outbox WHERE event_id = ?",
-                (str(event_id),),
-            )
+        with self._lock:
+            with self._db:
+                deleted = self._db.execute(
+                    "DELETE FROM edge_event_outbox WHERE event_id = ?",
+                    (str(event_id),),
+                ).rowcount
+            if deleted:
+                self._capacity_version += 1
 
     def retry(
         self,
@@ -231,6 +261,7 @@ class EventOutbox:
         *,
         max_delay_seconds: float,
         status_code: int | None,
+        retry_after_seconds: float | None = None,
     ) -> None:
         with self._lock, self._db:
             row = self._db.execute(
@@ -241,9 +272,12 @@ class EventOutbox:
                 return
             attempts = int(row["attempts"]) + 1
             base_delay = min(float(2 ** min(attempts - 1, 30)), max_delay_seconds)
-            # Full-jitter guard: devices sharing an outage must not retry in
-            # lockstep and thundering-herd the API when it recovers.
-            delay = min(base_delay * random.uniform(0.8, 1.2), max_delay_seconds)
+            # Keep the local jittered backoff; the server's hint is a floor
+            # only within the operator-configured retry cap.
+            jittered_delay = base_delay * random.uniform(0.8, 1.2)
+            if retry_after_seconds is not None and math.isfinite(retry_after_seconds):
+                jittered_delay = max(jittered_delay, retry_after_seconds)
+            delay = min(jittered_delay, max_delay_seconds)
             next_attempt = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
             self._db.execute(
                 "UPDATE edge_event_outbox SET attempts = ?, next_attempt_at = ?, "
@@ -252,13 +286,16 @@ class EventOutbox:
             )
 
     def dead_letter(self, event_id: UUID | str, *, status_code: int | None) -> None:
-        with self._lock, self._db:
-            self._db.execute(
-                "UPDATE edge_event_outbox SET status = 'dead_letter', "
-                "last_error_status = ? WHERE event_id = ?",
-                (status_code, str(event_id)),
-            )
-            self._trim_dead_letter()
+        with self._lock:
+            with self._db:
+                updated = self._db.execute(
+                    "UPDATE edge_event_outbox SET status = 'dead_letter', "
+                    "last_error_status = ? WHERE event_id = ?",
+                    (status_code, str(event_id)),
+                ).rowcount
+                self._trim_dead_letter()
+            if updated:
+                self._capacity_version += 1
 
     def _trim_dead_letter(self) -> None:
         """Drop oldest dead-letter rows beyond the cap (caller holds lock+tx).

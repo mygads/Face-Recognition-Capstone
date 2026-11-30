@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import replace
@@ -378,8 +379,6 @@ def _open_stream(
 def test_jpeg_rejects_stale_cache_and_exposes_stable_sequence(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import time
-
     frame = SimpleNamespace(shape=(240, 320, 3))
     encoded = SimpleNamespace(tobytes=lambda: b"\xff\xd8synthetic-jpeg\xff\xd9")
     fake_cv2 = SimpleNamespace(
@@ -438,6 +437,35 @@ def test_jpeg_rejects_stale_cache_and_exposes_stable_sequence(
             assert response.headers[sequence_header] == "2"
     finally:
         preview.stop()
+
+
+def test_preview_drops_expired_and_invalidated_frames_before_jpeg_encode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = SimpleNamespace(shape=(240, 320, 3))
+    encoded = SimpleNamespace(tobytes=lambda: b"synthetic-jpeg")
+    calls: list[object] = []
+
+    def encode(*_args: object, **_kwargs: object) -> tuple[bool, object]:
+        calls.append(frame)
+        return True, encoded
+
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(IMWRITE_JPEG_QUALITY=2, imencode=encode),
+    )
+    preview = LocalCameraPreview(load_config(EXAMPLE_CONFIG))
+    assert not preview.update_frame(frame, captured_at=time.monotonic() - 4)
+    captured_at_before_clear = time.monotonic()
+    preview.clear_frame()
+    assert not preview.update_frame(frame, captured_at=captured_at_before_clear)
+    assert calls == []
+    assert preview._jpeg_sequence == 0
+
+    assert preview.update_frame(frame)
+    assert len(calls) == 1
+    assert preview._jpeg_sequence == 1
 
 
 def test_camera_clear_cannot_be_undone_by_in_flight_encode(
@@ -815,6 +843,7 @@ def test_kiosk_hint_serves_generic_state_without_token_or_identity(
                 ],
             }
         )
+        preview.update_attendance_result("pending")
         # Tanpa token dan tanpa Origin allowlist: tetap 200 via loopback.
         request = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/kiosk-hint", method="GET"
@@ -831,21 +860,24 @@ def test_kiosk_hint_serves_generic_state_without_token_or_identity(
         assert hint["recognition_reason_code"] == "single_identity_gallery"
         assert hint["face_present"] is True
         assert hint["face_count"] == 1
-        assert hint["attendance_result"] is None
+        assert hint["attendance_result"] == "pending"
         serialized = json.dumps(hint)
         assert "Siswa Rahasia" not in serialized
         assert "display_name" not in hint
-        # Skeleton overlay kiosk: box + landmark + kualitas saja, tanpa identitas.
+        # Public kiosk only needs coarse geometry and role/quality booleans.
         assert isinstance(hint.get("faces"), list) and len(hint["faces"]) == 1
         face = hint["faces"][0]
         assert face["acceptable"] is True
-        assert face.get("landmarks") == [
-            [0.43, 0.38],
-            [0.58, 0.38],
-            [0.505, 0.52],
-            [0.45, 0.64],
-            [0.56, 0.64],
-        ]
+        assert "landmarks" not in face
+        assert "quality_score" not in face
+        assert "reason_codes" not in face
+        preview.update_attendance_result(
+            "recorded", "present", "Siswa Rahasia", "Kelas Rahasia"
+        )
+        with urllib.request.urlopen(request, timeout=2) as response:
+            recorded_hint = json.loads(response.read())
+        assert recorded_hint["attendance_result"] is None
+        assert "Rahasia" not in json.dumps(recorded_hint)
         assert "embedding" not in serialized.lower()
         assert "student_name" not in serialized
         assert "diagnostic_candidate" not in hint
@@ -891,6 +923,11 @@ def test_kiosk_hint_hides_stale_face_signal(
 ) -> None:
     preview, port, _token = _start_preview(monkeypatch, ["ADMIN"])
     try:
+        import time as _time
+
+        start = _time.monotonic()
+        clock = start
+        monkeypatch.setattr(_time, "monotonic", lambda: clock)
         preview.update_status(camera_open=True, session_active=True)
         preview.update_camera_observation(
             {
@@ -903,12 +940,11 @@ def test_kiosk_hint_hides_stale_face_signal(
             }
         )
         assert preview.kiosk_hint()["face_present"] is True
-        import time as _time
-
-        with preview._lock:
-            preview._status["updated_at"] = _time.time() - 10.0
+        clock = start + 5.0
+        preview.update_status(recognition_state="collecting")
         assert preview.kiosk_hint()["face_present"] is False
-        assert preview.kiosk_hint()["face_count"] == 2
+        assert preview.kiosk_hint()["face_count"] == 0
+        assert preview.kiosk_hint()["observation_fresh"] is False
         assert preview.kiosk_hint()["faces"] == []
     finally:
         preview.stop()
@@ -1257,5 +1293,68 @@ def test_kiosk_cors_allowlist_enforced_when_configured(
         ) as hint_bad:
             assert hint_bad.status == 200
             assert hint_bad.headers.get("Access-Control-Allow-Origin") is None
+    finally:
+        preview.stop()
+
+
+@pytest.mark.parametrize("mode", ["count_change", "identity_replacement", "unchanged"])
+def test_calibration_refresh_keeps_only_samples_of_current_gallery(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    preview, port, token = _start_preview(monkeypatch, ["ADMIN"])
+    first = UUID("33000000-0000-4000-8000-000000000003")
+    second = UUID("33000000-0000-4000-8000-000000000004")
+    first_roster = ((first, "Synthetic 1"),)
+    try:
+        preview.update_status(camera_open=True, session_active=True)
+        preview.update_calibration_students(first_roster, gallery_identity_count=1)
+        for phase in ("genuine", "impostor"):
+            payload: dict[str, object] = {"phase": phase}
+            if phase == "genuine":
+                payload["student_id"] = str(first)
+            assert (
+                _request(
+                    port,
+                    "/v1/calibration-sample",
+                    method="POST",
+                    token=token,
+                    payload=payload,
+                ).status
+                == 202
+            )
+            preview.complete_calibration_sample(
+                top1_similarity=0.8,
+                top1_top2_margin=0.1,
+                expected_identity_match=True if phase == "genuine" else None,
+            )
+        assert (
+            _request(
+                port,
+                "/v1/calibration-sample",
+                method="POST",
+                token=token,
+                payload={"phase": "impostor"},
+            ).status
+            == 202
+        )
+
+        second_roster = ((second, "Synthetic 2"),)
+        roster = {
+            "count_change": first_roster + second_roster,
+            "identity_replacement": second_roster,
+            "unchanged": ((first, "Synthetic 1 renamed"),),
+        }[mode]
+        preview.update_calibration_students(roster, gallery_identity_count=len(roster))
+
+        status = json.loads(_request(port, "/v1/status", token=token).read())
+        calibration = status["calibration"]
+        unchanged = mode == "unchanged"
+        assert calibration["sample_pending"] is unchanged
+        assert calibration["genuine"]["sample_count"] == int(unchanged)
+        assert calibration["impostor"]["sample_count"] == int(unchanged)
+        assert calibration["last_result"]["result"] == (
+            "pending" if unchanged else "cancelled"
+        )
     finally:
         preview.stop()

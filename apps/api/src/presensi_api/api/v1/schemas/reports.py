@@ -15,6 +15,16 @@ AtRiskReason = Literal["tingkat_absen", "sering_terlambat"]
 class AttendanceReportQuery(ApiSchema):
     starts_on: date
     ends_on: date
+    opened_through: AwareDatetime | None = Field(
+        default=None, description="Inclusive cutoff for when a session opened."
+    )
+    closed_through: AwareDatetime | None = Field(
+        default=None,
+        description=(
+            "Only include sessions closed by this inclusive cutoff. "
+            "Legacy closed sessions without a close timestamp use their opening time."
+        ),
+    )
     student_id: UUID | None = None
     student_number: str | None = Field(default=None, min_length=1, max_length=32)
     class_id: UUID | None = None
@@ -58,6 +68,13 @@ class AttendanceReportRow(ApiSchema):
     occurred_at: AwareDatetime | None = None
     recorded_at: AwareDatetime | None
     note: str | None = None
+    minutes_late: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Whole minutes since session opened for a late row with a known arrival."
+        ),
+    )
 
 
 class AttendanceReportPage(PageResponse[AttendanceReportRow]):

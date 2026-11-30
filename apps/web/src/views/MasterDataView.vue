@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import UiDataTable from '../components/ui/UiDataTable.vue'
 import UiRowAction from '../components/ui/UiRowAction.vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { deviceHealthLabel } from '../utils/attendanceStatus'
@@ -57,6 +57,7 @@ import UiSelect from '../components/ui/UiSelect.vue'
 import UiTabs from '../components/ui/UiTabs.vue'
 
 type MasterTab = 'students' | 'classes' | 'laboratories'
+type OptionsLoadState = 'loading' | 'loaded' | 'error'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -109,6 +110,9 @@ const importMapping = ref({
   class_code_column: 'Kode Kelas',
 })
 const importPreview = ref<StudentImportPreview | null>(null)
+const importPreviewSummary = ref<HTMLElement | null>(null)
+let importRequestVersion = 0
+let validatedImportFile: File | null = null
 const importPreviewPage = ref(1)
 const importPreviewPageSize = 8
 const importPreviewRows = computed(() => {
@@ -120,6 +124,8 @@ const visibleImportRows = computed(() => {
   return importPreviewRows.value.slice(start, start + importPreviewPageSize)
 })
 const importError = ref<string | null>(null)
+const importOutcomeUnknown = ref(false)
+const importCheckNotice = ref(false)
 const isDownloadingTemplate = ref(false)
 
 // detail siswa
@@ -154,16 +160,29 @@ const classTab = ref<'members' | 'teachers'>('members')
 const detailStudents = ref<Student[]>([])
 const studentToEnroll = ref('')
 const isDetailLoading = ref(false)
+const studentOptionsLoadState = ref<OptionsLoadState>('loading')
+let classOptionsVersion = 0
+let studentOptionsVersion = 0
+let detailVersion = 0
+let detailScope = 0
 
 // detail lab
 const labDetail = ref<Laboratory | null>(null)
+const labDetailReadError = ref<string | null>(null)
 const labDevices = ref<Device[]>([])
-const labClasses = ref<SchoolClass[]>([])
-const classOptionsForLab = ref<SchoolClass[]>([])
+const labMappedClassIds = ref(new Set<string>())
+const labMappingLoadState = ref<OptionsLoadState>('loading')
+let labMappingVersion = 0
 const selectedLabClassId = ref('')
 const labMappingMessage = ref<string | null>(null)
 const labMappingError = ref<string | null>(null)
 const labStaff = ref<{ user_id: string; full_name: string | null; email: string | null }[]>([])
+type LabPanel = 'devices' | 'staff'
+const labPanelState = ref<Record<LabPanel, OptionsLoadState>>({
+  devices: 'loading',
+  staff: 'loading',
+})
+const labPanelReads: Partial<Record<LabPanel, AbortController>> = {}
 
 const tabs = [
   { id: 'students', label: 'Siswa' },
@@ -176,7 +195,18 @@ const tabPaths: Record<MasterTab, string> = {
   laboratories: '/app/master-data/laboratories',
 }
 const classOptions = ref<SchoolClass[]>([])
-const classOptionsLoadState = ref<'loading' | 'loaded' | 'error'>('loading')
+const classOptionsLoadState = ref<OptionsLoadState>('loading')
+const labOptionsReady = computed(
+  () => classOptionsLoadState.value === 'loaded' && labMappingLoadState.value === 'loaded',
+)
+const labClasses = computed(() =>
+  classOptions.value.filter((item) => labMappedClassIds.value.has(item.id)),
+)
+const classOptionsForLab = computed(() =>
+  labOptionsReady.value
+    ? classOptions.value.filter((item) => !labMappedClassIds.value.has(item.id))
+    : [],
+)
 const activeClassOptions = computed(() =>
   classOptions.value.filter((schoolClass) => schoolClass.is_active),
 )
@@ -253,30 +283,94 @@ async function loadRows(): Promise<void> {
   }
 }
 
+const OPTIONS_PAGE_SIZE = 100
+
+async function readOptions<T extends { id: string }>(
+  readPage: (offset: number) => Promise<{
+    items: T[]
+    pagination: { total: number; offset: number }
+  }>,
+  isCurrent: () => boolean,
+): Promise<T[] | null> {
+  const options = new Map<string, T>()
+  let offset = 0
+  let expectedTotal: number | undefined
+  while (isCurrent()) {
+    const page = await readPage(offset)
+    if (!isCurrent()) return null
+    expectedTotal ??= page.pagination.total
+    if (
+      page.pagination.offset !== offset ||
+      !Number.isSafeInteger(expectedTotal) ||
+      page.pagination.total !== expectedTotal ||
+      expectedTotal < offset + page.items.length
+    ) {
+      throw new Error('Daftar pilihan berubah saat dimuat.')
+    }
+    for (const item of page.items) {
+      if (options.has(item.id)) throw new Error('Daftar pilihan berulang.')
+      options.set(item.id, item)
+    }
+    offset += page.items.length
+    if (offset === expectedTotal) return [...options.values()]
+    if (!page.items.length) throw new Error('Daftar pilihan belum lengkap.')
+  }
+  return null
+}
+
 async function loadClassOptions(): Promise<void> {
+  const version = ++classOptionsVersion
+  const isCurrent = () => version === classOptionsVersion
   classOptionsLoadState.value = 'loading'
   try {
-    const result = await listClasses({ limit: 100, offset: 0 })
-    classOptions.value = result.items
+    const options = await readOptions(
+      (offset) => listClasses({ limit: OPTIONS_PAGE_SIZE, offset }),
+      isCurrent,
+    )
+    if (!options || !isCurrent()) return
+    classOptions.value = options
+    if (classFilter.value && !options.some((option) => option.id === classFilter.value)) {
+      classFilter.value = ''
+      if (tab.value === 'students') {
+        page.value = 1
+        void loadRows()
+      }
+    }
     classOptionsLoadState.value = 'loaded'
   } catch {
-    classOptions.value = []
-    classOptionsLoadState.value = 'error'
+    // Keep the last complete list for display but disable use until refreshed.
+    if (isCurrent()) classOptionsLoadState.value = 'error'
   }
 }
 
 async function refreshAll(): Promise<void> {
   page.value = 1
-  await Promise.all([loadRows(), loadClassOptions()])
   const detailId = route.params.id
-  if (route.name === 'master-data-class-detail' && typeof detailId === 'string') {
-    await openClassDetail(detailId)
-  } else if (route.name === 'master-data-laboratory-detail' && typeof detailId === 'string') {
-    await openLabDetail(detailId)
-  } else {
-    classDetail.value = null
-    labDetail.value = null
-  }
+  const detail =
+    route.name === 'master-data-class-detail' && typeof detailId === 'string'
+      ? openClassDetail(detailId)
+      : route.name === 'master-data-laboratory-detail' && typeof detailId === 'string'
+        ? openLabDetail(detailId)
+        : Promise.resolve()
+  await Promise.all([loadRows(), loadClassOptions(), detail])
+}
+
+function resetDetailForNavigation(): void {
+  detailScope += 1
+  detailVersion += 1
+  studentOptionsVersion += 1
+  labMappingVersion += 1
+  classDetail.value = null
+  labDetail.value = null
+  labDetailReadError.value = null
+  resetLabPanels()
+  detailStudents.value = []
+  studentToEnroll.value = ''
+  selectedLabClassId.value = ''
+  labMappedClassIds.value = new Set()
+  labMappingMessage.value = null
+  labMappingError.value = null
+  isDetailLoading.value = false
 }
 
 function clearListFilters(): void {
@@ -333,38 +427,44 @@ function openEditStudent(row: Student): void {
   isFormOpen.value = true
 }
 
+function studentMembershipWrite(selectedClass: SchoolClass): 'move' | 'enroll' | null {
+  if (selectedClass.id === editingStudentPrimaryClassId.value) return null
+  if (
+    editingStudentClasses.value.some(
+      (studentClass) =>
+        studentClass.academic_year === selectedClass.academic_year &&
+        studentClass.id !== selectedClass.id,
+    )
+  )
+    return 'move'
+  return editingStudentClasses.value.some((studentClass) => studentClass.id === selectedClass.id)
+    ? null
+    : 'enroll'
+}
+
 async function saveStudentClass(studentId: string, selectedClassId: string): Promise<void> {
   const previousClassId = editingStudentPrimaryClassId.value
   if (selectedClassId === (previousClassId ?? '')) return
 
-  const selectedAlreadyAssigned = editingStudentClasses.value.some(
-    (studentClass) => studentClass.id === selectedClassId,
-  )
   const selectedClass = classOptions.value.find(
     (studentClass) => studentClass.id === selectedClassId,
   )
   const previousClass = editingStudentClasses.value.find(
     (studentClass) => studentClass.id === previousClassId,
   )
-  let membershipMoved = false
+  const membershipWrite = selectedClass ? studentMembershipWrite(selectedClass) : null
 
-  if (selectedClassId && selectedClass) {
-    const sameYearMembership = editingStudentClasses.value.some(
-      (studentClass) =>
-        studentClass.academic_year === selectedClass.academic_year &&
-        studentClass.id !== selectedClass.id,
-    )
-    if (sameYearMembership) {
+  if (selectedClass) {
+    if (membershipWrite === 'move') {
       await moveStudentToClass(selectedClassId, studentId)
-      membershipMoved = true
       editingStudentClasses.value = editingStudentClasses.value.filter(
         (studentClass) => studentClass.academic_year !== selectedClass.academic_year,
       )
-    } else if (!selectedAlreadyAssigned) {
+    } else if (membershipWrite === 'enroll') {
       await enrollStudent(selectedClassId, studentId)
     }
 
-    if (!selectedAlreadyAssigned || membershipMoved) {
+    if (membershipWrite) {
       editingStudentClasses.value = [
         ...editingStudentClasses.value,
         {
@@ -383,7 +483,7 @@ async function saveStudentClass(studentId: string, selectedClassId: string): Pro
 
   const changesAcademicYear =
     selectedClass && previousClass && selectedClass.academic_year !== previousClass.academic_year
-  if (previousClassId && !membershipMoved && !changesAcademicYear) {
+  if (previousClassId && membershipWrite !== 'move' && !changesAcademicYear) {
     await removeStudentFromClass(previousClassId, studentId)
     editingStudentClasses.value = editingStudentClasses.value.filter(
       (studentClass) => studentClass.id !== previousClassId,
@@ -454,8 +554,15 @@ async function submitForm(): Promise<void> {
         student_number: String(form.value.student_number ?? '').trim(),
         full_name: String(form.value.full_name ?? '').trim(),
       }
+      const classId = String(form.value.class_id ?? '')
       let studentId = editingId.value
       if (editingId.value) {
+        const selectedClass = classOptions.value.find((item) => item.id === classId)
+        if (!form.value.is_active && selectedClass && studentMembershipWrite(selectedClass)) {
+          formError.value =
+            'Siswa nonaktif tidak dapat ditambahkan atau dipindahkan ke kelas. Pertahankan status Aktif untuk menetapkan kelas baru.'
+          return
+        }
         await updateStudent(editingId.value, {
           ...payload,
           is_active: Boolean(form.value.is_active),
@@ -469,7 +576,6 @@ async function submitForm(): Promise<void> {
         editingStudentClasses.value = [...(created.classes ?? [])]
         editingStudentPrimaryClassId.value = created.classes?.[0]?.id ?? null
       }
-      const classId = String(form.value.class_id ?? '')
       if (studentId) await saveStudentClass(studentId, classId)
     } else if (tab.value === 'classes') {
       const payload = {
@@ -508,19 +614,63 @@ async function submitForm(): Promise<void> {
   }
 }
 
-function openImport(): void {
-  if (!canManageStudentRecords.value) return
-  isImportOpen.value = true
-  importFile.value = null
+function clearImportPreview(): void {
+  importRequestVersion += 1
+  validatedImportFile = null
   importPreview.value = null
   importError.value = null
+  isImportLoading.value = false
 }
 
+function openImport(): void {
+  if (!canManageStudentRecords.value || isImportCommitting.value || importCheckNotice.value) return
+  clearImportPreview()
+  importFile.value = null
+  importOutcomeUnknown.value = false
+  successMessage.value = null
+  isImportOpen.value = true
+}
+
+function closeImport(): void {
+  if (isImportCommitting.value) return
+  isImportOpen.value = false
+  importFile.value = null
+  importOutcomeUnknown.value = false
+  clearImportPreview()
+}
+
+async function viewStudentsAfterUncertainImport(): Promise<void> {
+  if (!importOutcomeUnknown.value || isImportCommitting.value) return
+  closeImport()
+  if (tab.value !== 'students' || route.name !== 'master-data-students') {
+    await router.push(tabPaths.students)
+  } else {
+    clearListFilters()
+    await loadRows()
+  }
+}
+
+function reportUncertainImport(): void {
+  clearImportPreview()
+  importFile.value = null
+  importOutcomeUnknown.value = true
+  importCheckNotice.value = true
+}
+
+onBeforeUnmount(() => {
+  classOptionsVersion += 1
+  rowsLoadVersion += 1
+  resetDetailForNavigation()
+  isImportOpen.value = false
+  importFile.value = null
+  clearImportPreview()
+})
+
 function handleImportFileChange(event: Event): void {
+  if (isImportCommitting.value || importOutcomeUnknown.value) return
   const input = event.target
+  clearImportPreview()
   importFile.value = input instanceof HTMLInputElement ? (input.files?.[0] ?? null) : null
-  importPreview.value = null
-  importError.value = null
 }
 
 async function downloadTemplate(): Promise<void> {
@@ -544,44 +694,106 @@ async function downloadTemplate(): Promise<void> {
   }
 }
 
-async function previewImport(): Promise<void> {
+async function previewImport(event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget
+  if (
+    !isImportOpen.value ||
+    isImportLoading.value ||
+    isImportCommitting.value ||
+    importOutcomeUnknown.value
+  )
+    return
   if (!canManageStudentRecords.value) {
     importError.value = 'Buat kelas aktif terlebih dahulu sebelum mengimpor data siswa.'
     return
   }
-  if (!importFile.value) {
+  const file = importFile.value
+  if (!file) {
     importError.value = 'Pilih file CSV atau XLSX terlebih dahulu.'
     return
   }
+  clearImportPreview()
+  const version = importRequestVersion
+  const isCurrent = () =>
+    version === importRequestVersion && isImportOpen.value && importFile.value === file
   isImportLoading.value = true
-  importError.value = null
-  importPreview.value = null
   try {
-    importPreview.value = await previewStudentImport(importFile.value, importMapping.value)
+    const preview = await previewStudentImport(file, importMapping.value)
+    if (!isCurrent()) return
+    const keepKeyboardContext = document.activeElement === trigger
+    validatedImportFile = file
+    importPreview.value = preview
     importPreviewPage.value = 1
+    await nextTick()
+    if (
+      keepKeyboardContext &&
+      isCurrent() &&
+      (document.activeElement === trigger || document.activeElement === document.body)
+    ) {
+      importPreviewSummary.value?.focus()
+    }
   } catch (error) {
-    importError.value = formatError(error)
+    if (isCurrent()) importError.value = formatError(error)
   } finally {
-    isImportLoading.value = false
+    if (isCurrent()) isImportLoading.value = false
   }
 }
 
 async function commitImport(): Promise<void> {
+  if (
+    !isImportOpen.value ||
+    isImportLoading.value ||
+    isImportCommitting.value ||
+    importOutcomeUnknown.value
+  )
+    return
   if (!canManageStudentRecords.value) {
     importError.value = 'Buat kelas aktif terlebih dahulu sebelum mengimpor data siswa.'
     return
   }
-  if (!importFile.value || !importPreview.value?.can_commit) return
+  const file = importFile.value
+  const preview = importPreview.value
+  if (!file || validatedImportFile !== file || !preview?.can_commit) return
+  const expectedCount = preview.total_rows
+  if (!Number.isSafeInteger(expectedCount) || expectedCount < 1) return
+  const version = importRequestVersion
+  const isCurrent = () => version === importRequestVersion && isImportOpen.value
   isImportCommitting.value = true
   importError.value = null
   try {
-    const result = await commitStudentImport(importFile.value, importMapping.value)
-    successMessage.value = `${result.imported_count} siswa berhasil diimpor bersama relasi kelasnya.`
+    const result = await commitStudentImport(file, importMapping.value)
+    if (!isCurrent()) return
+    if (
+      result?.imported_count !== expectedCount ||
+      result.class_memberships_created !== expectedCount
+    ) {
+      reportUncertainImport()
+      return
+    }
+    successMessage.value = `${expectedCount} siswa berhasil diimpor bersama relasi kelasnya.`
     isImportOpen.value = false
-    importPreview.value = null
+    importFile.value = null
+    clearImportPreview()
     await loadRows()
   } catch (error) {
-    importError.value = formatError(error)
+    if (!isCurrent()) return
+    // A broken response can arrive after the transaction committed. Only an
+    // explicit rejection from the API is safe to present as a failed write.
+    if (
+      !(error instanceof ApiError) ||
+      error.status < 400 ||
+      error.status === 408 ||
+      error.status >= 500
+    ) {
+      reportUncertainImport()
+      return
+    }
+    clearImportPreview()
+    const details = formatError(error)
+    importError.value =
+      'Validasi ulang berkas sebelum mencoba lagi. ' +
+      error.message +
+      (details !== error.message ? ' ' + details : '')
   } finally {
     isImportCommitting.value = false
   }
@@ -597,7 +809,45 @@ async function openStudentDetail(row: Student): Promise<void> {
   }
 }
 
+function onClassDetailRoute(classId: string): boolean {
+  return route.name === 'master-data-class-detail' && route.params.id === classId
+}
+
+function onLabDetailRoute(labId: string): boolean {
+  return route.name === 'master-data-laboratory-detail' && route.params.id === labId
+}
+
+async function loadStudentOptions(classId: string): Promise<void> {
+  const version = ++studentOptionsVersion
+  const isCurrent = () =>
+    version === studentOptionsVersion &&
+    onClassDetailRoute(classId) &&
+    classDetail.value?.id === classId
+  studentOptionsLoadState.value = 'loading'
+  studentToEnroll.value = ''
+  detailStudents.value = []
+  try {
+    const options = await readOptions(
+      (offset) => listStudents({ limit: OPTIONS_PAGE_SIZE, offset, is_active: true }),
+      isCurrent,
+    )
+    if (!options || !isCurrent() || !classDetail.value) return
+    const enrolled = new Set(classDetail.value.students.map((student) => student.id))
+    detailStudents.value = options.filter((student) => !enrolled.has(student.id))
+    studentOptionsLoadState.value = 'loaded'
+  } catch {
+    if (isCurrent()) studentOptionsLoadState.value = 'error'
+  }
+}
+
 async function openClassDetail(classId: string): Promise<void> {
+  if (!onClassDetailRoute(classId)) return
+  const version = ++detailVersion
+  const isCurrent = () => version === detailVersion && onClassDetailRoute(classId)
+  studentOptionsVersion += 1
+  studentOptionsLoadState.value = 'loading'
+  detailStudents.value = []
+  studentToEnroll.value = ''
   isDetailLoading.value = true
   errorMessage.value = null
   try {
@@ -605,118 +855,192 @@ async function openClassDetail(classId: string): Promise<void> {
       getClass(classId),
       listClassTeachers(classId).catch(() => ({ items: [] as typeof classTeachers.value })),
     ])
+    if (!isCurrent()) return
     classDetail.value = details
     classTeachers.value = teachers.items
-    const active = await listStudents({ limit: 100, offset: 0, is_active: true }).catch(() => ({
-      items: [] as Student[],
-    }))
-    detailStudents.value = active.items.filter(
-      (student) => !details.students.some((member) => member.id === student.id),
-    )
+    if (canManage.value) await loadStudentOptions(classId)
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (isCurrent()) errorMessage.value = formatError(error)
   } finally {
-    isDetailLoading.value = false
+    if (isCurrent()) isDetailLoading.value = false
+  }
+}
+
+function resetLabPanels(): void {
+  labPanelReads.devices?.abort()
+  labPanelReads.staff?.abort()
+  delete labPanelReads.devices
+  delete labPanelReads.staff
+  labPanelState.value = { devices: 'loading', staff: 'loading' }
+  labDevices.value = []
+  labStaff.value = []
+}
+
+async function loadLabPanel(labId: string, panel: LabPanel): Promise<void> {
+  if (!onLabDetailRoute(labId) || labPanelReads[panel]) return
+  const controller = new AbortController()
+  labPanelReads[panel] = controller
+  const isCurrent = () =>
+    !controller.signal.aborted && labPanelReads[panel] === controller && onLabDetailRoute(labId)
+  labPanelState.value[panel] = 'loading'
+  try {
+    if (panel === 'staff') {
+      const result = await listLabLaborants(labId, controller.signal)
+      if (!isCurrent()) return
+      labStaff.value = result.items
+    } else {
+      const devices = await readOptions(async (offset) => {
+        const result = await listDevices(
+          {
+            limit: OPTIONS_PAGE_SIZE,
+            offset,
+            laboratory_id: labId,
+          },
+          controller.signal,
+        )
+        // This detail is for one lab. Do not substitute devices from another lab.
+        if (result.items.some((device) => device.laboratory_id !== labId)) {
+          throw new Error('Daftar perangkat tidak sesuai dengan laboratorium.')
+        }
+        return {
+          items: result.items.map((device) => ({ id: device.device_id, device })),
+          pagination: result.pagination,
+        }
+      }, isCurrent)
+      if (!isCurrent() || devices === null) return
+      labDevices.value = devices.map(({ device }) => device)
+    }
+    labPanelState.value[panel] = 'loaded'
+  } catch {
+    if (isCurrent()) labPanelState.value[panel] = 'error'
+  } finally {
+    if (labPanelReads[panel] === controller) delete labPanelReads[panel]
   }
 }
 
 async function openLabDetail(labId: string): Promise<void> {
+  if (!onLabDetailRoute(labId)) return
+  const version = ++detailVersion
+  const isCurrent = () => version === detailVersion && onLabDetailRoute(labId)
   isDetailLoading.value = true
-  errorMessage.value = null
+  labDetail.value = null
+  labDetailReadError.value = null
+  resetLabPanels()
   try {
-    const [lab, devPage, mapping, staff] = await Promise.all([
-      getLaboratory(labId),
-      listDevices({ limit: 100, offset: 0 }).catch(() => ({ items: [] as Device[] })),
-      listClassLaboratories().catch(() => ({
-        items: [] as { class_id: string; laboratory_id: string }[],
-      })),
-      listLabLaborants(labId).catch(() => ({ items: [] as typeof labStaff.value })),
-    ])
+    const lab = await getLaboratory(labId)
+    if (!isCurrent()) return
     labDetail.value = lab
-    labStaff.value = staff.items
-    labDevices.value = devPage.items.filter((d) => d.laboratory_id === labId)
-    const classIds = new Set(
-      mapping.items.filter((m) => m.laboratory_id === labId).map((m) => m.class_id),
-    )
-    const clsPage = await listClasses({ limit: 100, offset: 0 }).catch(() => ({
-      items: [] as SchoolClass[],
-    }))
-    labClasses.value = clsPage.items.filter((c) => classIds.has(c.id))
-    classOptionsForLab.value = clsPage.items.filter((c) => !classIds.has(c.id))
+    void loadLabPanel(labId, 'devices')
+    void loadLabPanel(labId, 'staff')
+    void refreshLabClassMapping(labId)
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (isCurrent()) labDetailReadError.value = formatError(error)
   } finally {
-    isDetailLoading.value = false
+    if (isCurrent()) isDetailLoading.value = false
+  }
+}
+
+function retryLabDetail(): void {
+  const labId = route.params.id
+  if (typeof labId === 'string' && labDetailReadError.value && !isDetailLoading.value) {
+    void openLabDetail(labId)
   }
 }
 
 async function refreshLabClassMapping(labId: string): Promise<void> {
+  if (!onLabDetailRoute(labId)) return
+  const version = ++labMappingVersion
+  const isCurrent = () => version === labMappingVersion && onLabDetailRoute(labId)
+  labMappingLoadState.value = 'loading'
   try {
-    const [mapping, clsPage] = await Promise.all([
-      listClassLaboratories(),
-      listClasses({ limit: 100, offset: 0 }).catch(() => ({
-        items: [] as SchoolClass[],
-      })),
-    ])
-    const classIds = new Set(
-      mapping.items.filter((m) => m.laboratory_id === labId).map((m) => m.class_id),
+    const mapping = await listClassLaboratories()
+    if (!isCurrent()) return
+    labMappedClassIds.value = new Set(
+      mapping.items.filter((item) => item.laboratory_id === labId).map((item) => item.class_id),
     )
-    labClasses.value = clsPage.items.filter((c) => classIds.has(c.id))
-    classOptionsForLab.value = clsPage.items.filter((c) => !classIds.has(c.id))
-    classOptionsForLab.value = clsPage.items.filter((c) => !classIds.has(c.id))
-  } catch (error) {
-    labMappingError.value = error instanceof ApiError ? error.message : 'Gagal memuat relasi.'
+    labMappingLoadState.value = 'loaded'
+  } catch {
+    if (isCurrent()) labMappingLoadState.value = 'error'
   }
 }
 
+async function retryLabClassOptions(labId: string): Promise<void> {
+  await Promise.all([
+    classOptionsLoadState.value === 'error' ? loadClassOptions() : Promise.resolve(),
+    labMappingLoadState.value === 'error' ? refreshLabClassMapping(labId) : Promise.resolve(),
+  ])
+}
+
 async function addLabClassMapping(): Promise<void> {
-  if (!labDetail.value || !selectedLabClassId.value) return
+  const labId = labDetail.value?.id
+  const classId = selectedLabClassId.value
+  if (!labId || !classId || !onLabDetailRoute(labId) || !labOptionsReady.value) return
+  if (!classOptionsForLab.value.some((option) => option.id === classId)) return
+  const scope = detailScope
+  const isCurrent = () => scope === detailScope && onLabDetailRoute(labId)
   labMappingError.value = null
   labMappingMessage.value = null
   try {
-    await addClassLaboratory(selectedLabClassId.value, labDetail.value.id)
+    await addClassLaboratory(classId, labId)
+    if (!isCurrent()) return
     selectedLabClassId.value = ''
     labMappingMessage.value = 'Relasi kelas-lab diperbarui.'
-    await refreshLabClassMapping(labDetail.value.id)
+    await refreshLabClassMapping(labId)
   } catch (error) {
-    labMappingError.value =
-      error instanceof ApiError ? error.message : 'Gagal menambah relasi kelas-lab.'
+    if (isCurrent()) labMappingError.value = formatError(error)
   }
 }
 
 async function removeLabClassMapping(classId: string): Promise<void> {
-  if (!labDetail.value) return
+  const labId = labDetail.value?.id
+  if (!labId || !onLabDetailRoute(labId) || !labOptionsReady.value) return
+  const scope = detailScope
+  const isCurrent = () => scope === detailScope && onLabDetailRoute(labId)
   labMappingError.value = null
   labMappingMessage.value = null
   try {
-    await removeClassLaboratory(classId, labDetail.value.id)
+    await removeClassLaboratory(classId, labId)
+    if (!isCurrent()) return
     labMappingMessage.value = 'Relasi kelas-lab diperbarui.'
-    await refreshLabClassMapping(labDetail.value.id)
+    await refreshLabClassMapping(labId)
   } catch (error) {
-    labMappingError.value =
-      error instanceof ApiError ? error.message : 'Gagal melepas relasi kelas-lab.'
+    if (isCurrent()) labMappingError.value = formatError(error)
   }
 }
 
 async function enrollSelectedStudent(): Promise<void> {
-  if (!studentToEnroll.value || !classDetail.value) return
+  const studentId = studentToEnroll.value
+  const classId = classDetail.value?.id
+  if (
+    !classId ||
+    !studentId ||
+    !onClassDetailRoute(classId) ||
+    studentOptionsLoadState.value !== 'loaded'
+  )
+    return
+  if (!detailStudents.value.some((option) => option.id === studentId)) return
+  const scope = detailScope
+  const isCurrent = () => scope === detailScope && onClassDetailRoute(classId)
   try {
-    await enrollStudent(classDetail.value.id, studentToEnroll.value)
-    studentToEnroll.value = ''
-    await openClassDetail(classDetail.value.id)
-    await loadRows()
+    await enrollStudent(classId, studentId)
+    if (!isCurrent()) return
+    await openClassDetail(classId)
+    if (isCurrent()) await loadRows()
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (isCurrent()) errorMessage.value = formatError(error)
   }
 }
 
 async function removeStudent(studentId: string): Promise<void> {
-  if (!classDetail.value) return
+  const classId = classDetail.value?.id
+  if (!classId || !onClassDetailRoute(classId)) return
+  const scope = detailScope
+  const isCurrent = () => scope === detailScope && onClassDetailRoute(classId)
   try {
-    await removeStudentFromClass(classDetail.value.id, studentId)
-    await openClassDetail(classDetail.value.id)
+    await removeStudentFromClass(classId, studentId)
+    if (isCurrent()) await openClassDetail(classId)
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (isCurrent()) errorMessage.value = formatError(error)
   }
 }
 
@@ -750,6 +1074,7 @@ function goToPage(nextPage: number): void {
 watch(
   () => route.fullPath,
   () => {
+    resetDetailForNavigation()
     const previousTab = tab.value
     syncTabFromRoute()
     if (previousTab !== tab.value) {
@@ -815,7 +1140,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           <UiButton
             v-if="canManage"
             variant="secondary"
-            :disabled="!canManageStudentRecords"
+            :disabled="!canManageStudentRecords || importCheckNotice"
             :title="!canManageStudentRecords ? 'Buat kelas aktif terlebih dahulu.' : undefined"
             data-testid="import-students-button"
             @click="openImport"
@@ -834,6 +1159,20 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           </UiButton>
         </template>
       </UiPageHeader>
+
+      <div
+        v-if="importCheckNotice && !isImportOpen"
+        class="st-alert st-alert--warning"
+        data-testid="import-check-notice"
+      >
+        <p role="status">
+          Status impor sebelumnya belum dapat dipastikan. Cari nomor siswa (NIS) dan periksa relasi
+          kelas pada daftar ini sebelum memulai impor baru.
+        </p>
+        <UiButton variant="secondary" type="button" @click="importCheckNotice = false">
+          Saya sudah memeriksa
+        </UiButton>
+      </div>
 
       <p
         v-if="canManage && classOptionsLoadState === 'loaded' && !activeClassOptions.length"
@@ -869,6 +1208,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         <UiSelect
           :model-value="classFilter"
           aria-label="Filter kelas"
+          :disabled="classOptionsLoadState !== 'loaded'"
           @update:model-value="onClassFilterChange"
         >
           <option value="">Semua Kelas</option>
@@ -1139,17 +1479,41 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
           @update:model-value="classTab = $event as 'members' | 'teachers'"
         />
         <div v-if="classTab === 'members'">
+          <div v-if="canManage && studentOptionsLoadState === 'error'">
+            <p class="st-alert st-alert--error" role="alert">
+              Pilihan siswa aktif belum dapat dimuat. Daftar anggota tetap tersedia di bawah.
+            </p>
+            <UiButton
+              variant="secondary"
+              data-testid="retry-master-student-options"
+              @click="loadStudentOptions(classDetail.id)"
+            >
+              Coba lagi muat pilihan siswa
+            </UiButton>
+          </div>
           <form v-if="canManage" class="st-toolbar" @submit.prevent="enrollSelectedStudent">
-            <UiSelect v-model="studentToEnroll" aria-label="Pilih siswa untuk ditambahkan">
-              <option value="">Pilih siswa untuk ditambahkan…</option>
+            <UiSelect
+              v-model="studentToEnroll"
+              aria-label="Pilih siswa untuk ditambahkan"
+              :disabled="studentOptionsLoadState !== 'loaded' || !detailStudents.length"
+            >
+              <option value="">
+                {{
+                  studentOptionsLoadState === 'loading'
+                    ? 'Memuat pilihan siswa…'
+                    : studentOptionsLoadState === 'loaded' && !detailStudents.length
+                      ? 'Tidak ada siswa aktif untuk ditambahkan'
+                      : 'Pilih siswa untuk ditambahkan…'
+                }}
+              </option>
               <option v-for="s in detailStudents" :key="s.id" :value="s.id">
                 {{ s.student_number }} - {{ s.full_name }}
               </option>
             </UiSelect>
             <UiButton
               variant="secondary"
-              :disabled="!studentToEnroll"
-              @click="enrollSelectedStudent"
+              type="submit"
+              :disabled="studentOptionsLoadState !== 'loaded' || !studentToEnroll"
               >Tambah Anggota</UiButton
             >
           </form>
@@ -1261,7 +1625,20 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
 
         <div class="st-card">
           <div v-if="isDetailLoading">
-            <p class="st-table__muted">Memuat detail laboratorium…</p>
+            <p class="st-table__muted" role="status">Memuat detail laboratorium…</p>
+          </div>
+          <div v-else-if="labDetailReadError" class="st-alert st-alert--error">
+            <p role="alert" data-testid="lab-detail-read-error">
+              Detail laboratorium belum dapat dimuat. {{ labDetailReadError }}
+            </p>
+            <UiButton
+              variant="secondary"
+              type="button"
+              data-testid="retry-lab-detail"
+              @click="retryLabDetail"
+            >
+              Muat ulang detail laboratorium
+            </UiButton>
           </div>
           <div v-else-if="labDetail">
             <div class="st-detailhead">
@@ -1294,7 +1671,22 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               </div>
             </dl>
             <h3 class="st-section">2. Perangkat Terhubung</h3>
-            <ul class="st-list">
+            <p v-if="labPanelState.devices === 'loading'" class="st-table__muted" role="status">
+              Memuat daftar perangkat…
+            </p>
+            <div v-else-if="labPanelState.devices === 'error'">
+              <p class="st-alert st-alert--error" role="alert" data-testid="lab-devices-error">
+                Daftar perangkat belum dapat dimuat.
+              </p>
+              <UiButton
+                variant="secondary"
+                data-testid="retry-lab-devices"
+                @click="loadLabPanel(labDetail.id, 'devices')"
+              >
+                Coba lagi muat perangkat
+              </UiButton>
+            </div>
+            <ul v-else class="st-list">
               <li v-for="device in labDevices" :key="device.device_id" class="st-list__item">
                 <div>
                   <strong>{{ device.name }}</strong
@@ -1320,7 +1712,18 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             <p v-if="labMappingError" class="st-alert st-alert--error" role="alert">
               {{ labMappingError }}
             </p>
-            <ul class="st-chips">
+            <div v-if="classOptionsLoadState === 'error' || labMappingLoadState === 'error'">
+              <p class="st-alert st-alert--error" role="alert">
+                Daftar kelas dan relasinya belum dapat dimuat.
+              </p>
+              <UiButton variant="secondary" @click="retryLabClassOptions(labDetail.id)">
+                Coba lagi muat pilihan kelas
+              </UiButton>
+            </div>
+            <p v-else-if="!labOptionsReady" class="st-table__muted" role="status">
+              Memuat kelas dan relasinya…
+            </p>
+            <ul v-if="labOptionsReady" class="st-chips">
               <li v-for="cls in labClasses" :key="cls.id" class="st-chip">
                 {{ cls.code }}
                 <button
@@ -1341,18 +1744,38 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
               <UiSelect
                 v-model="selectedLabClassId"
                 aria-label="Pilih kelas untuk dilayani lab ini"
+                :disabled="!labOptionsReady"
               >
                 <option value="">Pilih kelas…</option>
                 <option v-for="cls in classOptionsForLab" :key="cls.id" :value="cls.id">
                   {{ cls.code }} - {{ cls.name }}
                 </option>
               </UiSelect>
-              <UiButton variant="secondary" type="submit" :disabled="!selectedLabClassId">
+              <UiButton
+                variant="secondary"
+                type="submit"
+                :disabled="!labOptionsReady || !selectedLabClassId"
+              >
                 Tautkan
               </UiButton>
             </form>
             <h3 class="st-section">4. Petugas Laboran</h3>
-            <ul class="st-list">
+            <p v-if="labPanelState.staff === 'loading'" class="st-table__muted" role="status">
+              Memuat penugasan laboran…
+            </p>
+            <div v-else-if="labPanelState.staff === 'error'">
+              <p class="st-alert st-alert--error" role="alert" data-testid="lab-staff-error">
+                Penugasan laboran belum dapat dimuat.
+              </p>
+              <UiButton
+                variant="secondary"
+                data-testid="retry-lab-staff"
+                @click="loadLabPanel(labDetail.id, 'staff')"
+              >
+                Coba lagi muat laboran
+              </UiButton>
+            </div>
+            <ul v-else class="st-list">
               <li v-for="staff in labStaff" :key="staff.user_id" class="st-list__item">
                 <div>
                   <strong>{{ staff.full_name ?? staff.user_id }}</strong
@@ -1462,6 +1885,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
             <UiSelect
               :model-value="String(form.class_id ?? '')"
               aria-label="Rombongan Belajar (Kelas)"
+              :disabled="classOptionsLoadState !== 'loaded'"
               @update:model-value="form.class_id = $event"
             >
               <option value="">- Tanpa kelas -</option>
@@ -1637,7 +2061,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
     </UiModal>
 
     <!-- ============ MODAL IMPOR SISWA (B02-03) ============ -->
-    <UiModal v-if="isImportOpen" title="Impor Data Siswa" wide @close="isImportOpen = false">
+    <UiModal v-if="isImportOpen" title="Impor Data Siswa" wide @close="closeImport">
       <p class="st-table__muted">
         Unggah dan validasi berkas CSV atau XLSX untuk penambahan data siswa secara massal. Unduh
         template bila belum punya format kolom yang benar. Template CSV memakai pemisah titik koma
@@ -1654,9 +2078,34 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         </UiButton>
       </div>
       <p v-if="importError" class="st-alert st-alert--error" role="alert">{{ importError }}</p>
-      <UiField label="Berkas CSV / XLSX" required>
-        <input class="st-file" type="file" accept=".csv,.xlsx" @change="handleImportFileChange" />
+      <p
+        v-if="importOutcomeUnknown"
+        class="st-alert st-alert--warning"
+        role="alert"
+        data-testid="import-unknown-result"
+      >
+        Status impor belum dapat dipastikan. Data mungkin sudah tersimpan. Jangan kirim ulang;
+        periksa nomor siswa dan relasi kelas pada daftar siswa terlebih dahulu.
+      </p>
+      <UiField v-if="!importOutcomeUnknown" label="Berkas CSV / XLSX" required>
+        <input
+          class="st-file"
+          type="file"
+          accept=".csv,.xlsx"
+          :disabled="isImportCommitting"
+          @change="handleImportFileChange"
+        />
       </UiField>
+      <h3
+        v-if="importPreview"
+        ref="importPreviewSummary"
+        class="st-section"
+        tabindex="-1"
+        data-testid="import-preview-summary"
+      >
+        Hasil validasi: {{ importPreview.valid_rows }} baris valid,
+        {{ importPreview.invalid_rows }} baris perlu diperbaiki.
+      </h3>
       <div class="st-grid2">
         <UiCard
           v-if="importPreview"
@@ -1711,23 +2160,37 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         label="baris pratinjau impor"
       />
       <template #footer>
-        <UiButton variant="secondary" @click="isImportOpen = false">Batal</UiButton>
         <UiButton
-          v-if="!importPreview"
+          v-if="importOutcomeUnknown"
           variant="primary"
-          :disabled="isImportLoading || !importFile"
-          @click="previewImport"
+          data-testid="verify-uncertain-import"
+          @click="viewStudentsAfterUncertainImport"
         >
-          {{ isImportLoading ? 'Memvalidasi…' : 'Validasi Format' }}
+          Periksa daftar siswa
         </UiButton>
-        <UiButton
-          v-else
-          variant="primary"
-          :disabled="!importPreview.can_commit || isImportCommitting"
-          @click="commitImport"
-        >
-          {{ isImportCommitting ? 'Mengimpor…' : 'Konfirmasi Impor' }}
-        </UiButton>
+        <template v-else>
+          <UiButton variant="secondary" :disabled="isImportCommitting" @click="closeImport">
+            Batal
+          </UiButton>
+          <UiButton
+            v-if="!importPreview"
+            variant="primary"
+            :disabled="!importFile"
+            :aria-disabled="isImportLoading || undefined"
+            :aria-busy="isImportLoading"
+            @click="previewImport"
+          >
+            {{ isImportLoading ? 'Memvalidasi…' : 'Validasi Format' }}
+          </UiButton>
+          <UiButton
+            v-else
+            variant="primary"
+            :disabled="!importPreview.can_commit || isImportCommitting"
+            @click="commitImport"
+          >
+            {{ isImportCommitting ? 'Mengimpor…' : 'Konfirmasi Impor' }}
+          </UiButton>
+        </template>
       </template>
     </UiModal>
   </div>

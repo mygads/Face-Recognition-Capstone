@@ -106,7 +106,10 @@ Pinned artifact checksums used by the downloader:
 | `face_recognition_sface_2021dec.onnx` | 38,696,353 bytes | `0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79` |
 
 The downloader reads the official OpenCV Zoo Git LFS artifacts and rejects
-size/checksum mismatches. The SFace directory's Apache-2.0 notice is included
+size/checksum mismatches before publishing each file. Each attempt stages its
+own copy, so a failed retry cannot overwrite a valid file published by a
+different attempt. After a hard stop, use `--check` before running inference.
+The SFace directory's Apache-2.0 notice is included
 upstream, but it does not answer every question raised about training data and
 the exact pretrained weights. See [OpenCV Zoo issue #313](https://github.com/opencv/opencv_zoo/issues/313).
 

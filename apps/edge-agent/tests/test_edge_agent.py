@@ -5,8 +5,9 @@ import logging
 import sqlite3
 import time
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -14,7 +15,12 @@ import pytest
 
 from presensi_edge_agent import camera as camera_module
 from presensi_edge_agent import cli as cli_module
-from presensi_edge_agent.api import ApiCallError, ApiHealth, CoreApiClient
+from presensi_edge_agent.api import (
+    ApiCallError,
+    ApiHealth,
+    CoreApiClient,
+    _retry_after_seconds,
+)
 from presensi_edge_agent.cache import (
     ActiveSessionCache,
     CachedStudent,
@@ -677,8 +683,10 @@ def test_calibrated_active_operator_preview_keeps_candidate_diagnostic_only(
         outbox.close()
 
 
+@pytest.mark.parametrize("expire_active", [False, True])
 def test_off_session_preview_identifies_candidate_without_queuing_attendance(
     tmp_path: Path,
+    expire_active: bool,
 ) -> None:
     config = load_config(
         EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
@@ -709,7 +717,16 @@ def test_off_session_preview_identifies_candidate_without_queuing_attendance(
 
     class AttendanceRecognizer:
         def process(self, _frame, _gallery, _captured_at) -> TrackDecision:
-            raise AssertionError("Off-session preview must never run attendance logic.")
+            if not expire_active or not service._active_session_id:
+                raise AssertionError(
+                    "Off-session preview must never run attendance logic."
+                )
+            return TrackDecision(
+                track_id="synthetic",
+                state="collecting",
+                decision=RecognitionDecision(outcome="no_face"),
+                observation_count=1,
+            )
 
         def reset(self) -> None: ...
 
@@ -739,17 +756,44 @@ def test_off_session_preview_identifies_candidate_without_queuing_attendance(
         lambda: {},
     )
     service._create_preview_recognizer = lambda: DiagnosticRecognizer()  # type: ignore[method-assign]
-    service.preview_cache.replace(bundle)
+
     assert service.preview is not None
     service.preview._sessions["synthetic-operator-viewer"] = time.monotonic() + 30
 
     try:
+        if expire_active:
+            service.cache.replace(
+                parse_session_cache(
+                    payload,
+                    device_id=DEVICE_ID,
+                    model_name=MODEL_NAME,
+                    model_version=MODEL_VERSION,
+                )
+            )
+            service._process_frame(object())
+            service.preview.update_status(camera_open=True, session_active=True)
+            assert (
+                service.preview.request_calibration_sample("genuine", str(STUDENT_ID))
+                is None
+            )
+            service.preview.complete_calibration_sample(
+                top1_similarity=0.8, top1_top2_margin=0.1, expected_identity_match=True
+            )
+            assert service.preview.request_calibration_sample("impostor", None) is None
+            service.cache.clear()
+        service.preview_cache.replace(bundle)
         service._process_frame(object())
 
         status = service.preview.status()
         candidate = status["diagnostic_candidate"]
         assert status["session_active"] is False
         assert status["recognition_state"] == "preview_only"
+        calibration = status["calibration"]
+        assert isinstance(calibration, dict)
+        assert calibration["sample_pending"] is False
+        assert calibration["students"] == []
+        assert calibration["genuine"]["sample_count"] == 0
+        assert service.preview.reset_calibration()
         assert isinstance(candidate, dict)
         assert candidate["display_name"] == "Synthetic Student"
         assert candidate["class_name"] == "Kelas Sintetis"
@@ -767,11 +811,227 @@ def test_config_rejects_liveness_required_without_enabling_it(tmp_path: Path) ->
         load_config(config_path, environ={})
 
 
+def _synthetic_core_ack(
+    payload: dict[str, object], *, replayed: bool = False
+) -> dict[str, object]:
+    return {
+        "event_id": payload["event_id"],
+        "recognition_event_id": str(uuid4()),
+        "outcome": payload["outcome"],
+        "decision": "no_attendance",
+        "reason": "recognition_not_matched",
+        "attendance": None,
+        "replayed": replayed,
+    }
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "server_hint", "expected_delay"),
+    [
+        ("recovered", 200, None, 0),
+        ("quarantined", 200, None, 0),
+        ("service_unavailable", 503, None, 0),
+        ("rate_limited", 429, "17", 17),
+        ("overloaded", 503, "9999", 60),
+    ],
+)
+def test_outbox_requires_a_matching_ack_and_retries_fifo_across_reopen(
+    tmp_path: Path,
+    case: str,
+    status: int,
+    server_hint: str | None,
+    expected_delay: int,
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    path = tmp_path / "unconfirmed-ack.sqlite3"
+    base_payload = {
+        "event_id": str(uuid4()),
+        "device_id": str(DEVICE_ID),
+        "session_id": str(SESSION_ID),
+        "student_id": None,
+        "outcome": "no_match",
+        "similarity": None,
+        "confidence": None,
+        "margin": None,
+        "liveness_passed": None,
+        "liveness_score": None,
+        "occurred_at": datetime.now(UTC).isoformat(),
+        "model_name": MODEL_NAME,
+        "model_version": MODEL_VERSION,
+    }
+    later_payload = {**base_payload, "event_id": str(uuid4())}
+    requests: list[tuple[object, bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        requests.append((payload["event_id"], request.content))
+        if len(requests) == 1:
+            if status >= 400:
+                headers = {} if server_hint is None else {"Retry-After": server_hint}
+                return httpx.Response(status, headers=headers)
+            # Synthetic stand-in for a health or maintenance response routed
+            # to the wrong endpoint. This JSON is not a recognition decision.
+            return httpx.Response(200, json={"status": "ok"})
+        if len(requests) == 2 and case == "quarantined":
+            return httpx.Response(
+                200, json={**_synthetic_core_ack(payload), "event_id": str(uuid4())}
+            )
+        return httpx.Response(
+            200, json=_synthetic_core_ack(payload, replayed=len(requests) == 2)
+        )
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera allowed.")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical frames allowed.")
+
+        def close(self) -> None: ...
+
+    class NoRecognition:
+        def reset(self) -> None: ...
+
+    with httpx.Client(
+        base_url="https://api.example.test", transport=httpx.MockTransport(respond)
+    ) as http:
+        api = CoreApiClient(config.api, DEVICE_ID, lambda: "fixture-token", client=http)
+
+        def flush(outbox: EventOutbox) -> None:
+            service = EdgeService(
+                config,
+                NoCamera(),
+                api,
+                outbox,
+                NoRecognition(),  # type: ignore[arg-type]
+                dict,
+            )
+            service._flush_outbox()
+
+        outbox = EventOutbox(path, max_pending=10)
+        try:
+            first = outbox.enqueue(base_payload)
+            later = outbox.enqueue(later_payload)
+            before_flush = datetime.now(UTC)
+            flush(outbox)
+            after_flush = datetime.now(UTC)
+            assert [event_id for event_id, _ in requests] == [str(first)]
+            assert outbox.counts() == (2, 0)
+            assert not outbox.due()
+        finally:
+            outbox.close()
+
+        recovered = EventOutbox(path, max_pending=10)
+        try:
+            if expected_delay:
+                latest_due = after_flush + timedelta(seconds=expected_delay)
+                assert not recovered.due(
+                    now=before_flush + timedelta(seconds=expected_delay - 1)
+                )
+                assert recovered.due(now=latest_due)[0].event_id == first
+            # Visit the persisted due instant without waiting on real time.
+            with recovered._db:
+                recovered._db.execute(
+                    "UPDATE edge_event_outbox SET next_attempt_at = ? "
+                    "WHERE event_id = ?",
+                    (
+                        (datetime.now(UTC) - timedelta(seconds=1)).isoformat(),
+                        str(first),
+                    ),
+                )
+            assert recovered.due()[0].attempts == 1
+            flush(recovered)
+            assert [event_id for event_id, _ in requests] == [
+                str(first),
+                str(first),
+                str(later),
+            ]
+            assert requests[0][1] == requests[1][1]
+            if case == "quarantined":
+                assert recovered.counts() == (0, 1)
+                row = recovered._db.execute(
+                    "SELECT status, payload_json FROM edge_event_outbox "
+                    "WHERE event_id = ?",
+                    (str(first),),
+                ).fetchone()
+                assert row is not None
+                assert row["status"] == "dead_letter"
+                assert json.loads(row["payload_json"]) == base_payload
+            else:
+                assert recovered.counts() == (0, 0)
+        finally:
+            recovered.close()
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [
+        (" 17 ", 17.0),
+        ("Sun, 29 Nov 2026 00:00:23 GMT", 23.0),
+        ("Sunday, 29-Nov-26 00:00:23 GMT", 23.0),
+        ("Sun Nov 29 00:00:23 2026", 23.0),
+        ("Sat, 28 Nov 2026 23:59:59 GMT", 0.0),
+        ("Sun, 29 Nov 2026 00:00:23 GMT, 36", None),
+        ("Sun, 39 Nov 2026 00:00:23 GMT", None),
+        ("-1", None),
+        ("1.5", None),
+        ("1e8", None),
+        ("9" * 129, None),
+        ("", None),
+    ],
+)
+def test_retry_after_parses_only_http_seconds_or_dates(
+    value: str,
+    seconds: float | None,
+) -> None:
+    assert (
+        _retry_after_seconds(value, now=datetime(2026, 11, 29, tzinfo=UTC)) == seconds
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "seconds"),
+    [
+        (429, [("Retry-After", "15")], 15.0),
+        (503, [("Retry-After", "15")], 15.0),
+        (503, [("Retry-After", "15"), ("Retry-After", "16")], None),
+        (500, [("Retry-After", "15")], None),
+        (408, [("Retry-After", "15")], None),
+    ],
+)
+def test_retry_after_is_scoped_to_429_and_503_outbox_requests(
+    status: int,
+    headers: list[tuple[str, str]],
+    seconds: float | None,
+) -> None:
+    config = load_config(EXAMPLE_CONFIG, environ={})
+    with httpx.Client(
+        base_url=config.api.base_url,
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(status, headers=headers),
+        ),
+    ) as http:
+        api = CoreApiClient(config.api, DEVICE_ID, lambda: "fixture-token", client=http)
+        with pytest.raises(ApiCallError) as event_error:
+            api.submit_recognition_event({"event_id": str(uuid4())})
+        assert event_error.value.retryable
+        assert event_error.value.retry_after_seconds == seconds
+        with pytest.raises(ApiCallError) as heartbeat_error:
+            api.heartbeat()
+        assert heartbeat_error.value.retry_after_seconds is None
+
+
 def test_core_api_client_uses_bearer_header_for_heartbeat_and_event() -> None:
     requests: list[httpx.Request] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         requests.append(request)
+        if request.url.path.endswith("/recognition-events"):
+            return httpx.Response(
+                200, json=_synthetic_core_ack(json.loads(request.content))
+            )
         return httpx.Response(200, json={"status": "ok"})
 
     http = httpx.Client(
@@ -792,27 +1052,65 @@ def test_core_api_client_uses_bearer_header_for_heartbeat_and_event() -> None:
         client=http,
     )
     client.heartbeat()
-    decision = client.submit_recognition_event({"event_id": str(uuid4())})
+    event_id = str(uuid4())
+    decision = client.submit_recognition_event(
+        {"event_id": event_id, "outcome": "no_match"}
+    )
 
     assert requests[0].url.path == f"/api/v1/devices/{DEVICE_ID}/device-heartbeat"
     assert requests[0].headers["X-Device-ID"] == str(DEVICE_ID)
     assert requests[0].headers["Authorization"] == "Bearer short-lived-test-token"
     assert requests[1].url.path == f"/api/v1/devices/{DEVICE_ID}/recognition-events"
     assert requests[1].headers["X-Device-ID"] == str(DEVICE_ID)
-    assert decision == {"status": "ok"}
+    assert decision["event_id"] == event_id
+    assert decision["decision"] == "no_attendance"
     client.close()
     http.close()
 
 
-def test_submit_event_with_unparseable_success_body_is_not_retryable(
-    tmp_path: Path,
-) -> None:
-    """A 200 with a broken body must dead-letter, not retry forever.
+@pytest.mark.parametrize(
+    "case", ["valid", "redirect", "unknown-decision", "wrong-student"]
+)
+def test_submit_event_requires_expected_decision_for_matching_id(case: str) -> None:
+    payload = {
+        "event_id": str(uuid4()),
+        "session_id": str(SESSION_ID),
+        "student_id": str(STUDENT_ID),
+        "outcome": "matched",
+    }
+    body = {
+        **_synthetic_core_ack(payload, replayed=True),
+        "decision": "attendance_recorded",
+        "reason": None,
+        "attendance": {
+            "session_id": str(SESSION_ID),
+            "student_id": str(STUDENT_ID) if case != "wrong-student" else str(uuid4()),
+            "status": "late",
+        },
+    }
+    if case == "unknown-decision":
+        body["decision"] = "none"
+    status = 302 if case == "redirect" else 200
+    with httpx.Client(
+        base_url="https://api.example.test",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(status, json=body)
+        ),
+    ) as http:
+        config = load_config(EXAMPLE_CONFIG, environ={})
+        client = CoreApiClient(
+            config.api, DEVICE_ID, lambda: "fixture-token", client=http
+        )
+        if case == "valid":
+            assert client.submit_recognition_event(payload) == body
+        else:
+            with pytest.raises(ApiCallError) as failure:
+                client.submit_recognition_event(payload)
+            assert failure.value.acknowledgement_uncertain is True
 
-    The server already stored the idempotent event; resending the same
-    payload reproduces the same broken body on every flush tick and would
-    head-of-line block the whole outbox behind a poison response.
-    """
+
+def test_submit_event_with_unparseable_success_body_is_uncertain() -> None:
+    """A 200 with a broken body must never count as delivered."""
     for body, json_body in ((b"<html>proxy error</html>", None), (None, [1, 2])):
 
         def respond(
@@ -849,6 +1147,10 @@ def test_submit_event_with_unparseable_success_body_is_not_retryable(
             client.submit_recognition_event({"event_id": str(uuid4())})
         assert failure.value.status_code == 200
         assert failure.value.retryable is False
+        assert failure.value.acknowledgement_uncertain is True
+        assert failure.value.retry_outbox(None)
+        assert not failure.value.retry_outbox(200)
+        assert not failure.value.retry_outbox(302)
         client.close()
         http.close()
 
@@ -947,6 +1249,8 @@ def test_confirmed_attendance_feedback_shows_only_roster_verified_student_name(
         ),
     )
     try:
+        assert service._active_bundle is not None
+        service.cache.replace(service._active_bundle)
         service._update_preview_attendance_result(
             {"session_id": str(SESSION_ID)},
             {
@@ -1041,6 +1345,66 @@ def test_core_api_client_renews_device_credential_from_protected_file(
     http.close()
 
 
+@pytest.mark.parametrize(
+    ("status", "kind", "healthy"),
+    [
+        (200, "core", True),
+        (200, "not_core", False),
+        (200, "html", False),
+        (200, "wrong_type", False),
+        (200, "bad_json", False),
+        (302, "core", False),
+        (503, "core", False),
+    ],
+)
+def test_core_health_requires_versioned_json_contract_without_credentials(
+    status: int,
+    kind: str,
+    healthy: bool,
+) -> None:
+    config = load_config(EXAMPLE_CONFIG, environ={})
+    requests: list[httpx.Request] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if kind == "html":
+            return httpx.Response(
+                status,
+                content=b"<html>SPA fallback</html>",
+                headers={"Content-Type": "text/html"},
+            )
+        if kind == "wrong_type" or kind == "bad_json":
+            return httpx.Response(
+                status,
+                content=b'{"status":"ok"}' if kind == "wrong_type" else b"{?",
+                headers={
+                    "Content-Type": "text/plain"
+                    if kind == "wrong_type"
+                    else "application/json"
+                },
+            )
+        return httpx.Response(
+            status,
+            json={"status": "ok" if kind == "core" else "starting"},
+            headers={"Location": "/auth/login"} if status == 302 else {},
+        )
+
+    with httpx.Client(
+        base_url=config.api.base_url,
+        transport=httpx.MockTransport(serve),
+        follow_redirects=False,
+    ) as http:
+        client = CoreApiClient(
+            config.api, DEVICE_ID, lambda: "fixture-token", client=http
+        )
+        assert client.health() == ApiHealth(reachable=healthy, status_code=status)
+    assert len(requests) == 1
+    assert requests[0].method == "GET"
+    assert requests[0].url.path == "/api/v1/health"
+    assert "Authorization" not in requests[0].headers
+    assert "X-Device-ID" not in requests[0].headers
+
+
 def test_api_5xx_is_retryable_and_does_not_include_response_body() -> None:
     http = httpx.Client(
         base_url="https://api.example.test",
@@ -1126,6 +1490,7 @@ def test_cache_parses_memory_only_gallery_and_keeps_unenrolled_roster() -> None:
     cache = ActiveSessionCache()
     cache.replace(bundle)
 
+    assert bundle.session_starts_at is None  # Legacy Core without the field.
     assert len(bundle.students) == 2
     assert len(bundle.gallery()) == 1
     assert len(bundle.gallery()[0].embedding.values) == 3
@@ -1139,6 +1504,8 @@ def test_cache_parses_memory_only_gallery_and_keeps_unenrolled_roster() -> None:
         ("device_id", str(uuid4()), "different device"),
         ("session_status", "closed", "not active"),
         ("generated_at", "not-a-date", "generated_at"),
+        ("session_starts_at", "2026-01-01T20:10:00", "session_starts_at"),
+        ("session_starts_at", "2100-01-01T20:10:00Z", "invalid timestamp"),
     ],
 )
 def test_cache_rejects_invalid_session_scope_and_timestamps(
@@ -1777,6 +2144,142 @@ def test_transient_api_failures_leave_edge_service_and_outbox_usable(
     outbox.close()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "session_replaced",
+        "server_closed",
+        "lease_expired",
+        "current_unmatched",
+        "current_matched",
+        "uncertain_matched",
+        "uncertain_then_rejected",
+        "server_closed_audited",
+    ],
+)
+def test_edge_outbox_delivery_feedback_stays_in_the_live_session(
+    tmp_path: Path, case: str
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG,
+        environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)},
+    )
+
+    class FakeApi:
+        sent_events: list[object]
+
+        def __init__(self) -> None:
+            self.sent_events = []
+
+        def submit_recognition_event(self, payload: dict[str, object]) -> object:
+            self.sent_events.append(payload["event_id"])
+            if case == "server_closed_audited":
+                return {
+                    "decision": "no_attendance",
+                    "reason": "session_inactive",
+                    "outcome": "matched",
+                }
+            if case == "uncertain_matched":
+                raise ApiCallError(200, retryable=False, acknowledgement_uncertain=True)
+            raise ApiCallError(422, retryable=False)
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("Physical camera must not be opened.")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("Physical camera must not be read.")
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def reset(self) -> None: ...
+
+    def no_active_session() -> dict[str, object]:
+        raise ApiCallError(409, retryable=False)
+
+    original = parse_session_cache(
+        sample_bundle_payload(),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+    outbox = EventOutbox(tmp_path / "session-owned-feedback.sqlite3", max_pending=10)
+    api = FakeApi()
+    service = EdgeService(
+        config,
+        NoCamera(),
+        api,  # type: ignore[arg-type]
+        outbox,
+        NoRecognizer(),  # type: ignore[arg-type]
+        no_active_session,
+    )
+    assert service.preview is not None
+    try:
+        service.cache.replace(original)
+        service._process_frame(object())
+        event_id = outbox.enqueue(
+            {
+                "event_id": str(uuid4()),
+                "device_id": str(DEVICE_ID),
+                "session_id": str(SESSION_ID),
+                "student_id": None if case == "current_unmatched" else str(STUDENT_ID),
+                "outcome": "no_match" if case == "current_unmatched" else "matched",
+                "similarity": 0.8,
+                "confidence": 0.9,
+                "margin": 0.3,
+                "liveness_passed": None,
+                "liveness_score": None,
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "model_name": MODEL_NAME,
+                "model_version": MODEL_VERSION,
+            },
+        )
+
+        if case == "session_replaced":
+            # The same student can appear in the next lab class/session.
+            service.cache.replace(replace(original, session_id=uuid4()))
+            service._process_frame(object())
+        elif case in {"server_closed", "server_closed_audited"}:
+            # The API worker learns the session closed before another camera
+            # frame consumes the cache change.
+            assert service._refresh_cache()
+        elif case == "lease_expired":
+            service.cache.replace(
+                replace(original, expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+
+        if case in {"uncertain_matched", "uncertain_then_rejected"}:
+            # The persisted queue reports that the previous attempt got a
+            # response without a trustworthy confirmation.
+            outbox.retry(event_id, max_delay_seconds=0, status_code=200)
+
+        service.preview.update_attendance_result("pending")
+        previous_feedback = service.preview.status()["attendance_result"]
+        service._flush_outbox()
+
+        assert api.sent_events == [str(event_id)]
+        assert service.status()["pending_events"] == 0
+        assert service.status()["dead_letter_events"] == (
+            0 if case == "server_closed_audited" else 1
+        )
+        feedback = service.preview.status()["attendance_result"]
+        if case == "current_matched":
+            assert isinstance(feedback, dict)
+            assert feedback["decision"] == "delivery_failed"
+            assert feedback["display_name"] == "Synthetic Student"
+        elif case in {"uncertain_matched", "uncertain_then_rejected"}:
+            assert isinstance(feedback, dict)
+            assert feedback["decision"] == "confirmation_unavailable"
+            assert feedback["attendance_status"] is None
+            assert feedback["display_name"] == "Synthetic Student"
+            assert service.preview.kiosk_hint()["attendance_result"] is None
+        else:
+            assert feedback == previous_feedback
+    finally:
+        outbox.close()
+
+
 def test_refresh_cache_keeps_current_gallery_when_server_reports_not_modified(
     tmp_path: Path,
 ) -> None:
@@ -2170,6 +2673,7 @@ def test_edge_service_wires_outbox_queue_provider(tmp_path: Path) -> None:
             "dead_letter_events": 0,
         }
         service._camera_open = True
+        service._publish_camera_frame(object())
         for _ in range(20):
             service.camera_metrics.record_read_latency(18.4)
         service._send_heartbeat()
@@ -2315,12 +2819,19 @@ def test_managed_edge_config_rejects_unreachable_sampling() -> None:
         apply_managed_configuration(config, revision=2, settings=settings)
 
 
+@pytest.mark.parametrize("failure", [None, "persistence", "pipeline", "inflight"])
 def test_managed_reconfiguration_clears_stale_signature_and_applies_camera_pause(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
 ) -> None:
     """After a managed threshold push, the first decision of the recalibrated
     pipeline must not be suppressed by the previous pipeline's signature."""
-    from presensi_edge_agent.service import EdgeService
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from presensi_edge_agent import managed_config
+    from presensi_edge_agent import recognition as recognition_module
 
     config = load_config(
         EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
@@ -2338,7 +2849,6 @@ def test_managed_reconfiguration_clears_stale_signature_and_applies_camera_pause
         runtime=replace(config.runtime, outbox_path=tmp_path / "edge.sqlite3"),
     )
 
-    applied: list[object] = []
     reported: list[tuple[int, str]] = []
 
     class FakeApi:
@@ -2348,8 +2858,8 @@ def test_managed_reconfiguration_clears_stale_signature_and_applies_camera_pause
 
         def fetch_runtime_configuration(self) -> dict[str, object]:
             return {
-                "revision": 1,
-                "camera_enabled": False,
+                "revision": 2,
+                "camera_enabled": failure == "inflight",
                 "settings": {
                     "min_face_pixels": 80,
                     "min_laplacian_variance": 45.0,
@@ -2380,39 +2890,129 @@ def test_managed_reconfiguration_clears_stale_signature_and_applies_camera_pause
 
         def close(self) -> None: ...
 
-    class FakeRecognizer:
-        def apply_configuration(self, _config: object) -> None:
-            applied.append(_config)
+    old_pipeline, next_pipeline = Mock(), Mock()
+    recognizer = LocalRecognizer(old_pipeline, DEVICE_ID)
+    first_error = failure
+    real_replace = managed_config.os.replace
 
-        def reset(self) -> None: ...
+    def build_next(_config: EdgeConfig) -> Mock:
+        if first_error == "pipeline":
+            raise ValueError("synthetic_invalid_pipeline")
+        return next_pipeline
+
+    def write_config(source: Path, destination: Path) -> None:
+        if first_error == "persistence":
+            raise OSError("synthetic disk failure")
+        real_replace(source, destination)
+
+    api = FakeApi()
+    prior_settings = api.fetch_runtime_configuration()["settings"]
+    assert isinstance(prior_settings, dict)
+    prior_settings["min_top1_similarity"] = 0.70
+    prior_settings["min_top1_top2_margin"] = 0.10
+    config = apply_managed_configuration(config, revision=1, settings=prior_settings)
+    managed_path = managed_config.managed_config_path(config)
+    managed_config.persist_managed_configuration(
+        config, revision=1, settings=prior_settings
+    )
+    cached_before = managed_path.read_bytes()
+
+    monkeypatch.setattr(recognition_module, "build_pipeline", build_next)
+    monkeypatch.setattr(managed_config.os, "replace", write_config)
 
     outbox = EventOutbox(tmp_path / "edge.sqlite3", max_pending=10)
     service = EdgeService(
         config,
         FakeCamera(),
-        FakeApi(),  # type: ignore[arg-type]
+        api,  # type: ignore[arg-type]
         outbox,
-        FakeRecognizer(),  # type: ignore[arg-type]
+        recognizer,
         lambda: {},
     )
     service._last_decision = ("rejected", None, "top1_below_threshold")
-    service._sync_managed_configuration()
-    assert service._last_decision is None
-    assert service._camera_enabled is False
-    assert service.config.runtime_config_revision == 1
-    assert len(applied) == 1
-    assert reported == [(1, "applied")]
-    outbox.close()
+    try:
+        if failure == "inflight":
+            service.cache.replace(
+                parse_session_cache(
+                    sample_bundle_payload(),
+                    device_id=DEVICE_ID,
+                    model_name=MODEL_NAME,
+                    model_version=MODEL_VERSION,
+                )
+            )
+            started, resume = Event(), Event()
+            accepted = TrackDecision(
+                track_id="synthetic-frame",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.95
+                ),
+                observation_count=3,
+            )
+            old_pipeline.process.return_value = accepted
+            next_pipeline.process.return_value = accepted
+            original_process = recognizer.process
+
+            def hold_old_decision(*args: object) -> TrackDecision:
+                result = original_process(*args)  # type: ignore[arg-type]
+                started.set()
+                assert resume.wait(3)
+                return result
+
+            monkeypatch.setattr(recognizer, "process", hold_old_decision)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                old = executor.submit(service._process_frame, object())
+                try:
+                    assert started.wait(3)
+                    service._sync_managed_configuration()
+                    assert reported == [(2, "applied")]
+                finally:
+                    resume.set()
+                old.result(timeout=3)
+            assert outbox.counts() == (0, 0)
+            assert service._last_decision is None
+            monkeypatch.setattr(recognizer, "process", original_process)
+            service._process_frame(object())
+            assert outbox.counts() == (1, 0)
+            return
+        if failure is not None:
+            service._sync_managed_configuration()
+            assert reported == [(2, "error")]
+            assert recognizer.pipeline is old_pipeline
+            assert service.config is config
+            assert managed_path.read_bytes() == cached_before
+            assert managed_config.load_cached_configuration(config) == config
+            first_error = None
+        service._sync_managed_configuration()
+        assert service._last_decision is None
+        assert service._camera_enabled is False
+        assert service.config.runtime_config_revision == 2
+        assert recognizer.pipeline is next_pipeline
+        assert managed_config.load_cached_configuration(config) == service.config
+        assert reported == (
+            [(2, "error"), (2, "applied")] if failure else [(2, "applied")]
+        )
+    finally:
+        outbox.close()
 
 
-def test_full_outbox_does_not_suppress_walkthrough_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "resume",
+    ["elapsed", "new_student", "new_session", "local_ack", "local_dead_letter"],
+)
+def test_full_outbox_does_not_suppress_walkthrough_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    resume: str,
+) -> None:
     """A walk-through lost to a full outbox must be retried, not suppressed.
 
     The duplicate-signature guard exists to stop re-queueing the same
     lingering person every frame — but if the first sighting hit
     OutboxFullError, nothing was durably queued, so stamping the signature
-    would drop the attendance silently while the lab is offline. The next
-    frame must re-attempt the enqueue once space frees up.
+    would drop attendance silently while the lab is offline. A later frame
+    must re-attempt the enqueue once space frees up.
     """
     config = EdgeConfig(
         config_path=tmp_path / "edge.yaml",
@@ -2444,6 +3044,8 @@ def test_full_outbox_does_not_suppress_walkthrough_retry(tmp_path: Path) -> None
     class FakeApi:
         def close(self) -> None: ...
 
+    student_id = STUDENT_ID
+
     class FakeRecognizer:
         def process(
             self,
@@ -2456,7 +3058,7 @@ def test_full_outbox_does_not_suppress_walkthrough_retry(tmp_path: Path) -> None
                 state="accepted",
                 decision=RecognitionDecision(
                     outcome="matched",
-                    student_id=STUDENT_ID,
+                    student_id=student_id,
                     confidence=0.95,
                     margin=0.4,
                 ),
@@ -2498,6 +3100,14 @@ def test_full_outbox_does_not_suppress_walkthrough_retry(tmp_path: Path) -> None
             model_version=MODEL_VERSION,
         )
     )
+    tick = [10.0]
+    monkeypatch.setattr("presensi_edge_agent.service.time.monotonic", lambda: tick[0])
+    admissions = []
+    outbox._db.set_trace_callback(
+        lambda sql: (
+            admissions.append(sql) if sql.startswith("BEGIN IMMEDIATE") else None
+        )
+    )
     try:
         # First sighting while the lab is offline: the queue is full, the
         # event is lost, but the signature must stay open.
@@ -2505,20 +3115,141 @@ def test_full_outbox_does_not_suppress_walkthrough_retry(tmp_path: Path) -> None
         assert outbox.counts() == (1, 0)
         assert service._last_decision is None
 
+        for frame in range(1, 51) if resume.startswith("local_") else range(1, 60):
+            tick[0] = 10.0 + frame / 20
+            service._process_frame(object())
+        assert len(admissions) == 6
+        assert (
+            sum(record.message == "event_queue_full" for record in caplog.records) == 6
+        )
+        assert service._last_decision is None
+
         # Space frees up (sync worker drained the filler): the same
         # lingering person must now be queued instead of suppressed.
-        outbox.acknowledge(outbox.due()[0].event_id)
-        assert outbox.counts() == (0, 0)
+        filler_id = outbox.due()[0].event_id
+        if resume == "local_ack":
+            outbox.acknowledge(filler_id)
+        elif resume == "local_dead_letter":
+            outbox.dead_letter(filler_id, status_code=400)
+        else:
+            external_outbox = EventOutbox(outbox.path, max_pending=1)
+            try:
+                external_outbox.acknowledge(filler_id)
+            finally:
+                external_outbox.close()
+        dead_count = int(resume == "local_dead_letter")
+        assert outbox.counts() == (0, dead_count)
+        if resume == "new_student":
+            # One more eligible frame inside the old decision's last cooldown.
+            student_id = uuid4()
+        elif resume == "new_session":
+            # A new session must not inherit the previous session's cooldown.
+            next_bundle = service.cache.current()
+            assert next_bundle is not None
+            service.cache.replace(replace(next_bundle, session_id=uuid4()))
+        elif resume == "elapsed":
+            tick[0] = 13.0
+        if resume.startswith("local_"):
+            tick[0] = 12.55  # The very next frame, 50 ms after admission failed.
         service._process_frame(object())
-        assert outbox.counts() == (1, 0)
+        assert outbox.counts() == (1, dead_count)
         assert service._last_decision is not None
         queued = outbox.due()[0]
-        assert queued.payload["student_id"] == str(STUDENT_ID)
+        assert queued.payload["student_id"] == str(student_id)
+        assert queued.payload["session_id"] == str(service._active_session_id)
 
         # ...and from here the normal duplicate guard applies again.
         service._process_frame(object())
-        assert outbox.counts() == (1, 0)
+        assert outbox.counts() == (1, dead_count)
     finally:
+        outbox.close()
+
+
+def test_fast_core_reply_cannot_be_overwritten_by_pending_feedback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Event, Thread
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.50, min_top1_top2_margin=0.10
+        ),
+    )
+    sent, committed = Event(), Event()
+
+    class FakeApi:
+        def submit_recognition_event(self, _payload: dict[str, object]) -> object:
+            sent.set()
+            return {
+                "decision": "attendance_recorded",
+                "attendance": {"status": "present", "student_id": str(STUDENT_ID)},
+            }
+
+    class FakeRecognizer:
+        def reset(self) -> None: ...
+
+        def process(
+            self, _frame: object, _gallery: tuple[GalleryEntry, ...], _at: datetime
+        ) -> TrackDecision:
+            return TrackDecision(
+                track_id="test",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.95
+                ),
+                observation_count=3,
+            )
+
+    outbox = EventOutbox(tmp_path / "fast-feedback.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        object(),  # type: ignore[arg-type]
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        FakeRecognizer(),  # type: ignore[arg-type]
+        lambda: {},
+    )
+    bundle = parse_session_cache(
+        sample_bundle_payload(),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+    service.cache.replace(bundle)
+    enqueue = outbox.enqueue
+
+    def drain_once() -> None:
+        service._flush_outbox()
+        committed.set()
+
+    worker = Thread(target=drain_once, daemon=True)
+
+    def enqueue_then_interleave(payload: dict[str, object]) -> UUID:
+        event_id = enqueue(payload)
+        worker.start()
+        assert sent.wait(2.0)
+        # If no ordering lock exists, force the fast reply to publish first.
+        # Otherwise the worker waits for the inference thread's pending signal.
+        if not service._preview_attendance_lock.locked():
+            assert committed.wait(2.0)
+        return event_id
+
+    monkeypatch.setattr(outbox, "enqueue", enqueue_then_interleave)
+    try:
+        service._process_frame(object())
+        assert committed.wait(2.0)
+        assert service.preview is not None
+        result = service.preview.status()["attendance_result"]
+        assert isinstance(result, dict)
+        assert result["decision"] == "recorded"
+        assert outbox.counts() == (0, 0)
+    finally:
+        if worker.ident is not None:
+            worker.join(timeout=2)
         outbox.close()
 
 
@@ -2681,3 +3412,1882 @@ def test_slow_preview_encode_does_not_block_camera_capture(tmp_path: Path) -> No
         capture_worker.join(timeout=5)
         preview_worker.join(timeout=5)
         outbox.close()
+
+
+@pytest.mark.parametrize("gap", ["read_failure", "pause_resume"])
+def test_camera_lifecycle_discards_cross_generation_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str
+) -> None:
+    """Run actual worker entry point with numbered synthetic frames only."""
+    import threading
+
+    monkeypatch.setenv("PRESENSI_EDGE_API_TOKEN", "synthetic-token")
+    model = tmp_path / "fake-model.onnx"
+    model.touch()
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        camera=replace(config.camera, reconnect_seconds=0.01),
+        models=replace(
+            config.models, yunet_path=model, sface_path=model, version=MODEL_VERSION
+        ),
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+        preview=replace(config.preview, enabled=False),
+    )
+    first = threading.Event()
+    processing_second = threading.Event()
+    third_published = threading.Event()
+    complete = threading.Event()
+    release_second = threading.Event()
+    release_obsolete_read = threading.Event()
+    obsolete_read_started = threading.Event()
+    closing = threading.Event()
+    decisions: list[int] = []
+    queued: list[dict[str, object]] = []
+    run_errors: list[BaseException] = []
+
+    class FakeCamera:
+        reads = 0
+        opens = 0
+
+        def open(self) -> None:
+            self.opens += 1
+
+        def read(self) -> tuple[bool, object | None]:
+            self.reads += 1
+            if self.reads == 1:
+                return True, 1
+            if self.reads == 2:
+                assert first.wait(5)
+                return True, 2
+            if self.reads == 3:
+                assert processing_second.wait(5)
+                if gap == "read_failure":
+                    return False, None
+                # This frame was exposed before the commanded pause.
+                obsolete_read_started.set()
+                assert release_obsolete_read.wait(5)
+                return True, 3
+            if self.reads == 4:
+                return True, 4
+            assert closing.wait(5)
+            return False, None
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        camera_enabled = True
+
+        def fetch_runtime_configuration(self) -> dict[str, object]:
+            return {"revision": 0, "camera_enabled": self.camera_enabled}
+
+        def report_runtime_configuration(self, **_kwargs: object) -> None: ...
+
+        def close(self) -> None: ...
+
+    class FakeRecognizer:
+        evidence = 0
+
+        def process(
+            self,
+            frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            _captured_at: datetime,
+        ) -> TrackDecision:
+            self.evidence += 1
+            if frame == 1:
+                first.set()
+            if frame == 2:
+                processing_second.set()
+                if gap == "read_failure":
+                    assert third_published.wait(5)
+                else:
+                    assert release_second.wait(5)
+            count = self.evidence
+            if gap == "pause_resume" and frame == 2:
+                # Simulate a completed result racing with the pause command.
+                return TrackDecision(
+                    track_id="synthetic",
+                    state="accepted",
+                    decision=RecognitionDecision(
+                        outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                    ),
+                    observation_count=count,
+                )
+            decisions.append(count)
+            if frame == 4:
+                complete.set()
+            return TrackDecision(
+                track_id="synthetic",
+                state="collecting",
+                decision=RecognitionDecision(outcome="retry"),
+                observation_count=count,
+            )
+
+        def reset(self) -> None:
+            self.evidence = 0
+
+    api = FakeApi()
+    camera = FakeCamera()
+    outbox = EventOutbox(tmp_path / "camera-lifecycle.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        camera,
+        api,  # type: ignore[arg-type]
+        outbox,
+        FakeRecognizer(),
+        lambda: {},
+    )
+    service.cache.replace(
+        parse_session_cache(
+            sample_bundle_payload(),
+            device_id=DEVICE_ID,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+    )
+    monkeypatch.setattr(service, "_sync_worker", service.stop_event.wait)
+    monkeypatch.setattr(outbox, "enqueue", lambda payload: queued.append(payload))
+    publish = service._publish_camera_frame
+
+    def track_publication(frame: object, **kwargs: object) -> None:
+        publish(frame, **kwargs)  # type: ignore[arg-type]
+        if frame == 4:
+            third_published.set()
+
+    monkeypatch.setattr(service, "_publish_camera_frame", track_publication)
+
+    def run_service() -> None:
+        try:
+            service.run()
+        except BaseException as exc:
+            run_errors.append(exc)
+            complete.set()
+
+    worker = threading.Thread(target=run_service)
+    worker.start()
+    try:
+        if gap == "pause_resume":
+            assert processing_second.wait(5)
+            assert obsolete_read_started.wait(5)
+            api.camera_enabled = False
+            service._sync_managed_configuration()
+            api.camera_enabled = True
+            service._sync_managed_configuration()
+            release_obsolete_read.set()
+            release_second.set()
+        assert complete.wait(5)
+        assert not run_errors
+        if gap == "read_failure":
+            assert camera.opens == 2
+            assert decisions == [1, 2, 1]
+        else:
+            assert queued == []
+            assert decisions[-1] == 1
+    finally:
+        service.stop()
+        release_second.set()
+        release_obsolete_read.set()
+        closing.set()
+        worker.join(5)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_calibration_uses_exact_template_gallery_after_cache_refresh(
+    tmp_path: Path,
+    changed: bool,
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    bundle = parse_session_cache(
+        sample_bundle_payload(),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+
+    class FakeCamera:
+        def open(self) -> None: ...
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("Only synthetic frames are allowed")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class DiagnosticRecognizer:
+        reset_calls = 0
+        process_calls = 0
+
+        def process(self, _frame, _gallery, _captured_at) -> TrackDecision:
+            self.process_calls += 1
+            return TrackDecision(
+                track_id="synthetic-track",
+                state="collecting",
+                decision=RecognitionDecision(outcome="no_face"),
+                observation_count=1,
+            )
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+    outbox = EventOutbox(tmp_path / "calibration-gallery.sqlite3", max_pending=10)
+    probe = DiagnosticRecognizer()
+    service = EdgeService(
+        config,
+        FakeCamera(),
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        DiagnosticRecognizer(),
+        lambda: {},
+    )
+    service._create_calibration_recognizer = lambda: probe  # type: ignore[method-assign]
+    service.cache.replace(bundle)
+    try:
+        service._process_frame(object())
+        preview = service.preview
+        assert preview is not None
+        preview.update_status(camera_open=True, session_active=True)
+
+        assert preview.request_calibration_sample("genuine", str(STUDENT_ID)) is None
+        preview.complete_calibration_sample(
+            top1_similarity=0.8, top1_top2_margin=0.1, expected_identity_match=True
+        )
+        assert preview.request_calibration_sample("impostor", None) is None
+        service._process_frame(object())
+        assert probe.process_calls == 1
+
+        student = bundle.students[0]
+        template = replace(
+            student.templates[0],
+            values=(0.0, 1.0, 0.0) if changed else student.templates[0].values,
+        )
+        service.cache.replace(
+            replace(
+                bundle,
+                generated_at=bundle.generated_at + timedelta(milliseconds=100),
+                students=(
+                    replace(student, templates=(template,)),
+                    *bundle.students[1:],
+                ),
+            )
+        )
+        service._process_frame(object())
+        calibration = preview.status()["calibration"]
+        assert isinstance(calibration, dict)
+        assert calibration["sample_pending"] is not changed
+        assert calibration["genuine"]["sample_count"] == int(not changed)
+        assert probe.reset_calls == int(changed)
+        assert probe.process_calls == (1 if changed else 2)
+        assert outbox.counts() == (0, 0)
+    finally:
+        outbox.close()
+
+
+@pytest.mark.parametrize("gap", ["pause_resume", "read_failure"])
+@pytest.mark.parametrize("inspection_fails", [False, True])
+def test_slow_camera_diagnostics_do_not_republish_disconnected_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gap: str, inspection_fails: bool
+) -> None:
+    import threading
+
+    from presensi_edge_agent.camera_diagnostics import CameraFrameDiagnostics
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, camera=replace(config.camera, reconnect_seconds=0.01))
+    inspecting = threading.Event()
+    finish_inspecting = threading.Event()
+    camera_reopened = threading.Event()
+    finish_capture = threading.Event()
+
+    class FakeCamera:
+        reads = 0
+
+        def open(self) -> None: ...
+
+        def read(self) -> tuple[bool, object | None]:
+            self.reads += 1
+            if self.reads == 1:
+                return False, None
+            camera_reopened.set()
+            assert finish_capture.wait(3)
+            return False, None
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class NeverRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("Diagnostics must not run recognition")
+
+        def reset(self) -> None: ...
+
+    class Inspector:
+        def inspect(self, frame: object) -> CameraFrameDiagnostics:
+            if frame == "old frame":
+                inspecting.set()
+                assert finish_inspecting.wait(3)
+                if inspection_fails:
+                    raise ValueError("Synthetic delayed image error")
+            return CameraFrameDiagnostics(
+                state="ready",
+                message=str(frame),
+                frame_width=640,
+                frame_height=480,
+                face_count=1,
+                faces=(
+                    {
+                        "x": 0.1,
+                        "y": 0.1,
+                        "width": 0.2,
+                        "height": 0.2,
+                        "acceptable": True,
+                        "role": "primary",
+                    },
+                ),
+            )
+
+    outbox = EventOutbox(tmp_path / "camera-diagnostics.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        FakeCamera(),
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        NeverRecognizer(),
+        lambda: {},
+    )
+    preview = service.preview
+    assert preview is not None
+    monkeypatch.setattr(
+        "presensi_edge_agent.service.build_camera_frame_inspector",
+        lambda _config: Inspector(),
+    )
+    preview.note_kiosk_hint_hit()
+    preview.update_status(camera_open=True)
+    worker = threading.Thread(
+        target=service._update_camera_diagnostics,
+        args=("old frame",),
+    )
+    worker.start()
+    capture_worker = threading.Thread(target=service._capture_loop)
+    try:
+        assert inspecting.wait(3)
+        if gap == "pause_resume":
+            service._set_camera_enabled(False)
+            preview.update_status(camera_open=False)
+            service._set_camera_enabled(True)
+            preview.update_status(camera_open=True)
+        else:
+            capture_worker.start()
+            assert camera_reopened.wait(3)
+        finish_inspecting.set()
+        worker.join(3)
+        assert not worker.is_alive()
+
+        operator = preview.status()
+        kiosk = preview.kiosk_hint()
+        assert operator["camera_observation"]["state"] == "unavailable"
+        assert operator["camera_observation"]["message"] == "Frame kamera terputus."
+        assert operator["camera_metrics"]["quality_state"] == "not_checked"
+        assert kiosk["observation_fresh"] is False
+        assert kiosk["faces"] == []
+        assert kiosk["face_present"] is False
+
+        # New frames remain publishable after the reconnect.
+        monkeypatch.setattr(service, "_last_camera_inspection", 0.0)
+        preview.note_kiosk_hint_hit()
+        service._update_camera_diagnostics("new frame")
+        assert preview.status()["camera_observation"]["message"] == "new frame"
+        assert preview.kiosk_hint()["face_present"] is True
+        assert outbox.counts() == (0, 0)
+    finally:
+        finish_inspecting.set()
+        worker.join(3)
+        service.stop()
+        finish_capture.set()
+        if capture_worker.ident is not None:
+            capture_worker.join(3)
+        outbox.close()
+
+
+@pytest.mark.parametrize("recovery_status", [200, 304, 409, 503])
+@pytest.mark.parametrize("inference_consumes_expiry", [False, True])
+def test_conditional_gallery_refresh_recovers_if_local_lease_expires_mid_request(
+    tmp_path: Path,
+    recovery_status: int,
+    inference_consumes_expiry: bool,
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, models=replace(config.models, version=MODEL_VERSION))
+    # Both server timestamps must already be in the past even if the mocked
+    # response returns within one millisecond on a fast test worker.
+    old_bundle = parse_session_cache(
+        sample_bundle_payload(now=datetime.now(UTC) - timedelta(seconds=2)),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+    new_payload = sample_bundle_payload(
+        now=old_bundle.generated_at + timedelta(milliseconds=1),
+    )
+    new_session_id = uuid4()
+    new_payload["session_id"] = str(new_session_id)
+    received_versions: list[str | None] = []
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("Do not open a real camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("Do not read a real camera")
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("Do not run recognition")
+
+        def reset(self) -> None: ...
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET"
+        received_versions.append(request.url.params.get("known_generated_at"))
+        if len(received_versions) == 1:
+            # Expire the offline lease after constructing the conditional GET;
+            # inference may or may not reach the cache before the answer.
+            service.cache.replace(
+                replace(old_bundle, expires_at=datetime.now(UTC) - timedelta(seconds=1))
+            )
+            if inference_consumes_expiry:
+                assert service.cache.current() is None
+            return httpx.Response(304)
+        assert len(received_versions) == 2
+        if recovery_status == 200:
+            return httpx.Response(200, json=new_payload)
+        return httpx.Response(recovery_status)
+
+    outbox = EventOutbox(tmp_path / "expired-cache.sqlite3", max_pending=10)
+    try:
+        with httpx.Client(
+            base_url="https://api.example.test", transport=httpx.MockTransport(respond)
+        ) as http:
+            api = CoreApiClient(
+                config.api,
+                DEVICE_ID,
+                lambda: "synthetic-token",
+                heartbeat_metadata={"model_version": MODEL_VERSION},
+                client=http,
+            )
+            service = EdgeService(
+                config,
+                NoCamera(),
+                api,
+                outbox,
+                NoRecognizer(),
+                api.fetch_active_session_cache,
+            )
+            service.cache.replace(old_bundle)
+            refreshed = service._refresh_cache()
+            assert received_versions == [old_bundle.generated_at.isoformat(), None]
+            assert refreshed is (recovery_status in {200, 409})
+            bundle = service.cache.current()
+            if recovery_status == 200:
+                assert bundle is not None
+                assert bundle.session_id == new_session_id
+            else:
+                assert bundle is None
+            assert outbox.counts() == (0, 0)
+    finally:
+        outbox.close()
+
+
+def test_attendance_uses_camera_delivery_time_across_grace_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from presensi_edge_agent import service as service_module
+
+    monkeypatch.setenv("PRESENSI_EDGE_API_TOKEN", "synthetic-token")
+    model = tmp_path / "fake-model.onnx"
+    model.touch()
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        models=replace(
+            config.models, yunet_path=model, sface_path=model, version=MODEL_VERSION
+        ),
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+        preview=replace(config.preview, enabled=False),
+    )
+    cutoff = datetime(2026, 1, 12, 5, 15, tzinfo=UTC)
+    read_time = cutoff - timedelta(milliseconds=100)
+    processing_time = cutoff + timedelta(milliseconds=100)
+    second_read_release = threading.Event()
+    inference_stamps: list[datetime] = []
+    queued: list[dict[str, object]] = []
+
+    class ThreadClock:
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            assert tz is UTC
+            if threading.current_thread().name == "edge-camera-capture":
+                return read_time
+            return processing_time
+
+    class FakeCamera:
+        reads = 0
+
+        def open(self) -> None: ...
+
+        def read(self) -> tuple[bool, object | None]:
+            self.reads += 1
+            if self.reads == 1:
+                return True, object()
+            assert second_read_release.wait(5)
+            return False, None
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class FakeRecognizer:
+        def process(
+            self,
+            _frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            captured_at: datetime,
+        ) -> TrackDecision:
+            inference_stamps.append(captured_at)
+            return TrackDecision(
+                track_id="synthetic",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                ),
+                observation_count=3,
+            )
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "timestamp.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        FakeCamera(),
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        FakeRecognizer(),
+        lambda: {},
+    )
+    service.cache.replace(
+        parse_session_cache(
+            sample_bundle_payload(),
+            device_id=DEVICE_ID,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+    )
+    real_enqueue = outbox.enqueue
+
+    def capture_payload(payload: dict[str, object]) -> UUID:
+        event_id = real_enqueue(payload)
+        queued.append(payload)
+        service.stop()
+        second_read_release.set()
+        return event_id
+
+    monkeypatch.setattr(service_module, "datetime", ThreadClock)
+    monkeypatch.setattr(service, "_sync_worker", service.stop_event.wait)
+    monkeypatch.setattr(outbox, "enqueue", capture_payload)
+    completed = threading.Event()
+
+    def abort_if_stalled() -> None:
+        if not completed.wait(5):
+            service.stop()
+            second_read_release.set()
+
+    watchdog = threading.Thread(target=abort_if_stalled)
+    watchdog.start()
+    try:
+        service.run()
+    finally:
+        completed.set()
+        watchdog.join(5)
+    assert inference_stamps == [read_time]
+    assert len(queued) == 1
+    assert queued[0]["occurred_at"] == read_time.isoformat()
+
+
+def test_post_commit_queue_count_io_error_does_not_duplicate_attendance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    monkeypatch.setenv("PRESENSI_EDGE_API_TOKEN", "synthetic-token")
+    model = tmp_path / "fake-model.onnx"
+    model.touch()
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        models=replace(
+            config.models, yunet_path=model, sface_path=model, version=MODEL_VERSION
+        ),
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+        preview=replace(config.preview, enabled=False),
+    )
+    first_processed = threading.Event()
+    close_capture = threading.Event()
+    second_processed = threading.Event()
+    processed: list[object] = []
+    committed_ids: list[UUID] = []
+
+    class FakeCamera:
+        reads = 0
+
+        def open(self) -> None: ...
+
+        def read(self) -> tuple[bool, object | None]:
+            self.reads += 1
+            if self.reads == 1:
+                return True, 1
+            if self.reads == 2 and first_processed.wait(3):
+                return True, 2
+            close_capture.wait(3)
+            return False, None
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class FakeRecognizer:
+        def process(
+            self,
+            frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            _captured_at: datetime,
+        ) -> TrackDecision:
+            processed.append(frame)
+            return TrackDecision(
+                track_id="synthetic-track",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                ),
+                observation_count=3,
+            )
+
+        def reset(self) -> None: ...
+
+    sqlite_path = tmp_path / "postcommit.sqlite3"
+    outbox = EventOutbox(sqlite_path, max_pending=10)
+    service = EdgeService(
+        config,
+        FakeCamera(),
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        FakeRecognizer(),
+        lambda: {},
+    )
+    service.cache.replace(
+        parse_session_cache(
+            sample_bundle_payload(),
+            device_id=DEVICE_ID,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+    )
+    process_frame = service._process_frame
+    counts = outbox.counts
+
+    def transient_count_read() -> tuple[int, int]:
+        if not committed_ids:
+            [already_committed] = outbox.due()
+            committed_ids.append(already_committed.event_id)
+            raise sqlite3.OperationalError("simulated telemetry I/O failure")
+        return counts()
+
+    def process_and_mark(frame: object, **kwargs: object) -> None:
+        try:
+            process_frame(frame, **kwargs)  # type: ignore[arg-type]
+        finally:
+            if frame == 1:
+                first_processed.set()
+            if frame == 2:
+                second_processed.set()
+
+    monkeypatch.setattr(outbox, "counts", transient_count_read)
+    monkeypatch.setattr(service, "_process_frame", process_and_mark)
+    monkeypatch.setattr(service, "_sync_worker", service.stop_event.wait)
+    worker = threading.Thread(target=service.run)
+    worker.start()
+    try:
+        assert second_processed.wait(4)
+    finally:
+        service.stop()
+        first_processed.set()
+        close_capture.set()
+        worker.join(4)
+    assert not worker.is_alive()
+    assert processed == [1, 2]
+
+    reopened = EventOutbox(sqlite_path, max_pending=10)
+    try:
+        assert len(committed_ids) == 1
+        assert [event.event_id for event in reopened.due()] == committed_ids
+        assert reopened.counts() == (1, 0)
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("phase", ["heartbeat", "cache", "configuration"])
+def test_sync_stop_does_not_start_another_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    outbox = EventOutbox(tmp_path / "stopping.sqlite3", max_pending=10)
+    persisted = outbox.enqueue(
+        {
+            "event_id": str(uuid4()),
+            "device_id": str(DEVICE_ID),
+            "session_id": str(SESSION_ID),
+            "student_id": None,
+            "outcome": "no_match",
+            "similarity": None,
+            "confidence": None,
+            "margin": None,
+            "liveness_passed": None,
+            "liveness_score": None,
+            "occurred_at": datetime.now(UTC).isoformat(),
+            "model_name": MODEL_NAME,
+            "model_version": MODEL_VERSION,
+        }
+    )
+    service = EdgeService(config, Mock(), Mock(), outbox, Mock(), lambda: {})
+    calls: list[str] = []
+    entered, released = Event(), Event()
+
+    def visit(name: str) -> bool:
+        calls.append(name)
+        if name == phase:
+            entered.set()
+            assert released.wait(3)
+        return True
+
+    monkeypatch.setattr(service, "_send_heartbeat", lambda: visit("heartbeat"))
+    monkeypatch.setattr(service, "_refresh_cache", lambda: visit("cache"))
+    monkeypatch.setattr(
+        service, "_sync_managed_configuration", lambda: visit("configuration")
+    )
+    with monkeypatch.context() as faults:
+        due_spy = Mock(side_effect=outbox.due)
+        faults.setattr(outbox, "due", due_spy)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                worker = executor.submit(service._sync_worker)
+                try:
+                    assert entered.wait(3)
+                    service.stop()
+                finally:
+                    released.set()
+                worker.result(timeout=3)
+            phases = ["heartbeat", "cache", "configuration"]
+            assert calls == phases[: phases.index(phase) + 1]
+            due_spy.assert_not_called()
+            faults.undo()
+            assert [event.event_id for event in outbox.due()] == [persisted]
+        finally:
+            outbox.close()
+
+
+def test_failed_queue_telemetry_does_not_block_heartbeat_or_attendance_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, models=replace(config.models, version=MODEL_VERSION))
+    paths: list[str] = []
+    heartbeats: list[dict[str, object]] = []
+    delivered: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        paths.append(endpoint)
+        if endpoint == "device-heartbeat":
+            heartbeats.append(json.loads(request.content))
+            return httpx.Response(200, json={})
+        if endpoint == "active-session-cache":
+            return httpx.Response(200, json=sample_bundle_payload())
+        if endpoint == "runtime-configuration":
+            return httpx.Response(200, json={"revision": 0, "camera_enabled": True})
+        assert endpoint == "recognition-events"
+        payload = json.loads(request.content)
+        delivered.append(payload["event_id"])
+        return httpx.Response(200, json=_synthetic_core_ack(payload))
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical cameras")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical cameras")
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("No live recognition")
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "heartbeat-queue.sqlite3", max_pending=10)
+    try:
+        event_id = outbox.enqueue(
+            event_payload(
+                TrackDecision(
+                    track_id="synthetic",
+                    state="accepted",
+                    decision=RecognitionDecision(
+                        outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                    ),
+                    observation_count=3,
+                ),
+                device_id=DEVICE_ID,
+                session_id=SESSION_ID,
+                occurred_at=datetime.now(UTC),
+                model_name=MODEL_NAME,
+                model_version=MODEL_VERSION,
+                liveness_required=False,
+                liveness_enabled=False,
+                min_live_score=None,
+            )
+        )
+        with httpx.Client(
+            base_url="https://api.example.test", transport=httpx.MockTransport(respond)
+        ) as http:
+            api = CoreApiClient(
+                config.api,
+                DEVICE_ID,
+                lambda: "synthetic-token",
+                heartbeat_metadata={"model_version": MODEL_VERSION},
+                client=http,
+            )
+            service = EdgeService(
+                config,
+                NoCamera(),
+                api,
+                outbox,
+                NoRecognizer(),
+                api.fetch_active_session_cache,
+            )
+
+            def fail_count_read() -> tuple[int, int]:
+                raise sqlite3.OperationalError("simulated telemetry read error")
+
+            def stop_after_first_cycle(_timeout: float) -> bool:
+                service.stop()
+                return True
+
+            with monkeypatch.context() as faults:
+                faults.setattr(outbox, "counts", fail_count_read)
+                faults.setattr(service.stop_event, "wait", stop_after_first_cycle)
+                service._sync_worker()
+
+            assert paths == [
+                "device-heartbeat",
+                "active-session-cache",
+                "runtime-configuration",
+                "recognition-events",
+            ]
+            assert len(heartbeats) == 1
+            assert heartbeats[0]["model_version"] == MODEL_VERSION
+            assert heartbeats[0]["camera_status"] == "offline"
+            assert "queue_status" not in heartbeats[0]
+            assert delivered == [str(event_id)]
+            assert outbox.counts() == (0, 0)
+
+            # Normal telemetry resumes when the optional read recovers.
+            service._send_heartbeat()
+            assert heartbeats[1]["queue_status"] == {
+                "pending_events": 0,
+                "dead_letter_events": 0,
+            }
+    finally:
+        outbox.close()
+
+
+@pytest.mark.parametrize("prior_session", [False, True])
+def test_buffered_frame_before_session_open_does_not_consume_new_attendance(
+    tmp_path: Path,
+    prior_session: bool,
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        models=replace(config.models, version=MODEL_VERSION),
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+        preview=replace(config.preview, enabled=False),
+    )
+    opened_at = datetime.now(UTC) - timedelta(seconds=1)
+    old_capture = opened_at - timedelta(milliseconds=1)
+    new_session_id = uuid4()
+    new_payload = sample_bundle_payload()
+    new_payload.update(
+        session_id=str(new_session_id), session_starts_at=opened_at.isoformat()
+    )
+    existing_ids: list[UUID] = []
+    inference_frames: list[object] = []
+    can_fetch_session = False
+
+    def fetch() -> dict[str, object]:
+        if not can_fetch_session:
+            raise ApiCallError(404, retryable=False)
+        return new_payload
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical camera")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class FakeRecognizer:
+        def process(
+            self,
+            frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            _captured_at: datetime,
+        ) -> TrackDecision:
+            inference_frames.append(frame)
+            return TrackDecision(
+                track_id="synthetic-same-track",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                ),
+                observation_count=3,
+            )
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "session-opening.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        NoCamera(),
+        FakeApi(),  # type: ignore[arg-type]
+        outbox,
+        FakeRecognizer(),
+        fetch,
+    )
+    try:
+        if prior_session:
+            service.cache.replace(
+                parse_session_cache(
+                    sample_bundle_payload(now=opened_at - timedelta(seconds=5)),
+                    device_id=DEVICE_ID,
+                    model_name=MODEL_NAME,
+                    model_version=MODEL_VERSION,
+                )
+            )
+            service._process_frame("old-session", captured_at=old_capture)
+            [existing_event] = outbox.due()
+            assert existing_event.payload["session_id"] == str(SESSION_ID)
+            existing_ids.append(existing_event.event_id)
+            service._refresh_cache()
+            assert service.cache.current() is None
+
+        can_fetch_session = True
+        assert service._refresh_cache()
+        service._process_frame("buffered-before-open", captured_at=old_capture)
+        assert outbox.counts() == (int(prior_session), 0)
+        service._process_frame("first-valid-frame", captured_at=opened_at)
+        service._process_frame("same-student-later", captured_at=datetime.now(UTC))
+
+        queued = outbox.due()
+        assert len(queued) == int(prior_session) + 1
+        assert [event.event_id for event in queued[:-1]] == existing_ids
+        assert queued[-1].payload["session_id"] == str(new_session_id)
+        assert queued[-1].payload["occurred_at"] == opened_at.isoformat()
+        assert "buffered-before-open" not in inference_frames
+        assert "first-valid-frame" in inference_frames
+    finally:
+        outbox.close()
+
+
+@pytest.mark.parametrize(
+    ("heartbeat_cost", "events_per_cycle"),
+    [(0.0, 2), (5.0, 1)],
+)
+def test_outbox_yields_to_overdue_control_polls_without_starving_fifo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    heartbeat_cost: float,
+    events_per_cycle: int,
+) -> None:
+    from presensi_edge_agent import service as service_module
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        api=replace(
+            config.api,
+            heartbeat_interval_seconds=5,
+            cache_refresh_seconds=4,
+        ),
+        models=replace(config.models, version=MODEL_VERSION),
+        preview=replace(config.preview, enabled=False),
+    )
+    clock = 100.0
+    requests: list[str] = []
+    queued_ids: list[UUID] = []
+    sent_ids: list[UUID] = []
+    completed_cycles = 0
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal clock
+        endpoint = request.url.path.rsplit("/", 1)[-1]
+        requests.append(endpoint)
+        if endpoint == "device-heartbeat":
+            clock += heartbeat_cost
+            return httpx.Response(200, json={})
+        if endpoint == "active-session-cache":
+            return httpx.Response(200, json=sample_bundle_payload())
+        if endpoint == "runtime-configuration":
+            return httpx.Response(200, json={"revision": 0, "camera_enabled": True})
+        assert endpoint == "recognition-events"
+        clock += 2
+        payload = json.loads(request.content)
+        sent_ids.append(UUID(payload["event_id"]))
+        return httpx.Response(200, json=_synthetic_core_ack(payload))
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical cameras")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical cameras")
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("No live recognition")
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "delivery-fairness.sqlite3", max_pending=10)
+    try:
+        for _ in range(8):
+            queued_ids.append(
+                outbox.enqueue(
+                    event_payload(
+                        TrackDecision(
+                            track_id="synthetic",
+                            state="accepted",
+                            decision=RecognitionDecision(
+                                outcome="matched",
+                                student_id=STUDENT_ID,
+                                confidence=0.99,
+                            ),
+                            observation_count=3,
+                        ),
+                        device_id=DEVICE_ID,
+                        session_id=SESSION_ID,
+                        occurred_at=datetime.now(UTC),
+                        model_name=MODEL_NAME,
+                        model_version=MODEL_VERSION,
+                        liveness_required=False,
+                        liveness_enabled=False,
+                        min_live_score=None,
+                    )
+                )
+            )
+        with httpx.Client(
+            base_url="https://api.example.test", transport=httpx.MockTransport(respond)
+        ) as http:
+            api = CoreApiClient(
+                config.api,
+                DEVICE_ID,
+                lambda: "fixture-token",
+                heartbeat_metadata={"model_version": MODEL_VERSION},
+                client=http,
+            )
+            service = EdgeService(
+                config,
+                NoCamera(),
+                api,
+                outbox,
+                NoRecognizer(),
+                api.fetch_active_session_cache,
+            )
+
+            def advance_cycle(timeout: float) -> bool:
+                nonlocal clock, completed_cycles
+                clock += timeout
+                completed_cycles += 1
+                if completed_cycles == 2:
+                    service.stop()
+                return service.stop_event.is_set()
+
+            with monkeypatch.context() as controls:
+                controls.setattr(service_module.time, "monotonic", lambda: clock)
+                controls.setattr(service.stop_event, "wait", advance_cycle)
+                service._sync_worker()
+
+        assert requests == (
+            [
+                "device-heartbeat",
+                "active-session-cache",
+                "runtime-configuration",
+                *(["recognition-events"] * events_per_cycle),
+            ]
+            * 2
+        )
+        assert sent_ids == queued_ids[: 2 * events_per_cycle]
+        assert [event.event_id for event in outbox.due()] == queued_ids[
+            2 * events_per_cycle :
+        ]
+    finally:
+        outbox.close()
+
+
+def _synthetic_gallery_with_second_template(
+    second_vector: list[float],
+    *,
+    second_version: str = MODEL_VERSION,
+    now: datetime | None = None,
+) -> dict[str, object]:
+    payload = sample_bundle_payload(now=now)
+    payload["roster"] = [
+        {
+            "student_id": str(student_id),
+            "student_number": f"SYN-{index}",
+            "full_name": f"Synthetic {index}",
+            "templates": [
+                {
+                    "model_name": MODEL_NAME,
+                    "model_version": version,
+                    "normalized": True,
+                    "values": vector,
+                }
+            ],
+        }
+        for index, (student_id, vector, version) in enumerate(
+            (
+                (STUDENT_ID, [1.0, 0.0, 0.0], MODEL_VERSION),
+                (UUID(int=1234), second_vector, second_version),
+            ),
+            start=1,
+        )
+    ]
+    return payload
+
+
+@pytest.mark.parametrize("scope", ["attendance", "preview"])
+@pytest.mark.parametrize(
+    ("vector", "version", "error"),
+    [
+        ([0.0, 0.99995, 0.0], MODEL_VERSION, None),
+        ([0.0, 1.0], MODEL_VERSION, "dimensions"),
+        ([0.0, 0.0, 0.0], MODEL_VERSION, "normalized"),
+        ([0.0, 0.8, 0.0], MODEL_VERSION, "normalized"),
+        ([0.0, 1.0, 0.0], "different-version", "model version"),
+    ],
+)
+def test_edge_gallery_cache_validates_shape_and_normalization_like_central(
+    scope: str,
+    vector: list[float],
+    version: str,
+    error: str | None,
+) -> None:
+    parser = parse_session_cache if scope == "attendance" else parse_preview_gallery
+    payload = _synthetic_gallery_with_second_template(vector, second_version=version)
+
+    def parse_snapshot() -> SessionCacheBundle:
+        return parser(
+            payload,
+            device_id=DEVICE_ID,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+
+    if error is not None:
+        with pytest.raises(CacheSchemaError, match=error):
+            parse_snapshot()
+        return
+    bundle = parse_snapshot()
+    assert len(bundle.gallery()) == 2
+
+
+def test_active_cache_rejects_mixed_dimension_update_and_recovers(
+    tmp_path: Path,
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, models=replace(config.models, version=MODEL_VERSION))
+    now = datetime.now(UTC)
+    snapshots = iter(
+        (
+            _synthetic_gallery_with_second_template(
+                [0.0, 1.0, 0.0], now=now - timedelta(milliseconds=10)
+            ),
+            _synthetic_gallery_with_second_template(
+                [0.0, 1.0], now=now - timedelta(milliseconds=5)
+            ),
+            _synthetic_gallery_with_second_template([0.0, 0.0, 1.0], now=now),
+        )
+    )
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical cameras")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical cameras")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("No live recognition")
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "cache-shape.sqlite3", max_pending=10)
+    try:
+        service = EdgeService(
+            config,
+            NoCamera(),
+            FakeApi(),
+            outbox,
+            NoRecognizer(),  # type: ignore[arg-type]
+            lambda: next(snapshots),
+        )
+        assert service._refresh_cache()
+        trusted = service.cache.current()
+        assert trusted is not None
+        assert not service._refresh_cache()
+        assert service.cache.current() is trusted  # No bad install or TTL extension.
+        assert service.status()["cached_template_count"] == 2
+        assert service._refresh_cache()
+        recovered = service.cache.current()
+        assert recovered is not None
+        assert recovered.generated_at == now
+        assert len(recovered.gallery()) == 2
+        assert outbox.counts() == (0, 0)
+    finally:
+        outbox.close()
+
+
+def test_heartbeat_camera_readiness_tracks_frames_not_open_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from presensi_edge_agent import service as service_module
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, preview=replace(config.preview, enabled=False))
+    clock = 100.0
+    captured: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/device-heartbeat")
+        captured.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical camera")
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("No live recognition")
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "camera-health.sqlite3", max_pending=10)
+    try:
+        with httpx.Client(
+            base_url="https://api.example.test", transport=httpx.MockTransport(respond)
+        ) as http:
+            api = CoreApiClient(
+                config.api, DEVICE_ID, lambda: "test-token", client=http
+            )
+            service = EdgeService(
+                config,
+                NoCamera(),
+                api,
+                outbox,
+                NoRecognizer(),
+                lambda: {},
+            )
+            monkeypatch.setattr(service_module.time, "monotonic", lambda: clock)
+            # Open handle but no first frame. Old diagnostics alone cannot
+            # make the current capture feed appear online.
+            service._camera_open = True
+            for _ in range(20):
+                service.camera_metrics.record_read_latency(18.4)
+            service._send_heartbeat()
+
+            generation = service._camera_generation
+            service._publish_camera_frame(object(), camera_generation=generation)
+            service._send_heartbeat()
+
+            clock += 3.1  # A blocked camera read never closed the handle.
+            service._send_heartbeat()
+            service._publish_camera_frame(object(), camera_generation=generation)
+            service._send_heartbeat()
+
+            service._set_camera_enabled(False)
+            service._send_heartbeat()
+            service._set_camera_enabled(True)
+            # Late result from the old read after the reconnect command.
+            service._publish_camera_frame(object(), camera_generation=generation)
+            service._send_heartbeat()
+
+            service._publish_camera_frame(
+                object(), camera_generation=service._camera_generation
+            )
+            service._send_heartbeat()
+        assert [payload["camera_status"] for payload in captured] == [
+            "offline",
+            "online",
+            "offline",
+            "online",
+            "disabled",
+            "offline",
+            "online",
+        ]
+        assert [payload["latency_summary"] is not None for payload in captured] == [
+            False,
+            True,
+            False,
+            True,
+            False,
+            False,
+            True,
+        ]
+    finally:
+        outbox.close()
+
+
+@pytest.mark.parametrize("overlay_in_progress", [False, True])
+def test_camera_pause_hides_live_identity_before_capture_loop_can_react(
+    tmp_path: Path,
+    overlay_in_progress: bool,
+) -> None:
+    import threading
+    from collections.abc import Iterator
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+    )
+    bundle = parse_session_cache(
+        sample_bundle_payload(),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+    looking_up_display_name = threading.Event()
+    finish_lookup = threading.Event()
+    recognize_finished = False
+    errors: list[BaseException] = []
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical camera")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class ControlledRoster(tuple[CachedStudent, ...]):
+        def __iter__(self) -> Iterator[CachedStudent]:
+            nonlocal recognize_finished
+            if recognize_finished:
+                recognize_finished = False
+                looking_up_display_name.set()
+                assert finish_lookup.wait(3)
+            return super().__iter__()
+
+    class Recognizer:
+        def process(
+            self,
+            _frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            _captured_at: datetime,
+        ) -> TrackDecision:
+            nonlocal recognize_finished
+            recognize_finished = overlay_in_progress
+            return TrackDecision(
+                track_id="synthetic",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched", student_id=STUDENT_ID, confidence=0.99
+                ),
+                observation_count=3,
+            )
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "paused-preview.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        NoCamera(),
+        FakeApi(),
+        outbox,  # type: ignore[arg-type]
+        Recognizer(),
+        lambda: {},
+    )
+    service.cache.replace(replace(bundle, students=ControlledRoster(bundle.students)))
+    preview = service.preview
+    assert preview is not None
+    service._camera_open = True
+    preview.update_status(camera_open=True)
+    generation = service._camera_generation
+
+    def publish_detection() -> None:
+        try:
+            service._process_frame(object(), camera_generation=generation)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=publish_detection)
+    worker.start()
+    try:
+        if overlay_in_progress:
+            assert looking_up_display_name.wait(3)
+        else:
+            worker.join(3)
+            assert preview.status()["display_name"] == "Synthetic Student"
+        # The capture loop has not yet gotten back from its read to close
+        # the handle. The control response should still update the preview.
+        service._set_camera_enabled(False)
+        finish_lookup.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        assert errors == []
+        status = preview.status()
+        assert status["camera_open"] is False
+        assert status["recognition_state"] == "camera_disabled"
+        assert status["display_name"] is None
+        assert outbox.counts() == (int(not overlay_in_progress), 0)
+    finally:
+        finish_lookup.set()
+        worker.join(3)
+        outbox.close()
+
+
+@pytest.mark.parametrize(
+    "late_driver_result",
+    ["open", "read_success", "read_failure", "read_failure_resume"],
+)
+def test_obsolete_camera_driver_completion_cannot_publish_status_or_metrics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_driver_result: str,
+) -> None:
+    import threading
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(config, camera=replace(config.camera, reconnect_seconds=7.0))
+    operation_started = threading.Event()
+    release_operation = threading.Event()
+    next_read_started = threading.Event()
+    driver_settled = threading.Event()
+    release_cleanup = threading.Event()
+    wait_delays: list[float] = []
+    published_frames: list[object] = []
+    read_latencies: list[float] = []
+    errors: list[BaseException] = []
+
+    class FakeCamera:
+        opens = 0
+        reads = 0
+
+        def open(self) -> None:
+            self.opens += 1
+            if self.opens == 1 and late_driver_result == "open":
+                operation_started.set()
+                assert release_operation.wait(3)
+
+        def read(self) -> tuple[bool, object | None]:
+            self.reads += 1
+            if self.reads == 1 and late_driver_result != "open":
+                operation_started.set()
+                assert release_operation.wait(3)
+                if late_driver_result.startswith("read_failure"):
+                    return False, None
+                return True, "obsolete frame"
+            next_read_started.set()
+            driver_settled.set()
+            assert release_cleanup.wait(3)
+            return False, None
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class NeverRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("No live recognition")
+
+        def reset(self) -> None: ...
+
+    camera = FakeCamera()
+    outbox = EventOutbox(tmp_path / "obsolete-camera-driver.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        camera,
+        FakeApi(),
+        outbox,  # type: ignore[arg-type]
+        NeverRecognizer(),
+        lambda: {},
+    )
+    preview = service.preview
+    assert preview is not None
+    monkeypatch.setattr(service.camera_metrics, "record_frame", published_frames.append)
+    monkeypatch.setattr(
+        service.camera_metrics,
+        "record_read_latency",
+        read_latencies.append,
+    )
+
+    def observe_wait(timeout: float) -> bool:
+        wait_delays.append(timeout)
+        driver_settled.set()
+        release_cleanup.wait(3)
+        return service.stop_event.is_set()
+
+    monkeypatch.setattr(service.stop_event, "wait", observe_wait)
+
+    def capture() -> None:
+        try:
+            service._capture_loop()
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=capture)
+    worker.start()
+    try:
+        assert operation_started.wait(3)
+        service._set_camera_enabled(False)
+        if late_driver_result != "read_failure":
+            service._set_camera_enabled(True)
+        release_operation.set()
+
+        assert driver_settled.wait(3)
+        if late_driver_result == "read_failure":
+            assert preview.status()["recognition_state"] == "camera_disabled"
+            assert wait_delays == [0.25]
+        else:
+            assert next_read_started.is_set()
+            assert wait_delays == []
+            assert preview.status()["recognition_state"] == "starting"
+            if late_driver_result in {"open", "read_failure_resume"}:
+                assert camera.opens == 2  # Stale handle was closed, then reopened.
+        assert published_frames == []
+        assert read_latencies == []
+        assert outbox.counts() == (0, 0)
+        assert errors == []
+    finally:
+        service.stop()
+        release_operation.set()
+        release_cleanup.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        outbox.close()
+
+
+@pytest.mark.parametrize("stale_probe_fails", [False, True])
+def test_camera_pause_does_not_complete_calibration_from_an_old_frame(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_probe_fails: bool,
+) -> None:
+    import threading
+
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    bundle = parse_session_cache(
+        sample_bundle_payload(),
+        device_id=DEVICE_ID,
+        model_name=MODEL_NAME,
+        model_version=MODEL_VERSION,
+    )
+    old_probe_in_progress = threading.Event()
+    finish_old_probe = threading.Event()
+    errors: list[BaseException] = []
+
+    class NoCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical camera")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("Calibration must never run attendance inference")
+
+        def reset(self) -> None: ...
+
+    class CalibrationProbe:
+        def process(
+            self,
+            frame: object,
+            _gallery: tuple[GalleryEntry, ...],
+            _captured_at: datetime,
+        ) -> TrackDecision:
+            if frame == "old":
+                old_probe_in_progress.set()
+                assert finish_old_probe.wait(3)
+                if stale_probe_fails:
+                    raise ValueError("synthetic interrupted inference")
+            return TrackDecision(
+                track_id="synthetic-calibration",
+                state="accepted",
+                decision=RecognitionDecision(
+                    outcome="matched",
+                    student_id=STUDENT_ID,
+                    confidence=0.97,
+                    margin=0.2,
+                ),
+                observation_count=3,
+            )
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "calibration-interruption.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        NoCamera(),
+        FakeApi(),
+        outbox,  # type: ignore[arg-type]
+        NoRecognizer(),
+        lambda: {},
+    )
+    monkeypatch.setattr(service, "_create_calibration_recognizer", CalibrationProbe)
+    service.cache.replace(bundle)
+    preview = service.preview
+    assert preview is not None
+    service._process_frame("sync")
+    service._camera_open = True
+    preview.update_status(camera_open=True)
+    student_id = str(STUDENT_ID)
+    assert preview.request_calibration_sample("genuine", student_id) is None
+    preview.complete_calibration_sample(
+        top1_similarity=0.8,
+        top1_top2_margin=0.1,
+        expected_identity_match=True,
+    )
+    assert preview.request_calibration_sample("genuine", student_id) is None
+    old_generation = service._camera_generation
+
+    def run_old_probe() -> None:
+        try:
+            service._process_frame("old", camera_generation=old_generation)
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run_old_probe)
+    worker.start()
+    try:
+        assert old_probe_in_progress.wait(3)
+        service._set_camera_enabled(False)
+        paused = preview.status()["calibration"]
+        assert isinstance(paused, dict)
+        assert paused["sample_pending"] is False
+        assert paused["genuine"]["sample_count"] == 1
+        assert "Kamera" in paused["last_result"]["message"]
+
+        service._set_camera_enabled(True)
+        assert preview.request_calibration_sample("genuine", student_id) is None
+        finish_old_probe.set()
+        worker.join(3)
+        assert not worker.is_alive()
+        assert errors == []
+
+        resumed = preview.status()["calibration"]
+        assert isinstance(resumed, dict)
+        assert resumed["sample_pending"] is True
+        assert resumed["genuine"]["sample_count"] == 1
+        service._process_frame("new", camera_generation=service._camera_generation)
+        completed = preview.status()["calibration"]
+        assert isinstance(completed, dict)
+        assert completed["sample_pending"] is False
+        assert completed["genuine"]["sample_count"] == 2
+        assert outbox.counts() == (0, 0)
+    finally:
+        finish_old_probe.set()
+        worker.join(3)
+        outbox.close()
+
+
+def test_startup_keeps_camera_disabled_when_core_control_arrives_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    monkeypatch.setenv("PRESENSI_EDGE_API_TOKEN", "synthetic-token")
+    model = tmp_path / "fake-model.onnx"
+    model.touch()
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        models=replace(
+            config.models, yunet_path=model, sface_path=model, version=MODEL_VERSION
+        ),
+    )
+    control_applied = threading.Event()
+    capture_started = threading.Event()
+    errors: list[BaseException] = []
+
+    class NoCamera:
+        calls: list[str] = []
+
+        def open(self) -> None:
+            self.calls.append("open")
+            raise AssertionError("Disabled camera must never open")
+
+        def read(self) -> tuple[bool, object | None]:
+            self.calls.append("read")
+            raise AssertionError("Disabled camera must never read")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def fetch_runtime_configuration(self) -> dict[str, object]:
+            return {"revision": 0, "camera_enabled": False}
+
+        def report_runtime_configuration(self, **_kwargs: object) -> None: ...
+
+        def close(self) -> None: ...
+
+    class NoRecognizer:
+        def process(self, *_args: object, **_kwargs: object) -> TrackDecision:
+            raise AssertionError("Calibration has not started")
+
+        def reset(self) -> None: ...
+
+    camera = NoCamera()
+    outbox = EventOutbox(tmp_path / "startup-camera-paused.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        camera,
+        FakeApi(),
+        outbox,  # type: ignore[arg-type]
+        NoRecognizer(),
+        lambda: {},
+    )
+    preview = service.preview
+    assert preview is not None
+    real_capture = service._capture_loop
+
+    def apply_control_first() -> None:
+        service._sync_managed_configuration()
+        control_applied.set()
+        service.stop_event.wait()
+
+    def start_preview_after_control() -> None:
+        assert control_applied.wait(3)
+        assert preview.status()["recognition_state"] == "camera_disabled"
+
+    def capture() -> None:
+        capture_started.set()
+        real_capture()
+
+    def run() -> None:
+        try:
+            service.run()
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(service, "_sync_worker", apply_control_first)
+    monkeypatch.setattr(preview, "start", start_preview_after_control)
+    monkeypatch.setattr(service, "_capture_loop", capture)
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert capture_started.wait(3)
+        status = preview.status()
+        assert status["camera_open"] is False
+        assert status["recognition_state"] == "camera_disabled"
+        assert camera.calls == []
+        assert errors == []
+    finally:
+        service.stop()
+        worker.join(3)
+        assert not worker.is_alive()

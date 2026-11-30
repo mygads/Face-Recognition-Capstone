@@ -273,3 +273,107 @@ test('AI_EDGE admin can pause and reactivate the camera without removing the dev
   expect(setupCardLoads).toBe(initialSetupLoads)
   expect(cameraCommands).toEqual([false, true])
 })
+
+test('late runtime feedback from the old camera does not change current AI readiness', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const model = 'opencv-zoo-sface-2021dec'
+  const oldCamera = {
+    device_id: 'camera-old-fixture',
+    laboratory_id: 'lab-fixture',
+    laboratory_code: 'LAB-1',
+    laboratory_name: 'Lab QA',
+    name: 'Kamera sebelumnya',
+    device_type: 'edge_pc',
+    deployment_profile: 'AI_EDGE',
+    app_version: 'test',
+    model_version: model,
+    camera_status: 'online',
+    camera_enabled: true,
+    latency_summary: null,
+    health_status: 'online',
+    heartbeat_timeout_seconds: 60,
+    is_active: true,
+    last_seen_at: '2026-11-29T01:00:00Z',
+  }
+  const replacement = {
+    ...oldCamera,
+    device_id: 'camera-new-fixture',
+    name: 'Kamera pengganti',
+  }
+  const emptyPage = { items: [], pagination: { total: 0, limit: 100, offset: 0 } }
+  let currentCamera = oldCamera
+  let oldRequestSeen = false
+  let deliverOld!: () => void
+  const holdOld = new Promise<void>((resolve) => (deliverOld = resolve))
+  const writes: string[] = []
+  await page.route('**/api/v1/**', (route) => route.fulfill({ json: emptyPage }))
+  await page.route('**/api/v1/admin/system/ai-readiness', (route) =>
+    route.fulfill({
+      json: {
+        deployment_profile: 'AI_EDGE',
+        enrollment_models_ready: true,
+        enrollment_model_version: model,
+        central_ai_status: 'disabled',
+      },
+    }),
+  )
+  await page.route('**/api/v1/devices?**', (route) => {
+    if (route.request().method() !== 'GET') writes.push(route.request().method())
+    return route.fulfill({
+      json: { items: [currentCamera], pagination: { total: 1, limit: 10, offset: 0 } },
+    })
+  })
+  await page.route('**/api/v1/admin/settings/devices/*', async (route) => {
+    if (route.request().method() !== 'GET') writes.push(route.request().method())
+    const id = new URL(route.request().url()).pathname.split('/').pop()
+    const isOld = id === oldCamera.device_id
+    if (isOld) {
+      oldRequestSeen = true
+      await holdOld
+    }
+    await route.fulfill({
+      json: {
+        device_id: id,
+        deployment_profile: 'AI_EDGE',
+        camera_enabled: true,
+        revision: 1,
+        settings: {
+          min_top1_similarity: 0.4,
+          min_top1_top2_margin: 0.1,
+          calibration_reference: 'synthetic-lab-calibration',
+        },
+        applied_revision: isOld ? 0 : 1,
+        apply_status: isOld ? 'error' : 'applied',
+        error_code: isOld ? 'synthetic_fixture_error' : null,
+      },
+    })
+  })
+
+  try {
+    await loginAsAdmin(page)
+    await expect.poll(() => oldRequestSeen).toBe(true)
+    currentCamera = replacement
+    await page.getByLabel('Filter status perangkat').selectOption('online')
+    const setup = page.getByTestId('edge-setup-progress')
+    await expect(setup).toContainText('AI siap menerima sesi')
+    await expect(
+      page.locator('td[data-label="Perangkat"]').filter({ hasText: 'Kamera pengganti' }),
+    ).toBeVisible()
+    const late = page.waitForResponse('**/api/v1/admin/settings/devices/camera-old-fixture')
+    deliverOld()
+    await (await late).finished()
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    )
+    await expect(setup).toContainText('AI siap menerima sesi')
+    await expect(setup).not.toContainText('Konfigurasi AI gagal diterapkan')
+    expect(writes).toEqual([])
+  } finally {
+    deliverOld()
+  }
+})

@@ -112,6 +112,8 @@ class LocalCameraPreview:
             },
             "updated_at": None,
         }
+        self._observation_at: float | None = None
+        self._attendance_result_at: float | None = None
         self._sessions: dict[str, float] = {}
         self._last_kiosk_hint_at = 0.0
         self._last_kiosk_stream_at = 0.0
@@ -210,9 +212,9 @@ class LocalCameraPreview:
 
         Only loopback callers reach this (enforced in the HTTP handler).
         Never include display names, embeddings, or calibration data here.
-        Faces carry normalized box + landmarks + quality flags only, so the
-        kiosk can draw the same skeleton overlay as the operator preview.
-        Up to 5 faces; empty when the observation is stale.
+        Faces carry coarse normalized boxes and role/quality booleans only.
+        Up to 5 faces; empty when the observation is stale. The kiosk can
+        show a generic pending state; confirmed records come from Core.
 
         ``device_id`` identifies THIS agent so the kiosk screen can verify it
         is paired to the right camera (operational identifier, not personal
@@ -223,13 +225,22 @@ class LocalCameraPreview:
             observation = status.get("camera_observation")
             fresh = self._observation_fresh_locked()
             frame_fresh = self._fresh_jpeg_locked() is not None
+            attendance_at = self._attendance_result_at
         face_count = (
             observation.get("face_count") if isinstance(observation, dict) else 0
         )
-        if type(face_count) is not int:
+        if type(face_count) is not int or not fresh:
             face_count = 0
-        face_present = face_count > 0 and fresh
+        face_present = face_count > 0
         attendance = status.get("attendance_result")
+        pending = (
+            status.get("session_active") is True
+            and status.get("camera_open") is True
+            and isinstance(attendance, dict)
+            and attendance.get("decision") == "pending"
+            and attendance_at is not None
+            and time.monotonic() - attendance_at < 5.0
+        )
         state = status.get("recognition_state")
         faces: list[dict[str, object]] = []
         if fresh and isinstance(observation, dict):
@@ -238,26 +249,17 @@ class LocalCameraPreview:
                 for entry in raw_faces[:5]:
                     if not isinstance(entry, dict):
                         continue
-                    landmarks = entry.get("landmarks")
                     faces.append(
                         {
                             "x": entry.get("x", 0.0),
                             "y": entry.get("y", 0.0),
                             "width": entry.get("width", 0.0),
                             "height": entry.get("height", 0.0),
-                            "landmarks": landmarks
-                            if isinstance(landmarks, list)
-                            else [],
                             "acceptable": entry.get("acceptable") is True,
                             "role": entry.get("role")
                             if entry.get("role")
                             in {"primary", "background", "ambiguous"}
                             else None,
-                            "is_primary": entry.get("is_primary") is True,
-                            "quality_score": entry.get("quality_score"),
-                            "reason_codes": entry.get("reason_codes")
-                            if isinstance(entry.get("reason_codes"), list)
-                            else [],
                         }
                     )
         local_device_id = self.config.device_id
@@ -272,68 +274,58 @@ class LocalCameraPreview:
                 if isinstance(status.get("recognition_reason_code"), str)
                 else None
             ),
+            "observation_fresh": fresh,
             "face_present": face_present,
             "face_count": face_count,
             "faces": faces,
-            "attendance_result": attendance if isinstance(attendance, str) else None,
+            "attendance_result": "pending" if pending else None,
             "updated_at": status.get("updated_at"),
         }
 
     def _observation_fresh_locked(self) -> bool:
-        updated_at = self._status.get("updated_at")
-        if not isinstance(updated_at, (int, float)):
-            return False
-        return time.time() - updated_at < 3.0
+        observed_at = self._observation_at
+        return observed_at is not None and time.monotonic() - observed_at < 3.0
 
     def update_calibration_students(
         self,
         students: tuple[tuple[UUID, str], ...],
         *,
         gallery_identity_count: int,
+        templates_changed: bool = False,
     ) -> None:
         with self._lock:
-            gallery_changed = (
-                gallery_identity_count != self._calibration_gallery_identity_count
+            updated_students = tuple(
+                (str(student_id), name) for student_id, name in students
             )
+            gallery_changed = (
+                templates_changed
+                or gallery_identity_count != self._calibration_gallery_identity_count
+                or {student_id for student_id, _ in updated_students}
+                != {student_id for student_id, _ in self._calibration_students}
+            )
+            self._calibration_students = updated_students
+            self._calibration_gallery_identity_count = gallery_identity_count
+            if not gallery_changed:
+                return
+            request_pending = self._calibration_request is not None
             samples_exist = any(
                 aggregate.sample_count > 0
                 for aggregate in self._calibration_samples.values()
             )
-            self._calibration_students = tuple(
-                (str(student_id), name) for student_id, name in students
-            )
-            self._calibration_gallery_identity_count = gallery_identity_count
-            if gallery_changed and self._calibration_request is not None:
-                self._calibration_request = None
-                self._calibration_last_result = {
-                    "phase": "calibration",
-                    "result": "cancelled",
-                    "message": (
-                        "Roster template berubah; mulai ulang pengambilan sampel."
-                    ),
-                }
-            elif gallery_changed and samples_exist:
-                self._calibration_samples = {
-                    "genuine": _CalibrationAggregate(),
-                    "impostor": _CalibrationAggregate(),
-                }
-                self._calibration_last_result = {
-                    "phase": "calibration",
-                    "result": "reset",
-                    "message": (
-                        "Jumlah identitas bertemplate berubah; ringkasan direset "
-                        "agar perbandingan tetap konsisten."
-                    ),
-                }
-            if self._calibration_request is not None and self._calibration_request[
-                "student_id"
-            ] not in {student_id for student_id, _name in self._calibration_students}:
-                self._calibration_request = None
-                self._calibration_last_result = {
-                    "phase": "genuine",
-                    "result": "cancelled",
-                    "message": "Siswa tidak lagi ada pada roster sesi aktif.",
-                }
+            if not (request_pending or samples_exist):
+                return
+            # Scores and margins are comparable only within the same gallery.
+            # Cancel the in-flight sample and discard BOTH aggregates together.
+            self._calibration_request = None
+            self._calibration_samples = {
+                "genuine": _CalibrationAggregate(),
+                "impostor": _CalibrationAggregate(),
+            }
+            self._calibration_last_result = {
+                "phase": "calibration",
+                "result": "cancelled" if request_pending else "reset",
+                "message": "Acuan wajah berubah; mulai ulang pengambilan sampel.",
+            }
 
     def clear_calibration_session(self) -> None:
         """Discard in-memory diagnostics when the active session is lost or changes."""
@@ -455,6 +447,7 @@ class LocalCameraPreview:
             "session_unavailable",
             "invalid_score",
             "calibration_error",
+            "camera_interrupted",
         }
         reason = reason_code if reason_code in safe_reasons else "try_again"
         with self._lock:
@@ -539,6 +532,9 @@ class LocalCameraPreview:
             "session_unavailable": "Sesi praktikum sudah tidak aktif.",
             "invalid_score": "Sampel tidak menghasilkan skor yang valid.",
             "calibration_error": "Uji diagnostik gagal; coba lagi.",
+            "camera_interrupted": (
+                "Kamera terputus atau dijeda. Ambil sampel baru setelah kamera aktif."
+            ),
         }
         return messages.get(reason, "Sampel tidak siap; atur posisi lalu coba lagi.")
 
@@ -1034,8 +1030,19 @@ class LocalCameraPreview:
             return None
         return self._jpeg_frame
 
+    def _can_publish_frame_locked(self, frame_at: float) -> bool:
+        return (
+            frame_at > self._frames_invalid_before
+            and time.monotonic() - frame_at < _PREVIEW_FRAME_MAX_AGE_SECONDS
+        )
+
     def update_frame(self, frame: object, *, captured_at: float | None = None) -> bool:
         frame_at = time.monotonic() if captured_at is None else captured_at
+        # Skip expensive resize/encode when this frame cannot be served anyway.
+        # Recheck after the encode: a clear or a timeout can occur meanwhile.
+        with self._lock:
+            if not self._can_publish_frame_locked(frame_at):
+                return False
         try:
             import cv2
 
@@ -1062,10 +1069,7 @@ class LocalCameraPreview:
         with self._frame_condition:
             # A slow encoder or a concurrent camera pause/disconnect must not
             # republish an old frame as the first image of a new camera cycle.
-            if (
-                frame_at <= self._frames_invalid_before
-                or time.monotonic() - frame_at >= _PREVIEW_FRAME_MAX_AGE_SECONDS
-            ):
+            if not self._can_publish_frame_locked(frame_at):
                 return False
             self._jpeg_frame = jpeg
             self._last_frame_at = frame_at
@@ -1078,6 +1082,7 @@ class LocalCameraPreview:
             self._jpeg_frame = None
             self._last_frame_at = 0.0
             self._frames_invalid_before = time.monotonic()
+            self._observation_at = None
             self._status["camera_observation"] = {
                 "state": "unavailable",
                 "message": "Frame kamera terputus.",
@@ -1092,6 +1097,10 @@ class LocalCameraPreview:
     def update_status(self, **values: object) -> None:
         with self._lock:
             self._status.update(values)
+            if values.get("camera_open") is False:
+                # Cancel the pending probe atomically with closing acceptance
+                # of new requests. Finished diagnostic aggregates stay intact.
+                self.fail_calibration_sample("camera_interrupted")
             self._status["updated_at"] = time.time()
 
     def update_diagnostic_candidate(
@@ -1221,6 +1230,7 @@ class LocalCameraPreview:
         }
         with self._lock:
             self._status["camera_observation"] = observation
+            self._observation_at = time.monotonic()
             self._status["updated_at"] = time.time()
 
     def update_camera_metrics(self, payload: dict[str, object]) -> None:
@@ -1278,7 +1288,11 @@ class LocalCameraPreview:
             result = None
         elif decision == "pending":
             result = {"decision": decision, "attendance_status": None}
-        elif decision in {"already_recorded", "delivery_failed"}:
+        elif decision in {
+            "already_recorded",
+            "confirmation_unavailable",
+            "delivery_failed",
+        }:
             result = {"decision": decision, "attendance_status": None}
             if isinstance(display_name, str):
                 safe_name = "".join(char for char in display_name if char.isprintable())
@@ -1312,6 +1326,9 @@ class LocalCameraPreview:
             result["updated_at"] = time.time()
         with self._lock:
             self._status["attendance_result"] = result
+            self._attendance_result_at = (
+                time.monotonic() if result is not None else None
+            )
             self._status["updated_at"] = time.time()
 
     def stop(self) -> None:
@@ -1324,6 +1341,8 @@ class LocalCameraPreview:
             self._thread = None
         with self._lock:
             self._sessions.clear()
+            self._observation_at = None
+            self._attendance_result_at = None
             self._jpeg_frame = None
             self._last_frame_at = 0.0
             self._frames_invalid_before = time.monotonic()

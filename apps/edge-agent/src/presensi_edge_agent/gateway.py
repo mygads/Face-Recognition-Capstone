@@ -635,11 +635,12 @@ class StbGatewayService:
                     try:
                         self.api.submit_recognition_event(queued_event.payload)
                     except ApiCallError as exc:
-                        if exc.retryable:
+                        if exc.retry_outbox(queued_event.last_error_status):
                             self.outbox.retry(
                                 queued_event.event_id,
                                 max_delay_seconds=self.config.runtime.max_retry_seconds,
                                 status_code=exc.status_code,
+                                retry_after_seconds=exc.retry_after_seconds,
                             )
                             log_event(
                                 logger,
@@ -647,6 +648,7 @@ class StbGatewayService:
                                 "recognition_event_delivery_retry",
                                 status_code=exc.status_code,
                                 attempt=queued_event.attempts + 1,
+                                acknowledgement_uncertain=exc.acknowledgement_uncertain,
                             )
                             break
                         self.outbox.dead_letter(
@@ -657,6 +659,7 @@ class StbGatewayService:
                             logging.ERROR,
                             "recognition_event_dead_lettered",
                             status_code=exc.status_code,
+                            acknowledgement_uncertain=exc.acknowledgement_uncertain,
                         )
                     else:
                         self.outbox.acknowledge(queued_event.event_id)

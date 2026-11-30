@@ -87,6 +87,25 @@ def _recognition_outcome(value: str) -> RecognitionOutcome:
     return cast(RecognitionOutcome, value)
 
 
+def _recognition_activity_status(
+    event: RecognitionEvent, linked_status: str | None
+) -> AttendanceStatus | None:
+    if linked_status is not None:
+        return _attendance_status(linked_status)
+    # A manual correction detaches the live record but does not rewrite the
+    # original decision. The correction appears as its own attendance activity.
+    decision = event.quality_metadata.get("attendance_decision")
+    if (
+        event.outcome == "matched"
+        and isinstance(decision, dict)
+        and decision.get("decision") == "attendance_recorded"
+    ):
+        status = decision.get("status")
+        if status in ("present", "late"):
+            return cast(AttendanceStatus, status)
+    return None
+
+
 def _decision_reason(event: RecognitionEvent) -> AttendanceDecisionReason | None:
     decision = event.quality_metadata.get("attendance_decision")
     if not isinstance(decision, dict):
@@ -177,10 +196,8 @@ def _build_snapshot(
             kind="recognition",
             student_name=student_name,
             recognition_outcome=_recognition_outcome(recognition.outcome),
-            attendance_status=(
-                _attendance_status(attendance_status)
-                if attendance_status is not None
-                else None
+            attendance_status=_recognition_activity_status(
+                recognition, attendance_status
             ),
             decision_reason=_decision_reason(recognition),
         )
@@ -383,10 +400,11 @@ async def stream_session_updates(
                 await websocket.close(code=4404, reason="Session not found")
                 return
             snapshot = _build_snapshot(db, attendance_session, schedule)
-            await websocket.send_json(
-                {"type": "snapshot", "data": snapshot.model_dump(mode="json")}
-            )
+            message = {"type": "snapshot", "data": snapshot.model_dump(mode="json")}
+            # Release the connection (and persist any auto-close) before
+            # waiting for a slow client to accept the serialized snapshot.
             _commit_if_dirty(db)
+            await websocket.send_json(message)
             try:
                 await asyncio.wait_for(
                     websocket.receive_text(), timeout=_poll_interval_seconds()

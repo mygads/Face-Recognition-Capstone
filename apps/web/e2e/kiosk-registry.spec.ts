@@ -2,6 +2,9 @@ import { randomInt } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
 import { stubNoActiveBrowserSession } from './session-fixture'
 
+// Credential-like values should not be persisted in browser artifacts.
+test.use({ trace: 'off', screenshot: 'off', video: 'off' })
+
 const kioskFixture = {
   device_id: 'device-kiosk-fixture',
   laboratory_id: 'lab-kiosk-fixture',
@@ -82,7 +85,7 @@ test('laboratory PIN stays masked, normalizes the visible draft, and cannot subm
   let wroteExpectedDigits = false
   await openRegistry(page, async () => {
     await page.route('**/api/v1/laboratories?**', (route) =>
-      route.fulfill({ json: { ...emptyPage, items: [lab] } }),
+      route.fulfill({ json: { items: [lab], pagination: { total: 1, limit: 100, offset: 0 } } }),
     )
     await page.route('**/api/v1/laboratories/*/display-pin', (route) => {
       writeCount += 1
@@ -125,4 +128,134 @@ test('laboratory PIN stays masked, normalizes the visible draft, and cannot subm
   ).toBeVisible()
   expect(writeCount).toBe(1)
   expect(wroteExpectedDigits).toBe(true)
+})
+
+test('kiosk registry exposes second-page screen, lab action and device on a narrow display', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const first = Array.from({ length: 100 }, (_, index) => index)
+  const lastDevice = {
+    device_id: 'device-101',
+    laboratory_id: 'lab-101',
+    laboratory_name: 'Lab terakhir',
+    name: 'Perangkat terakhir',
+  }
+  const kiosk = {
+    id: 'kiosk-101',
+    device_id: 'device-101',
+    laboratory_id: 'lab-101',
+    display_name: 'Layar terakhir',
+    camera_label: null,
+    token_ttl_hours: null,
+    has_pin: false,
+    is_active: true,
+    last_seen_at: null,
+  }
+  const lab = { id: 'lab-101', name: 'Lab terakhir', code: 'L-101', has_display_pin: false }
+  const reads = { kiosks: [] as number[], devices: [] as number[], labs: [] as number[] }
+  await openRegistry(page, async () => {
+    const paged = async (
+      pattern: string,
+      offsets: number[],
+      items: object[],
+      later: object,
+    ): Promise<void> => {
+      await page.route(pattern, (route) => {
+        const offset = Number(new URL(route.request().url()).searchParams.get('offset'))
+        offsets.push(offset)
+        return route.fulfill({
+          json: {
+            items: offset === 0 ? items : [later],
+            pagination: { total: 101, limit: 100, offset },
+          },
+        })
+      })
+    }
+    await paged(
+      '**/api/v1/kiosks?**',
+      reads.kiosks,
+      first.map((n) => ({ ...kiosk, id: `kiosk-a${n}`, display_name: `Layar ${n}` })),
+      kiosk,
+    )
+    await paged(
+      '**/api/v1/devices?**',
+      reads.devices,
+      first.map((n) => ({ ...lastDevice, device_id: `device-a${n}`, name: `Perangkat ${n}` })),
+      lastDevice,
+    )
+    await paged(
+      '**/api/v1/laboratories?**',
+      reads.labs,
+      first.map((n) => ({ ...lab, id: `lab-a${n}`, name: `Lab ${n}`, code: `L-${n}` })),
+      lab,
+    )
+  })
+
+  const finalRow = page.getByTestId('kiosk-row').filter({ hasText: 'Layar terakhir' })
+  await expect(finalRow).toContainText('Perangkat terakhir')
+  await expect(finalRow).toContainText('Lab terakhir')
+  await page.getByTestId('edit-public-pin-lab-101').press('Enter')
+  const pin = page.getByTestId('laboratory-display-pin-dialog')
+  await expect(pin).toBeVisible()
+  await expect(page.getByTestId('laboratory-display-pin-input')).toHaveAttribute('type', 'password')
+  await page.keyboard.press('Escape')
+  await expect(pin).toHaveCount(0)
+  await page.getByTestId('open-kiosk-registration').press('Enter')
+  await page.getByTestId('kiosk-device').selectOption('device-101')
+  await expect(page.getByTestId('selected-kiosk-lab')).toHaveText('Lab terakhir')
+  expect(reads).toEqual({ kiosks: [0, 100], devices: [0, 100], labs: [0, 100] })
+})
+
+test.describe('synthetic once-only PIN receipt', () => {
+  test('keeps keyboard access to the receipt and restores the row afterward', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const kiosk = {
+      id: 'kiosk-qa-credential',
+      device_id: kioskFixture.device_id,
+      laboratory_id: kioskFixture.laboratory_id,
+      display_name: 'Layar PIN Sintetis',
+      camera_label: null,
+      token_ttl_hours: null,
+      has_pin: false,
+      is_active: true,
+      last_seen_at: null,
+    }
+    const dummy = String(randomInt(100000, 1000000))
+    let issueCalls = 0
+    await openRegistry(page, async () => {
+      await page.route('**/api/v1/kiosks?**', (route) =>
+        route.fulfill({
+          json: {
+            items: [{ ...kiosk, has_pin: issueCalls > 0 }],
+            pagination: { total: 1, limit: 100, offset: 0 },
+          },
+        }),
+      )
+      await page.route(`**/api/v1/kiosks/${kiosk.id}/pin`, (route) => {
+        expect(route.request().method()).toBe('POST')
+        issueCalls += 1
+        return route.fulfill({ json: { id: kiosk.id, temporary_pin: dummy } })
+      })
+    })
+
+    const trigger = page.getByTestId(`kiosk-pin-action-${kiosk.id}`)
+    await trigger.press('Enter')
+    const receipt = page.getByTestId('kiosk-pin-once')
+    const heading = receipt.getByRole('heading', { name: 'PIN sementara siap ditampilkan' })
+    await expect(heading).toBeFocused()
+    expect(
+      await receipt.evaluate(
+        (element) => element.closest('[aria-live], [role="status"], [role="alert"]') === null,
+      ),
+    ).toBe(true)
+    await expect(trigger).toBeEnabled()
+    const dismiss = receipt.getByTestId('dismiss-kiosk-pin')
+    await page.keyboard.press('Tab')
+    await expect(dismiss).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(receipt).toHaveCount(0)
+    await expect(trigger).toBeFocused()
+    expect(issueCalls).toBe(1)
+  })
 })

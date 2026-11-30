@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 import sys
+import tempfile
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,33 +54,44 @@ def sha256_file(path: Path) -> str:
 def provision_asset(asset: ModelAsset, directory: Path) -> Path:
     destination = directory / asset.filename
     directory.mkdir(parents=True, exist_ok=True)
-    if destination.is_file() and sha256_file(destination) == asset.sha256:
+    if (
+        destination.is_file()
+        and destination.stat().st_size == asset.size_bytes
+        and sha256_file(destination) == asset.sha256
+    ):
         print(f"Verified existing {destination}")
         return destination
 
-    partial = destination.with_name(destination.name + ".partial")
     digest = hashlib.sha256()
     size = 0
     request = urllib.request.Request(
         asset.url,
         headers={"User-Agent": "presensi-face-recognition-model-provisioner/1.0"},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=120) as response:
-            with partial.open("wb") as output:
-                while block := response.read(1024 * 1024):
-                    output.write(block)
-                    digest.update(block)
-                    size += len(block)
-        if size != asset.size_bytes or digest.hexdigest() != asset.sha256:
-            raise ValueError(
-                f"Checksum/size mismatch for {asset.filename}; "
-                "the partial file will be removed."
-            )
+    # Use a private staging directory per invocation. Another retry cannot
+    # accidentally keep writing the inode that this invocation has published.
+    with tempfile.TemporaryDirectory(
+        dir=directory, prefix=f".{asset.filename}.staged-"
+    ) as staged:
+        partial = Path(staged) / "download"
+        with (
+            urllib.request.urlopen(request, timeout=120) as response,
+            partial.open("xb") as output,
+        ):
+            while block := response.read(1024 * 1024):
+                size += len(block)
+                if size > asset.size_bytes:
+                    break
+                output.write(block)
+                digest.update(block)
+            if size != asset.size_bytes or digest.hexdigest() != asset.sha256:
+                raise ValueError(
+                    f"Checksum/size mismatch for {asset.filename}; "
+                    "the partial file will be removed."
+                )
+            output.flush()
+            os.fsync(output.fileno())
         os.replace(partial, destination)
-    except Exception:
-        partial.unlink(missing_ok=True)
-        raise
 
     print(f"Downloaded and verified {destination} ({size:,} bytes)")
     print(f"SHA-256: {asset.sha256}")

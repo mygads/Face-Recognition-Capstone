@@ -9,6 +9,7 @@ const expectedSize = 3_758_596
 const expectedSha256 = '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff'
 const scriptDirectory = dirname(fileURLToPath(import.meta.url))
 const targetPath = resolve(scriptDirectory, '../public/models/face_landmarker.task')
+const allowMissingDevModel = process.argv.includes('--allow-missing') && !process.env.CI
 
 function isExpectedModel(bytes) {
   return (
@@ -17,23 +18,32 @@ function isExpectedModel(bytes) {
   )
 }
 
+let existing
 try {
-  const existing = await readFile(targetPath)
-  if (isExpectedModel(existing)) {
-    console.log('Face Landmarker model sudah tersedia secara lokal.')
-    process.exit(0)
-  }
-} catch {
-  // Unduh model pada pemakaian pertama; build tetap memakai aset lokal setelahnya.
+  existing = await readFile(targetPath)
+} catch (error) {
+  // Only absence is an acceptable dev fallback, not unreadable/corrupt assets.
+  if (error.code !== 'ENOENT') throw error
+}
+if (existing && isExpectedModel(existing)) {
+  console.log('Face Landmarker model sudah tersedia secara lokal.')
+  process.exit(0)
 }
 
 console.log('Mengunduh model Face Landmarker 478 titik dari Google AI Edge…')
-const response = await fetch(modelUrl, { signal: AbortSignal.timeout(90_000) })
-if (!response.ok) {
-  throw new Error('Model Face Landmarker tidak dapat diunduh (HTTP ' + response.status + ').')
+let model
+try {
+  const downloadTimeoutMs = allowMissingDevModel && existing === undefined ? 10_000 : 90_000
+  const response = await fetch(modelUrl, { signal: AbortSignal.timeout(downloadTimeoutMs) })
+  if (!response.ok) {
+    throw new Error('Model Face Landmarker tidak dapat diunduh (HTTP ' + response.status + ').')
+  }
+  model = Buffer.from(await response.arrayBuffer())
+} catch (error) {
+  if (!allowMissingDevModel || existing !== undefined) throw error
+  console.warn('Model Face Landmarker belum tersedia; Vite berjalan tanpa overlay mesh wajah.')
+  process.exit(0)
 }
-
-const model = Buffer.from(await response.arrayBuffer())
 if (!isExpectedModel(model)) {
   throw new Error('Ukuran atau checksum model Face Landmarker tidak sesuai.')
 }

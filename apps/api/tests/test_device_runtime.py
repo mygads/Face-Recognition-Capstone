@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import secrets
 from collections.abc import Generator
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from time import sleep as _sleep
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -17,9 +18,12 @@ import pytest
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateSchema, DropSchema
 
+from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.device_credentials import hash_device_credential
 from presensi_api.api.security.request_rate_limit import SlidingWindowRateLimiter
+from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
 from presensi_api.biometric_crypto import FaceTemplateKeyring
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
@@ -41,6 +45,7 @@ from presensi_api.db.session import get_db_session
 from presensi_api.device_health import device_health_status
 from presensi_api.main import app
 from presensi_api.retention import apply_recognition_event_retention
+from presensi_api.session_lifecycle import as_utc
 
 DEVICE_ID = UUID("91d79367-8f2a-479e-8ae2-b820f7a0e6f8")
 OTHER_DEVICE_ID = UUID("b9773dfd-653e-457c-a9ce-55a818663aed")
@@ -55,17 +60,29 @@ MODEL_VERSION = "synthetic-v1"
 @pytest.fixture
 def runtime_database(
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> Generator[tuple[sessionmaker[Session], dict[str, Any]], None, None]:
     monkeypatch.setenv(
         "PRESENSI_FACE_TEMPLATE_KEYS",
         json.dumps({"test-v1": base64.b64encode(b"d" * 32).decode("ascii")}),
     )
     monkeypatch.setenv("PRESENSI_FACE_TEMPLATE_ACTIVE_KEY_ID", "test-v1")
-    engine = create_engine(
-        "sqlite://",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
-    )
+    namespace_engine = None
+    schema = f"device_runtime_{uuid4().hex}"
+    if getattr(request, "param", None) == "postgresql":
+        url = os.getenv("PRESENSI_TEST_ENROLLMENT_POSTGRES_URL")
+        if not url:
+            pytest.skip("Disposable PostgreSQL test URL was not configured")
+        namespace_engine = create_engine(url)
+        with namespace_engine.begin() as conn:
+            conn.execute(CreateSchema(schema))
+        engine = create_engine(url, connect_args={"options": f"-csearch_path={schema}"})
+    else:
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -129,20 +146,25 @@ def runtime_database(
         grace_period_minutes=15,
     )
     with factory.begin() as session:
-        session.add_all([teacher, school_class, laboratory, student, device, schedule])
+        session.add_all([teacher, school_class, laboratory, student])
+        session.flush()
+        session.add_all([device, schedule])
         session.flush()
         session.add_all(
             [
                 ClassStudent(class_id=school_class.id, student_id=student.id),
                 attendance_session,
-                SessionStudent(
-                    session_id=SESSION_ID,
-                    student_id=STUDENT_ID,
-                    student_number_snapshot=student.student_number,
-                    full_name_snapshot=student.full_name,
-                    snapshot_taken_at=opened_at,
-                ),
             ]
+        )
+        session.flush()
+        session.add(
+            SessionStudent(
+                session_id=SESSION_ID,
+                student_id=STUDENT_ID,
+                student_number_snapshot=student.student_number,
+                full_name_snapshot=student.full_name,
+                snapshot_taken_at=opened_at,
+            )
         )
         session.flush()
         keyring = FaceTemplateKeyring.from_environment()
@@ -173,6 +195,10 @@ def runtime_database(
     finally:
         app.dependency_overrides.clear()
         engine.dispose()
+        if namespace_engine is not None:
+            with namespace_engine.begin() as conn:
+                conn.execute(DropSchema(schema, cascade=True))
+            namespace_engine.dispose()
 
 
 def _headers(device_id: UUID = DEVICE_ID, token: str = TOKEN) -> dict[str, str]:
@@ -740,6 +766,62 @@ def test_credential_renewal_with_previous_token_is_coded_unauthorized(
     )
 
 
+def test_backlogged_event_does_not_refresh_device_heartbeat(
+    runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from presensi_api.device_health import device_health_filter, device_health_status
+
+    monkeypatch.setenv("PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS", "60")
+    factory, _time_data = runtime_database
+    stale = datetime.now(UTC) - timedelta(minutes=5)
+    with factory.begin() as session:
+        device = session.get(Device, DEVICE_ID)
+        assert device is not None
+        device.last_seen_at = stale
+        device.camera_status = "online"
+
+    def assert_health(expected: Literal["online", "offline"]) -> None:
+        with factory() as session:
+            device = session.get(Device, DEVICE_ID)
+            assert device is not None
+            now = datetime.now(UTC)
+            assert device_health_status(device, now=now) == expected
+            result = session.scalar(
+                select(Device.id).where(
+                    Device.id == DEVICE_ID, device_health_filter(expected, now=now)
+                )
+            )
+            assert result == DEVICE_ID
+
+    assert_health("offline")
+    event = _request(
+        "POST",
+        f"/api/v1/devices/{DEVICE_ID}/recognition-events",
+        json_body={
+            "event_id": str(uuid4()),
+            "device_id": str(DEVICE_ID),
+            "session_id": str(SESSION_ID),
+            "outcome": "no_match",
+            "student_id": None,
+            "occurred_at": stale.isoformat(),
+            "model_name": MODEL_NAME,
+            "model_version": MODEL_VERSION,
+        },
+    )
+    assert event.status_code == 200, event.text
+    assert event.json()["decision"] == "no_attendance"
+    assert_health("offline")
+
+    heartbeat = _request(
+        "POST",
+        f"/api/v1/devices/{DEVICE_ID}/device-heartbeat",
+        json_body={"camera_status": "online"},
+    )
+    assert heartbeat.status_code == 200, heartbeat.text
+    assert_health("online")
+
+
 def test_device_heartbeat_persists_edge_queue_backlog(
     runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
 ) -> None:
@@ -846,3 +928,162 @@ def test_device_health_stays_online_without_queue_reports(
         assert device is not None
         assert device.pending_events is None
         assert device_health_status(device) == "online"
+
+
+@pytest.mark.parametrize("runtime_database", ["sqlite", "postgresql"], indirect=True)
+def test_adjacent_preview_windows_do_not_duplicate_stored_templates(
+    runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
+) -> None:
+    factory, _ = runtime_database
+    now = datetime.now(ZoneInfo("Asia/Jakarta"))
+    timezone_name = "Asia/Jakarta"
+    # Set a fixture with enough room on either side of local midnight.
+    if not time(0, 10) <= now.time() <= time(23, 25):
+        now = now.astimezone(UTC)
+        timezone_name = "UTC"
+    local_date = now.date()
+    next_start = (now + timedelta(minutes=5)).time()
+    with factory.begin() as session:
+        schedule = session.scalars(select(PracticumSchedule)).one()
+        schedule.weekday = local_date.weekday()
+        schedule.start_time = (now - timedelta(minutes=5)).time()
+        schedule.end_time = next_start
+        schedule.timezone_name = timezone_name
+        schedule.effective_from = local_date
+        attendance = session.get(AttendanceSession, SESSION_ID)
+        assert attendance is not None
+        attendance.status = "closed"
+        attendance.closed_at = datetime.now(UTC)
+        other_class = SchoolClass(
+            code="X-FOLLOWING",
+            name="Following Class",
+            grade=10,
+            academic_year="2027-2028",
+        )
+        session.add(other_class)
+        session.flush()
+        session.add_all(
+            [
+                ClassStudent(class_id=other_class.id, student_id=STUDENT_ID),
+                PracticumSchedule(
+                    class_id=other_class.id,
+                    laboratory_id=schedule.laboratory_id,
+                    teacher_user_id=schedule.teacher_user_id,
+                    subject="Following Practicum",
+                    weekday=local_date.weekday(),
+                    start_time=next_start,
+                    end_time=(now + timedelta(minutes=30)).time(),
+                    timezone_name=timezone_name,
+                    effective_from=local_date,
+                ),
+            ]
+        )
+
+    # Both adjacent schedules are within the same lab's 15-minute preview
+    # window. Preserve both classes but send each stored capture only once.
+    response = _request(
+        "GET",
+        f"/api/v1/devices/{DEVICE_ID}/preview-gallery"
+        f"?model_name={MODEL_NAME}&model_version={MODEL_VERSION}",
+    )
+    assert response.status_code == 200, response.text
+    roster = response.json()["roster"]
+    assert len(roster) == 1
+    student = roster[0]
+    assert student["student_id"] == str(STUDENT_ID)
+    assert student["class_names"] == ["Following Class", "Runtime Class"]
+    templates = student["templates"]
+    assert len(templates) == 2
+    assert {tuple(template["values"]) for template in templates} == {
+        (1.0, 0.0, 0.0),
+        (0.0, 1.0, 0.0),
+    }
+
+
+@pytest.mark.parametrize("runtime_database", ["sqlite", "postgresql"], indirect=True)
+def test_edge_retry_after_closed_correction_returns_full_current_record(
+    runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
+) -> None:
+    factory, _ = runtime_database
+    now = datetime.now(UTC).replace(microsecond=0)
+    with factory.begin() as db:
+        schedule = db.scalars(select(PracticumSchedule)).one()
+        schedule.timezone_name = (
+            "UTC" if time(0, 5) <= now.time() <= time(23, 50) else "Asia/Jakarta"
+        )
+        teacher_id = schedule.teacher_user_id
+        running = db.get(AttendanceSession, SESSION_ID)
+        assert running is not None
+        running.opened_at = now - timedelta(minutes=2)
+
+    captured = now - timedelta(minutes=1)
+    corrected_arrival = captured + timedelta(seconds=10)
+    event = {
+        "event_id": str(uuid4()),
+        "device_id": str(DEVICE_ID),
+        "session_id": str(SESSION_ID),
+        "student_id": str(STUDENT_ID),
+        "outcome": "matched",
+        "similarity": 0.93,
+        "occurred_at": captured.astimezone(ZoneInfo("Asia/Jakarta")).isoformat(),
+        "model_name": MODEL_NAME,
+        "model_version": MODEL_VERSION,
+    }
+    edge_endpoint = f"/api/v1/devices/{DEVICE_ID}/recognition-events"
+    first = _request("POST", edge_endpoint, json_body=event)
+    assert first.status_code == 200, first.text
+    initial = first.json()
+    assert initial["decision"] == "attendance_recorded"
+    assert initial["replayed"] is False
+
+    app.dependency_overrides[get_current_user] = lambda: AuthenticatedUser(
+        id=teacher_id,
+        full_name="Synthetic Teacher",
+        email="teacher@example.test",
+        roles=frozenset({RoleCode.TEACHER}),
+        extra_permissions=frozenset({Permission.ATTENDANCE_CORRECT_CLOSED}),
+    )
+
+    async def close_and_correct() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            closed = await client.post(f"/api/v1/sessions/{SESSION_ID}/close")
+            assert closed.status_code == 200, closed.text
+            return await client.post(
+                f"/api/v1/attendance/sessions/{SESSION_ID}/manual-marks",
+                json={
+                    "student_id": str(STUDENT_ID),
+                    "status": "present",
+                    "occurred_at": corrected_arrival.isoformat(),
+                    "note": "Diubah berdasarkan catatan guru ketika kamera bermasalah.",
+                },
+            )
+
+    manual = asyncio.run(close_and_correct())
+    assert manual.status_code == 201, manual.text
+    current_record = manual.json()["record"]
+    assert current_record["id"] == initial["attendance"]["id"]
+    assert current_record["source"] == "manual"
+    assert current_record["recognition_event_id"] is None
+    assert current_record["rule_version"] == 15
+    assert datetime.fromisoformat(current_record["occurred_at"]) == corrected_arrival
+
+    retry = _request("POST", edge_endpoint, json_body=event)
+    assert retry.status_code == 200, retry.text
+    replay = retry.json()
+    assert replay["decision"] == "attendance_recorded"
+    assert replay["replayed"] is True
+    assert replay["recognition_event_id"] == initial["recognition_event_id"]
+    # Backends may encode the same timestamp at the DB connection's offset.
+    replayed_record = replay["attendance"]
+    assert replayed_record == {
+        **current_record,
+        "occurred_at": corrected_arrival.isoformat().replace("+00:00", "Z"),
+    }
+    assert datetime.fromisoformat(initial["attendance"]["occurred_at"]) == captured
+    assert initial["attendance"]["rule_version"] == 15
+    with factory() as db:
+        saved_event = db.scalars(select(RecognitionEvent)).one()
+        assert as_utc(saved_event.occurred_at) == captured
+        assert db.scalars(select(AttendanceRecord)).one().source == "manual"

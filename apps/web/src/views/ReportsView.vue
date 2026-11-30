@@ -31,12 +31,20 @@ import {
   type Schedule,
 } from '../api/client'
 import { triggerDownload } from '../utils/download'
-import { formatDateTimeLocal, todayLocalISO } from '../utils/dateFormat'
+import { formatDateTime } from '../utils/dateFormat'
+
+const reportTimezone = 'Asia/Jakarta'
+const reportCalendar = new Intl.DateTimeFormat('en-CA', {
+  timeZone: reportTimezone,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+})
 
 const pageSize = 20
 const filters = reactive({
-  starts_on: localDate(-6),
-  ends_on: localDate(0),
+  starts_on: reportDate(-6),
+  ends_on: reportDate(0),
   student_number: '',
   class_id: '',
   laboratory_id: '',
@@ -61,7 +69,9 @@ const canUpdateAttendance = computed(
     canLoadSessionOptions.value &&
     (hasPermission('attendance_manual') || hasPermission('attendance_correct_closed')),
 )
+const loadingScheduleOptions = ref(false)
 const scheduleOptionsError = ref(false)
+const loadingSessionOptions = ref(false)
 const sessionOptionsError = ref(false)
 const scopeLabel = computed(() => {
   const roles = auth.account?.roles ?? []
@@ -70,13 +80,7 @@ const scopeLabel = computed(() => {
   return 'Cakupan: laboratorium dan kelas sesuai izin Anda'
 })
 function minutesLate(row: AttendanceReportRow): number | null {
-  // Durasi dihitung dari waktu kedatangan terverifikasi (occurred_at).
-  // Manual-mark tanpa jam datang yang diketahui tidak menampilkan durasi.
-  if (row.status !== 'late' || !row.occurred_at) return null
-  const start = new Date(row.session_opened_at).getTime()
-  const rec = new Date(row.occurred_at).getTime()
-  if (Number.isNaN(start) || Number.isNaN(rec)) return null
-  return Math.max(0, Math.round((rec - start) / 60000))
+  return row.minutes_late ?? null
 }
 const summary = ref<AttendanceReportSummary | null>(null)
 const rows = ref<AttendanceReportRow[]>([])
@@ -92,8 +96,20 @@ const reportColumns = [
   { key: 'status', label: 'Status' },
   { key: 'late', label: 'Terlambat' },
   { key: 'note', label: 'Catatan' },
+  { key: 'arrived', label: 'Waktu datang' },
   { key: 'recorded', label: 'Waktu tercatat' },
 ] as const
+const columnToggle = ref<HTMLDetailsElement | null>(null)
+
+function closeColumnOptions(event: KeyboardEvent): void {
+  const disclosure = columnToggle.value
+  if (!disclosure?.open) return
+  event.preventDefault()
+  event.stopPropagation()
+  disclosure.open = false
+  disclosure.querySelector('summary')?.focus()
+}
+
 const hiddenCols = ref<string[]>([])
 function colVisible(key: string): boolean {
   return !hiddenCols.value.includes(key)
@@ -123,6 +139,24 @@ const appliedQuery = ref<AttendanceReportQuery | null>(null)
 const isLoading = ref(false)
 const downloading = ref<'csv' | 'xlsx' | null>(null)
 const errorMessage = ref<string | null>(null)
+const exportError = ref<string | null>(null)
+const hasUnappliedFilters = computed(() => {
+  const current = appliedQuery.value
+  if (!current) return false
+  const draft = buildQuery(0)
+  return (Object.keys(draft) as (keyof AttendanceReportQuery)[]).some(
+    (key) => draft[key] !== current[key],
+  )
+})
+const canDownload = computed(
+  () =>
+    canExport.value &&
+    !isLoading.value &&
+    !downloading.value &&
+    summary.value !== null &&
+    appliedQuery.value !== null &&
+    !hasUnappliedFilters.value,
+)
 const reportLoadFailed = ref(false)
 const classOptions = computed(() => {
   const options = new Map<string, Schedule>()
@@ -135,8 +169,15 @@ const laboratoryOptions = computed(() => {
   return [...options.values()]
 })
 
-function localDate(dayOffset: number): string {
-  return todayLocalISO(dayOffset)
+function reportDate(dayOffset: number): string {
+  const fields = reportCalendar.formatToParts(new Date())
+  const ymd = ['year', 'month', 'day'].map(
+    (type) => fields.find((field) => field.type === type)?.value,
+  )
+  // Shift calendar dates, not elapsed local hours, on the reporting zone's date.
+  const calendarDay = new Date(ymd.join('-') + 'T00:00:00Z')
+  calendarDay.setUTCDate(calendarDay.getUTCDate() + dayOffset)
+  return calendarDay.toISOString().slice(0, 10)
 }
 
 function formatError(error: unknown): string {
@@ -151,7 +192,7 @@ function buildQuery(offset: number): AttendanceReportQuery {
   return {
     starts_on: filters.starts_on,
     ends_on: filters.ends_on,
-    timezone_name: 'Asia/Jakarta',
+    timezone_name: reportTimezone,
     limit: pageSize,
     offset,
     student_number: filters.student_number.trim() || undefined,
@@ -162,30 +203,26 @@ function buildQuery(offset: number): AttendanceReportQuery {
   }
 }
 
-async function loadRows(query: AttendanceReportQuery): Promise<void> {
-  const result = await listAttendanceReportRows(query)
-  rows.value = result.items
-  total.value = result.pagination.total
-}
-
 async function applyFilters(): Promise<void> {
   if (isLoading.value) return
   page.value = 0
   reportLoadFailed.value = false
   isLoading.value = true
   errorMessage.value = null
+  exportError.value = null
   const query = buildQuery(0)
-  appliedQuery.value = query
   try {
     const [reportSummary, reportRows] = await Promise.all([
       getAttendanceReportSummary(query),
       listAttendanceReportRows(query),
     ])
+    appliedQuery.value = query
     summary.value = reportSummary
     rows.value = reportRows.items
     total.value = reportRows.pagination.total
   } catch (error) {
     reportLoadFailed.value = true
+    appliedQuery.value = null
     summary.value = null
     rows.value = []
     total.value = 0
@@ -209,8 +246,24 @@ async function goToPage(nextPage: number): Promise<void> {
   errorMessage.value = null
   try {
     const query = { ...appliedQuery.value, offset: nextPage * pageSize }
-    await loadRows(query)
-    page.value = nextPage
+    const result = await listAttendanceReportRows(query)
+    if (nextPage > 0 && query.offset >= result.pagination.total) {
+      // Concurrent corrections can remove the requested page. Re-enter at
+      // offset zero once, using the applied query rather than form drafts.
+      const firstPage = { ...query, offset: 0 }
+      const [freshSummary, freshRows] = await Promise.all([
+        getAttendanceReportSummary(firstPage),
+        listAttendanceReportRows(firstPage),
+      ])
+      summary.value = freshSummary
+      rows.value = freshRows.items
+      total.value = freshRows.pagination.total
+      page.value = 0
+    } else {
+      rows.value = result.items
+      total.value = result.pagination.total
+      page.value = nextPage
+    }
   } catch (error) {
     errorMessage.value = formatError(error)
   } finally {
@@ -219,14 +272,15 @@ async function goToPage(nextPage: number): Promise<void> {
 }
 
 async function exportReport(format: 'csv' | 'xlsx'): Promise<void> {
-  if (!appliedQuery.value) return
+  const query = appliedQuery.value
+  if (!canDownload.value || !query) return
   downloading.value = format
-  errorMessage.value = null
+  exportError.value = null
   try {
-    const { blob, filename } = await downloadAttendanceReport(appliedQuery.value, format)
+    const { blob, filename } = await downloadAttendanceReport(query, format)
     triggerDownload(blob, filename)
   } catch (error) {
-    errorMessage.value = formatError(error)
+    exportError.value = formatError(error)
   } finally {
     downloading.value = null
   }
@@ -247,7 +301,7 @@ function statusLabel(status: AttendanceReportRow['status']): string {
 }
 
 function formatDate(value: string | null): string {
-  return formatDateTimeLocal(value)
+  return value ? formatDateTime(value, reportTimezone) : '-'
 }
 
 function sessionLabel(session: AttendanceSession): string {
@@ -258,8 +312,8 @@ function resetFilters(): void {
   if (isLoading.value) return
   tableSearch.value = ''
   Object.assign(filters, {
-    starts_on: localDate(-6),
-    ends_on: localDate(0),
+    starts_on: reportDate(-6),
+    ends_on: reportDate(0),
     student_number: '',
     class_id: '',
     laboratory_id: '',
@@ -270,22 +324,30 @@ function resetFilters(): void {
 }
 
 async function loadScheduleOptions(): Promise<void> {
-  if (!canLoadScheduleOptions.value) return
+  if (!canLoadScheduleOptions.value || loadingScheduleOptions.value) return
+  loadingScheduleOptions.value = true
+  scheduleOptionsError.value = false
   try {
     const schedulePage = await listSchedules({ limit: 100, offset: 0 })
     schedules.value = schedulePage.items
   } catch {
     scheduleOptionsError.value = true
+  } finally {
+    loadingScheduleOptions.value = false
   }
 }
 
 async function loadSessionOptions(): Promise<void> {
-  if (!canLoadSessionOptions.value) return
+  if (!canLoadSessionOptions.value || loadingSessionOptions.value) return
+  loadingSessionOptions.value = true
+  sessionOptionsError.value = false
   try {
     const sessionPage = await listAttendanceSessions({ limit: 100, offset: 0 })
     sessions.value = sessionPage.items
   } catch {
     sessionOptionsError.value = true
+  } finally {
+    loadingSessionOptions.value = false
   }
 }
 
@@ -318,7 +380,8 @@ onMounted(async () => {
         <UiButton
           variant="primary"
           type="button"
-          :disabled="!summary || downloading !== null || !canExport"
+          :disabled="!canDownload"
+          :aria-describedby="canExport ? 'reports-export-scope' : undefined"
           data-testid="export-csv"
           @click="exportReport('csv')"
         >
@@ -330,7 +393,8 @@ onMounted(async () => {
         <UiButton
           variant="secondary"
           type="button"
-          :disabled="!summary || downloading !== null || !canExport"
+          :disabled="!canDownload"
+          :aria-describedby="canExport ? 'reports-export-scope' : undefined"
           data-testid="export-xlsx"
           @click="exportReport('xlsx')"
         >
@@ -339,8 +403,21 @@ onMounted(async () => {
       </template>
     </UiPageHeader>
     <p class="st-table__muted" data-testid="reports-scope">{{ scopeLabel }}</p>
+    <p class="st-table__muted">Tanggal filter dan waktu pada tabel menggunakan WIB.</p>
     <p v-if="!canExport" class="st-table__muted">
       Ekspor membutuhkan izin “Ekspor Laporan”. Minta admin mengaktifkan delegasi bila perlu.
+    </p>
+    <p v-else id="reports-export-scope" class="st-table__muted" role="status">
+      <span v-if="isLoading">Tunggu hasil filter selesai dimuat sebelum mengekspor.</span>
+      <span v-else-if="hasUnappliedFilters">Terapkan perubahan filter sebelum mengekspor.</span>
+      <span v-else>
+        Ekspor memakai filter laporan yang sudah diterapkan, bukan pencarian pada halaman tabel.
+        Waktu di CSV/XLSX menyertakan offset zona waktu (misalnya +00:00 untuk UTC), bukan tampilan
+        WIB.
+      </span>
+    </p>
+    <p v-if="exportError" class="st-alert st-alert--error" role="alert">
+      Ekspor belum dapat disiapkan. {{ exportError }}
     </p>
 
     <UiCard title="Filter laporan">
@@ -364,7 +441,10 @@ onMounted(async () => {
           /></label>
           <label v-if="canLoadScheduleOptions" class="st-field"
             ><span>Laboratorium</span>
-            <UiSelect v-model="filters.laboratory_id" :disabled="scheduleOptionsError">
+            <UiSelect
+              v-model="filters.laboratory_id"
+              :disabled="loadingScheduleOptions || scheduleOptionsError"
+            >
               <option value="">Semua laboratorium</option>
               <option
                 v-for="lab in laboratoryOptions"
@@ -377,7 +457,10 @@ onMounted(async () => {
           </label>
           <label v-if="canLoadScheduleOptions" class="st-field"
             ><span>Kelas</span>
-            <UiSelect v-model="filters.class_id" :disabled="scheduleOptionsError">
+            <UiSelect
+              v-model="filters.class_id"
+              :disabled="loadingScheduleOptions || scheduleOptionsError"
+            >
               <option value="">Semua kelas</option>
               <option v-for="cls in classOptions" :key="cls.class_id" :value="cls.class_id">
                 {{ cls.class_name }}
@@ -386,7 +469,10 @@ onMounted(async () => {
           </label>
           <label v-if="canLoadSessionOptions" class="st-field"
             ><span>Sesi Praktikum</span>
-            <UiSelect v-model="filters.session_id" :disabled="sessionOptionsError">
+            <UiSelect
+              v-model="filters.session_id"
+              :disabled="loadingSessionOptions || sessionOptionsError"
+            >
               <option value="">Semua sesi</option>
               <option v-for="session in sessions" :key="session.id" :value="session.id">
                 {{ sessionLabel(session) }}
@@ -408,12 +494,40 @@ onMounted(async () => {
         <p v-if="!canLoadScheduleOptions || !canLoadSessionOptions" class="st-table__muted">
           Pilihan filter mengikuti izin jadwal dan sesi akun ini.
         </p>
-        <p v-if="scheduleOptionsError" class="st-table__muted" role="status">
-          Pilihan kelas dan laboratorium belum dapat dimuat. Filter lain tetap tersedia.
+        <p v-if="loadingScheduleOptions" class="st-table__muted" role="status">
+          Memuat pilihan kelas dan laboratorium…
         </p>
-        <p v-if="sessionOptionsError" class="st-table__muted" role="status">
-          Pilihan sesi belum dapat dimuat. Filter lain tetap tersedia.
+        <div v-else-if="canLoadScheduleOptions && scheduleOptionsError">
+          <p class="st-table__muted" role="status">
+            Pilihan kelas dan laboratorium belum dapat dimuat. Filter lain tetap tersedia.
+          </p>
+          <UiButton
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="retry-report-schedule-options"
+            @click="loadScheduleOptions"
+          >
+            Muat ulang pilihan kelas dan lab
+          </UiButton>
+        </div>
+        <p v-if="loadingSessionOptions" class="st-table__muted" role="status">
+          Memuat pilihan sesi…
         </p>
+        <div v-else-if="canLoadSessionOptions && sessionOptionsError">
+          <p class="st-table__muted" role="status">
+            Pilihan sesi belum dapat dimuat. Filter lain tetap tersedia.
+          </p>
+          <UiButton
+            type="button"
+            variant="secondary"
+            size="sm"
+            data-testid="retry-report-session-options"
+            @click="loadSessionOptions"
+          >
+            Muat ulang pilihan sesi
+          </UiButton>
+        </div>
         <div class="st-data-filter-actions">
           <UiButton variant="primary" type="submit" :disabled="isLoading">{{
             isLoading ? 'Memuat…' : 'Terapkan filter'
@@ -472,7 +586,11 @@ onMounted(async () => {
       >
     </div>
 
-    <UiCard title="Daftar Presensi Peserta Praktikum" :subtitle="`${total} entri`">
+    <UiCard
+      class="reports__attendance-card"
+      title="Daftar Presensi Peserta Praktikum"
+      :subtitle="`${total} entri`"
+    >
       <template #header>
         <div class="reports__tabletools">
           <UiSearchInput
@@ -480,7 +598,7 @@ onMounted(async () => {
             placeholder="Cari di halaman ini…"
             aria-label="Cari NIS atau nama siswa"
           />
-          <details class="st-coltoggle">
+          <details ref="columnToggle" class="st-coltoggle" @keydown.esc="closeColumnOptions">
             <summary><span class="st-material-icon" aria-hidden="true">tune</span>Kolom</summary>
             <div class="st-coltoggle__panel" role="group" aria-label="Visibilitas kolom">
               <label v-for="c in reportColumns" :key="c.key">
@@ -498,6 +616,7 @@ onMounted(async () => {
       </template>
       <UiDataTable
         caption="Rincian laporan kehadiran"
+        mobile-scroll-hint="Geser tabel ke samping untuk melihat kolom lain."
         table-class="reports__table"
         :busy="isLoading"
       >
@@ -512,6 +631,7 @@ onMounted(async () => {
             <th v-if="colVisible('status')" scope="col">Status</th>
             <th v-if="colVisible('late')" scope="col">Terlambat</th>
             <th v-if="colVisible('note')" scope="col">Catatan</th>
+            <th v-if="colVisible('arrived')" scope="col">Waktu datang</th>
             <th v-if="colVisible('recorded')" scope="col">Waktu tercatat</th>
           </tr>
         </thead>
@@ -577,6 +697,9 @@ onMounted(async () => {
               <small v-if="row.note">{{ row.note }}</small>
               <span v-else class="st-table__muted">-</span>
             </td>
+            <td v-if="colVisible('arrived')" data-label="Waktu datang" class="st-table__mono">
+              {{ formatDate(row.occurred_at ?? null) }}
+            </td>
             <td v-if="colVisible('recorded')" data-label="Waktu tercatat" class="st-table__mono">
               {{ formatDate(row.recorded_at) }}
             </td>
@@ -606,3 +729,37 @@ onMounted(async () => {
     </UiCard>
   </div>
 </template>
+
+<style scoped>
+.st-coltoggle > summary:focus-visible {
+  outline: 2px solid var(--st-primary-container);
+  outline-offset: 2px;
+}
+
+@media (max-width: 480px) {
+  .reports__attendance-card :deep(.st-card__head) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .reports__tabletools {
+    flex-direction: column;
+    align-items: stretch;
+    min-inline-size: 0;
+  }
+
+  .st-coltoggle {
+    min-inline-size: 0;
+  }
+
+  .st-coltoggle__panel {
+    position: static;
+    min-inline-size: 0;
+    margin-block-start: 0.375rem;
+  }
+
+  .st-coltoggle__panel label {
+    min-block-size: 2.75rem;
+  }
+}
+</style>

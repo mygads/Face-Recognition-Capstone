@@ -18,6 +18,7 @@ const props = withDefaults(
   defineProps<{
     faces?: OverlayFace[] | null
     label?: string | null
+    boxOnly?: boolean
     /** Resolusi natural frame kamera (px). Tanpa ini = fill 1:1 (lama). */
     imageWidth?: number | null
     imageHeight?: number | null
@@ -29,6 +30,7 @@ const props = withDefaults(
   {
     faces: () => [],
     label: null,
+    boxOnly: false,
     imageWidth: null,
     imageHeight: null,
     fit: 'fill',
@@ -148,7 +150,10 @@ const boxes = computed(() => {
   // face mesh. Render only dense local FaceLandmarker output (478 points).
   const list = Array.isArray(props.faces)
     ? props.faces
-        .filter((face) => Array.isArray(face.landmarks) && face.landmarks.length >= 400)
+        .filter(
+          (face) =>
+            props.boxOnly || (Array.isArray(face.landmarks) && face.landmarks.length >= 400),
+        )
         .slice(0, 5)
     : []
   const { imageWidth, imageHeight, fit } = props
@@ -186,6 +191,7 @@ watch(boxes, drawFaceMesh, { flush: 'post' })
 
 <template>
   <canvas
+    v-if="!boxOnly"
     ref="canvasRef"
     class="face-overlay__mesh"
     :class="{ 'is-mirrored': mirrored }"
@@ -216,6 +222,15 @@ watch(boxes, drawFaceMesh, { flush: 'post' })
       :data-height="face.height"
       :data-role="face.role ?? (isPrimaryFace(face, index) ? 'primary' : 'secondary')"
     >
+      <rect
+        v-if="boxOnly"
+        class="face-overlay__coarse-box"
+        :x="face.x"
+        :y="face.y"
+        :width="face.width"
+        :height="face.height"
+        vector-effect="non-scaling-stroke"
+      />
       <text
         v-if="label && isPrimaryFace(face, index)"
         :x="Math.min(0.98, Math.max(0, face.x))"
@@ -237,6 +252,14 @@ watch(boxes, drawFaceMesh, { flush: 'post' })
 </template>
 
 <style scoped>
+.face-overlay__coarse-box {
+  fill: none;
+  stroke: #ffc16c;
+  stroke-width: 2px;
+}
+.is-ready .face-overlay__coarse-box {
+  stroke: #68f4d5;
+}
 .face-overlay__mesh {
   position: absolute;
   z-index: 1;

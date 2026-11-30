@@ -153,6 +153,51 @@ versi teramati (tanpa path/ID/token/embedding); catat digest image central
 terpisah. Tes no-hardware: `python -m pytest tests/deployment-benchmark
 apps/ai-service/tests libs/recognition-core/tests -q`.
 
+## Jam buka, toleransi, dan tutup sesi
+
+- Guru dapat membuka sesi manual lebih awal pada tanggal jadwal yang berlaku,
+  selama jam akhir belum lewat dan roster aktif tersedia. Di luar jendela
+  otomatis, pembukaan dicatat sebagai override manual.
+- Mode otomatis mengikuti pengaturan masing-masing guru. Default worker
+  mulai pada jam jadwal; jendela membuka dapat diatur 0–15 menit sebelum dan
+  0–15 menit sesudah jadwal mulai. Ini bukan durasi presensi.
+- Untuk pembukaan manual, toleransi dihitung dari waktu operator membuka
+  sesi; untuk pembukaan otomatis, dari waktu mulai jadwal. Contoh jadwal
+  13.00 dengan toleransi 15 menit dan sesi dibuka 12.45: batas hadir tepat
+  waktu 13.00 bila dibuka manual, atau 13.15 bila dibuka worker otomatis.
+  Batas tersebut inklusif. Check-in setelahnya berstatus terlambat selama
+  sesi masih aktif. Sesi ditutup pada jam akhir jadwal atau ketika ditutup
+  operator, bukan ketika toleransi habis.
+
+## Preview impor berkas
+
+Uji dengan dua berkas sintetis bernama sama tetapi isi berbeda. Tahan respons
+validasi berkas pertama, ganti dan validasi berkas kedua, lalu lepaskan
+respons lama. Hanya hasil berkas kedua boleh terlihat dan mengizinkan
+konfirmasi. Selama impor sedang dikirim, ganti berkas/batal di dialog
+dinonaktifkan. Kembali dari halaman tidak membatalkan transaksi yang sudah
+diterima server. Bila respons commit hilang atau hasilnya tidak dapat
+dipastikan, **Periksa daftar siswa** lebih dulu dan cocokkan NIS serta kelas.
+Jangan mengirim ulang otomatis. Konflik 409 yang pasti menolak transaksi
+mengharuskan validasi baru sebelum konfirmasi berikutnya.
+
+## Zona waktu laporan
+
+Input tanggal awal/akhir, reset filter, label waktu sesi, waktu datang dan
+waktu tercatat di web memakai WIB (Asia/Jakarta), sama seperti batas filter
+yang dikirim ke server. Ekspor tetap menyimpan timestamp berzona dalam
+format ISO; angka waktu di perangkat berzona lain tidak mengubah filter.
+
+## Jendela rincian EWS
+
+Tanggal pada rincian pemicu mengikuti snapshot daftar pantauan dari server
+(`generated_at`, zona Asia/Jakarta), bukan jam Android/PC. Tes memajukan
+jam browser ke hari lain dan tetap mengharapkan kueri pada tanggal
+snapshot. API membatasi waktu sesi dibuka sampai waktu snapshot (inklusif)
+sebelum paginasi, sehingga sesi baru di hari yang sama tidak menggeser contoh.
+Jam pada panel memakai WIB. Status presensi pada sesi yang sudah ada tetap
+dibaca saat panel dibuka, bukan salinan historis per detik.
+
 ## Batas-tengah-malam suite (sudah diperbaiki)
 
 Fixture API mengasumsikan satu hari lokal Asia/Jakarta selama satu run: sesi
@@ -177,6 +222,11 @@ paritas API+web nyata. Sisa manual: kamera fisik + field test.
 ```bash
 API_BASE=http://127.0.0.1:8017 python3 scripts/live-uat.py
 ```
+
+`TZ_NAME` opsional (default `Asia/Jakarta`); gunakan nama zona IANA.
+Fixture memakai zona yang sama untuk hari/tanggal, jadwal Core, dan
+timestamp event. Jalankan di tengah hari lokal, bukan dekat 23:59 atau
+pergantian tanggal, karena Core menerapkan batas waktu jadwal sungguhan.
 
 Stack live memakai docker postgres:16 (`presensi-live-pg:5434`), `alembic
 upgrade head` single-head, dan seed roles+admin; API live di `:8017`, web

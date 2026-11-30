@@ -83,7 +83,10 @@ class CosineSimilarityMatcher(Matcher):
                 candidates,
                 key=lambda candidate: (
                     -candidate.similarity,
-                    str(candidate.student_id),
+                    # Canonical UUIDs have fixed-width hexadecimal and fixed
+                    # separator positions, so integer order is exactly the
+                    # previous string tie-break without allocating strings.
+                    candidate.student_id.int,
                 ),
             )[:limit]
         )

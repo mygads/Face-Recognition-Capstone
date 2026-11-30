@@ -674,6 +674,83 @@ def test_fast_person_switch_requires_fresh_consensus_without_gap() -> None:
     assert decisions[5].decision.student_id == SWITCH_PERSON_B
 
 
+def test_overlap_and_disjoint_target_restarts_consensus() -> None:
+    calls: list[str] = []
+    foreground = FaceDetection(BoundingBox(70, 80, 90, 105), 0.98)
+    occluding = FaceDetection(BoundingBox(125, 100, 55, 70), 0.97)
+    nearby = FaceDetection(BoundingBox(178, 80, 90, 105), 0.98)
+    sequences = [
+        (foreground,),
+        (foreground,),
+        (foreground, occluding),
+        (foreground,),
+        (foreground,),
+        (foreground,),
+        (nearby,),
+        (nearby,),
+        (nearby,),
+    ]
+    detector = FakeFaceDetector(calls, ())
+
+    class Assessor(FakeFaceQualityAssessor):
+        min_face_pixels = 80
+
+    pipeline = RecognitionPipeline(
+        preprocessor=FakePreprocessor(calls),
+        detector=detector,
+        quality_assessor=Assessor(calls, FaceQuality(score=0.95, acceptable=True)),
+        aligner=FakeFaceAligner(calls),
+        liveness_config=LivenessConfig(enabled=False, required=False),
+        liveness_model=None,
+        embedder=FakeFaceEmbedder(
+            calls, FaceEmbedding((0.6, 0.8), "fake-embedder", "test", True)
+        ),
+        matcher=FakeMatcher(calls, _matches_for(SWITCH_PERSON_A, SWITCH_PERSON_B)),
+        temporal_decision=MultiFrameDecisionEngine(
+            TemporalDecisionConfig(
+                min_top1_similarity=0.8,
+                min_top1_top2_margin=0.2,
+                minimum_agreeing_frames=3,
+                sample_every_n_frames=1,
+                best_frame_count=3,
+                max_history_frames=5,
+            )
+        ),
+    )
+    frame = type("Frame", (), {"shape": (480, 640, 3)})()
+    decisions = []
+    for i, detections in enumerate(sequences):
+        calls.clear()
+        detector.faces = detections
+        result = pipeline.process(
+            frame,
+            (),
+            FrameObservation(
+                "camera-fixed",
+                datetime(2026, 1, 1, tzinfo=UTC) + timedelta(milliseconds=100 * i),
+            ),
+        )
+        if i == 2:
+            assert "embed" not in calls
+            assert result.decision.reason_code == "multiple_faces"
+        decisions.append(result)
+
+    # The fake matcher deliberately returns the same candidate even after a
+    # location change. Geometry must independently prevent carrying evidence.
+    assert [decision.state for decision in decisions] == [
+        "collecting",
+        "collecting",
+        "retry_frontal",
+        "collecting",
+        "collecting",
+        "accepted",
+        "collecting",
+        "collecting",
+        "accepted",
+    ]
+    assert decisions[6].observation_count == 1
+
+
 def test_pipeline_replay_skips_inference_and_replays_prior_decision() -> None:
     """A retried burst must cost zero inference and change no track state.
 

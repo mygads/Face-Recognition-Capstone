@@ -14,7 +14,7 @@ const PASSWORD = process.env.PRESENSI_E2E_PASSWORD ?? ''
 test.skip(!LIVE, 'requires a live stack: PRESENSI_E2E_LIVE=1')
 
 test('live stack serves health, login, and admin dashboard', async ({ page, request }) => {
-  test.skip(!PASSWORD, 'set PRESENSI_E2E_PASSWORD for the live account')
+  expect(PASSWORD, 'a live smoke run requires PRESENSI_E2E_PASSWORD').not.toBe('')
 
   const health = await request.get(`${API_URL}/api/v1/health`)
   expect(health.status()).toBe(200)

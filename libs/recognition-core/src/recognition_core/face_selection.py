@@ -3,7 +3,7 @@
 Apparent face size is only a rough distance cue for a monocular RGB camera.
 This policy can ignore a clearly smaller background face, but deliberately
 fails closed when two faces are similarly sized and both meet the configured
-minimum face size.
+minimum face size, or when their boxes substantially overlap.
 """
 
 from __future__ import annotations
@@ -17,6 +17,16 @@ from typing import Literal
 from recognition_core.domain import FaceDetection
 
 FaceRole = Literal["primary", "background", "ambiguous"]
+_Rectangle = tuple[float, float, float, float]
+_SIGNIFICANT_OVERLAP_FRACTION = 0.5
+
+
+def _intersection_area(first: _Rectangle, second: _Rectangle) -> float:
+    x, y, width, height = first
+    other_x, other_y, other_width, other_height = second
+    overlap_width = min(x + width, other_x + other_width) - max(x, other_x)
+    overlap_height = min(y + height, other_y + other_height) - max(y, other_y)
+    return max(0.0, overlap_width) * max(0.0, overlap_height)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +39,7 @@ class FaceSelection:
 class FaceTargetTracker:
     """Bounded, geometry-only continuity guard for a selected camera target.
 
-    A large sudden movement or scale change starts a fresh temporal track.
+    Disjoint boxes, a large sudden movement, or scale change start a fresh track.
     This is intentionally conservative: it may ask a moving student to hold
     still for another consensus window, but it cannot combine old evidence
     with a clearly different target.
@@ -51,7 +61,7 @@ class FaceTargetTracker:
         self.max_tracks = max_tracks
         self.max_center_shift = max_center_shift
         self.max_size_change_ratio = max_size_change_ratio
-        self._boxes: OrderedDict[str, tuple[float, float, float, float]] = OrderedDict()
+        self._boxes: OrderedDict[str, _Rectangle] = OrderedDict()
         self._lock = RLock()
 
     def update(
@@ -91,7 +101,8 @@ class FaceTargetTracker:
                     previous[3] / max(current[3], 1e-9),
                 )
                 switched = (
-                    center_shift > self.max_center_shift
+                    _intersection_area(previous, current) == 0
+                    or center_shift > self.max_center_shift
                     or size_ratio > self.max_size_change_ratio
                 )
             self._boxes[track_id] = current
@@ -103,6 +114,37 @@ class FaceTargetTracker:
     def clear(self, track_id: str) -> None:
         with self._lock:
             self._boxes.pop(track_id, None)
+
+
+def _select_separated_primary(
+    detections: tuple[FaceDetection, ...], selected: int
+) -> FaceSelection:
+    roles: list[FaceRole] = ["background"] * len(detections)
+    primary = detections[selected].box
+    primary_rect = (primary.x, primary.y, primary.width, primary.height)
+    overlapping = False
+    for index, detection in enumerate(detections):
+        if index == selected:
+            continue
+        secondary = detection.box
+        secondary_rect = (secondary.x, secondary.y, secondary.width, secondary.height)
+        # A smaller face is safe to ignore only when reasonably separated.
+        # Measure against the smaller box, not union IoU: a small box inside
+        # the larger crop may be occluded even when union IoU is very low.
+        smaller_area = min(
+            primary.width * primary.height, secondary.width * secondary.height
+        )
+        if (
+            _intersection_area(primary_rect, secondary_rect)
+            >= smaller_area * _SIGNIFICANT_OVERLAP_FRACTION
+        ):
+            roles[index] = "ambiguous"
+            overlapping = True
+    if overlapping:
+        roles[selected] = "ambiguous"
+        return FaceSelection(None, tuple(roles), "multiple_faces")
+    roles[selected] = "primary"
+    return FaceSelection(selected, tuple(roles))
 
 
 def select_primary_face(
@@ -138,16 +180,11 @@ def select_primary_face(
 
     ranked = sorted(viable, key=lambda index: (-sizes[index], index))
     if len(ranked) == 1:
-        selected = ranked[0]
-        roles = ["background"] * len(detections)
-        roles[selected] = "primary"
-        return FaceSelection(selected, tuple(roles))
+        return _select_separated_primary(detections, ranked[0])
 
     largest, runner_up = ranked[:2]
     if sizes[largest] >= sizes[runner_up] * dominance_ratio:
-        roles = ["background"] * len(detections)
-        roles[largest] = "primary"
-        return FaceSelection(largest, tuple(roles))
+        return _select_separated_primary(detections, largest)
 
     roles = ["background"] * len(detections)
     for index in viable:

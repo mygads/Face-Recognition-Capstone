@@ -425,17 +425,21 @@ export async function updateLaboratory(
   return unwrap(result)
 }
 
-export async function listDevices(query: {
-  limit: number
-  offset: number
-  search?: string
-  laboratory_id?: string
-  deployment_profile?: Device['deployment_profile']
-  is_active?: boolean
-  health_status?: Device['health_status']
-}): Promise<Page<Device>> {
-  const result = await apiClient.GET('/api/v1/devices', { params: { query } })
-  return unwrap(result)
+export async function listDevices(
+  query: {
+    limit: number
+    offset: number
+    search?: string
+    laboratory_id?: string
+    deployment_profile?: Device['deployment_profile']
+    is_active?: boolean
+    health_status?: Device['health_status']
+  },
+  signal?: AbortSignal,
+): Promise<Page<Device>> {
+  const read = async (requestSignal?: AbortSignal) =>
+    unwrap(await apiClient.GET('/api/v1/devices', { params: { query }, signal: requestSignal }))
+  return signal ? withJsonResponseDeadline(read, signal) : read()
 }
 
 export async function createDevice(body: DeviceCreate): Promise<Device> {
@@ -491,17 +495,25 @@ export async function rotateDeviceCredential(
   return unwrap(result)
 }
 
-export async function listSchedules(query: {
-  limit: number
-  offset: number
-  search?: string
-  weekday?: number
-  starts_on?: string
-  ends_on?: string
-  is_active?: boolean
-}): Promise<Page<Schedule>> {
-  const result = await apiClient.GET('/api/v1/schedules', { params: { query } })
-  return unwrap(result)
+export async function listSchedules(
+  query: {
+    limit: number
+    offset: number
+    search?: string
+    weekday?: number
+    starts_on?: string
+    ends_on?: string
+    is_active?: boolean
+  },
+  signal?: AbortSignal,
+): Promise<Page<Schedule>> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/schedules', {
+      params: { query },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 export async function getSchedule(scheduleId: string): Promise<Schedule> {
@@ -572,8 +584,12 @@ export async function listOpenableSchedules(): Promise<OpenableSchedule[]> {
   return unwrap(result)
 }
 
-export async function getSessionOpeningPolicy(): Promise<SessionOpeningPolicyResponse> {
-  return unwrap(await apiClient.GET('/api/v1/sessions/policy'))
+export async function getSessionOpeningPolicy(
+  signal?: AbortSignal,
+): Promise<SessionOpeningPolicyResponse> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    return unwrap(await apiClient.GET('/api/v1/sessions/policy', { signal: requestSignal }))
+  }, signal)
 }
 
 export async function saveSessionOpeningPolicy(
@@ -680,15 +696,24 @@ export async function downloadStudentImportTemplate(): Promise<{ blob: Blob; fil
   return { blob: await response.blob(), filename: quoted ?? 'template-import-siswa.csv' }
 }
 
-export async function listLabLaborants(laboratoryId: string): Promise<{
+export async function listLabLaborants(
+  laboratoryId: string,
+  signal?: AbortSignal,
+): Promise<{
   items: { user_id: string; full_name: string | null; email: string | null }[]
 }> {
-  const result = await apiClient.GET('/api/v1/laboratories/{laboratory_id}/laborant-assignments', {
-    params: { path: { laboratory_id: laboratoryId } },
-  })
-  return unwrap(result) as unknown as {
-    items: { user_id: string; full_name: string | null; email: string | null }[]
-  }
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET(
+      '/api/v1/laboratories/{laboratory_id}/laborant-assignments',
+      {
+        params: { path: { laboratory_id: laboratoryId } },
+        signal: requestSignal,
+      },
+    )
+    return unwrap(result) as unknown as {
+      items: { user_id: string; full_name: string | null; email: string | null }[]
+    }
+  }, signal)
 }
 
 export async function listLaborantAssignments(accountId: string): Promise<{
@@ -795,8 +820,10 @@ export async function createEwsFollowUp(studentId: string, note: string): Promis
 }
 
 export async function listPublicLaboratories(): Promise<PublicLaboratory[]> {
-  const result = await apiClient.GET('/api/v1/public/laboratories')
-  return unwrap(result)
+  return withJsonResponseDeadline(async (signal) => {
+    const result = await apiClient.GET('/api/v1/public/laboratories', { signal })
+    return unwrap(result)
+  })
 }
 
 export interface DisplaySession {
@@ -816,18 +843,31 @@ export async function openPublicDisplaySession(
   return unwrap(result)
 }
 
-export async function getPublicDisplay(token: string, light = true): Promise<PublicDisplay> {
-  const result = await apiClient.GET('/api/v1/public/display', {
-    params: { query: { light }, header: { authorization: `Bearer ${token}` } },
-  })
-  return unwrap(result)
+export async function getPublicDisplay(
+  token: string,
+  light = true,
+  signal?: AbortSignal,
+): Promise<PublicDisplay> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/public/display', {
+      params: { query: { light }, header: { authorization: `Bearer ${token}` } },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
-export async function rotatePublicDisplaySession(token: string): Promise<DisplaySession> {
-  const result = await apiClient.POST('/api/v1/public/display/rotate', {
-    body: { display_token: token },
-  })
-  return unwrap(result)
+export async function rotatePublicDisplaySession(
+  token: string,
+  signal?: AbortSignal,
+): Promise<DisplaySession> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.POST('/api/v1/public/display/rotate', {
+      body: { display_token: token },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 export interface KioskLiveSpotlight {
@@ -958,9 +998,12 @@ export async function listAtRiskStudents(query: AtRiskQuery): Promise<AtRiskPage
   return unwrap(result)
 }
 
-export async function getAtRiskPolicy(): Promise<AtRiskPolicyResponse> {
-  const result = await apiClient.GET('/api/v1/reports/attendance/at-risk/policy')
-  return unwrap(result)
+export async function getAtRiskPolicy(signal?: AbortSignal): Promise<AtRiskPolicyResponse> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    return unwrap(
+      await apiClient.GET('/api/v1/reports/attendance/at-risk/policy', { signal: requestSignal }),
+    )
+  }, signal)
 }
 
 export async function updateAtRiskPolicy(body: AtRiskPolicy): Promise<AtRiskPolicyResponse> {
@@ -982,34 +1025,53 @@ export async function downloadAttendanceReport(
   const token = authHandlers.getAccessToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  // Ekspor semester bisa bermegabyte: pagu 120 dtk (query server sendiri
-  // dibatasi statement timeout 30 dtk; sisanya untuk build + transfer wifi lab).
-  let response: Response
-  try {
-    response = await fetchWithTimeout(
-      new Request(`/api/v1/reports/attendance/export?${search.toString()}`, { headers }),
-      120_000,
-    )
-  } catch (error) {
-    throw toTransportError(error)
-  }
-  if (response.status === 401) authHandlers.onUnauthorized()
-  if (!response.ok) {
-    let payload: unknown = null
+  // Semester exports may be several megabytes. Budget the same 120 seconds
+  // for the full transfer, not just the first response headers.
+  return withResponseDeadline(async (signal) => {
+    const request = new Request(`/api/v1/reports/attendance/export?${search.toString()}`, {
+      headers,
+    })
+    let response: Response
     try {
-      payload = await response.json()
-    } catch {
-      // Keep the shared safe error when a proxy returns a non-JSON response.
+      response = await fetch(request, { credentials: 'include', signal })
+    } catch (error) {
+      throw toTransportError(error)
     }
-    throw toApiError(response.status, payload)
-  }
+    if (response.status === 401) authHandlers.onUnauthorized()
+    if (!response.ok) {
+      let payload: unknown = null
+      try {
+        payload = await response.json()
+      } catch {
+        // Keep the shared safe error when a proxy returns a non-JSON response.
+      }
+      throw toApiError(response.status, payload)
+    }
+    const incomplete = () =>
+      new ApiError(
+        response.status,
+        'incomplete_report_export',
+        'Berkas ekspor belum diterima lengkap. Silakan coba lagi.',
+      )
+    if (response.status === 206 || response.headers.has('content-range')) {
+      void response.body?.cancel().catch(() => undefined)
+      throw incomplete()
+    }
 
-  const disposition = response.headers.get('content-disposition') ?? ''
-  const encodedFilename = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
-  const filename = encodedFilename
-    ? decodeURIComponent(encodedFilename)
-    : `attendance-${query.starts_on}-${query.ends_on}.${format}`
-  return { blob: await response.blob(), filename }
+    const disposition = response.headers.get('content-disposition') ?? ''
+    const encodedFilename = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
+    const filename = encodedFilename
+      ? decodeURIComponent(encodedFilename)
+      : `attendance-${query.starts_on}-${query.ends_on}.${format}`
+    let blob: Blob
+    try {
+      blob = await response.blob()
+    } catch (error) {
+      throw toTransportError(error)
+    }
+    if (!blob.size) throw incomplete()
+    return { blob, filename }
+  }, 120_000)
 }
 
 export async function openAttendanceSession(
@@ -1057,13 +1119,57 @@ export async function closeAttendanceSession(sessionId: string): Promise<Attenda
   return unwrap(result)
 }
 
+function withJsonResponseDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  caller?: AbortSignal,
+): Promise<T> {
+  return withResponseDeadline(operation, apiTimeout.milliseconds, caller)
+}
+
+// Fetch resolves when headers arrive. Keep cancellation alive through
+// consumption of finite responses, not SSE or other long-lived streams.
+async function withResponseDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  caller?: AbortSignal,
+): Promise<T> {
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (caller?.aborted) {
+    throw toTransportError(new DOMException('Canceled before request.', 'AbortError'))
+  }
+  caller?.addEventListener('abort', abort, { once: true })
+  const deadline = setTimeout(abort, timeoutMs)
+  try {
+    const result = await operation(controller.signal)
+    if (controller.signal.aborted)
+      throw new DOMException('Response deadline expired.', 'AbortError')
+    return result
+  } catch (error) {
+    if (
+      controller.signal.aborted ||
+      (error instanceof DOMException && error.name === 'AbortError')
+    ) {
+      throw toTransportError(new DOMException('Response consumption interrupted.', 'AbortError'))
+    }
+    throw error
+  } finally {
+    clearTimeout(deadline)
+    caller?.removeEventListener('abort', abort)
+  }
+}
+
 export async function listClassEnrollmentStatus(
   classId: string,
+  signal?: AbortSignal,
 ): Promise<EnrollmentStudentStatus[]> {
-  const result = await apiClient.GET('/api/v1/enrollments/class-status', {
-    params: { query: { class_id: classId } },
-  })
-  return unwrap(result)
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/enrollments/class-status', {
+      params: { query: { class_id: classId } },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 function enrollmentCaptureForm(studentId: string, captures: readonly Blob[]): FormData {
@@ -1080,15 +1186,17 @@ export async function reviewEnrollmentCaptures(
   captures: readonly Blob[],
   signal: AbortSignal,
 ): Promise<EnrollmentCaptureReview> {
-  const result = await apiClient.POST('/api/v1/enrollments/captures/review', {
-    body: enrollmentCaptureForm(
-      studentId,
-      captures,
-    ) as unknown as components['schemas']['Body_review_enrollment_captures_api_v1_enrollments_captures_review_post'],
-    signal,
-    cache: 'no-store',
-  })
-  return unwrap(result)
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.POST('/api/v1/enrollments/captures/review', {
+      body: enrollmentCaptureForm(
+        studentId,
+        captures,
+      ) as unknown as components['schemas']['Body_review_enrollment_captures_api_v1_enrollments_captures_review_post'],
+      signal: requestSignal,
+      cache: 'no-store',
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 export async function confirmEnrollmentCaptures(
@@ -1099,18 +1207,28 @@ export async function confirmEnrollmentCaptures(
   const body = enrollmentCaptureForm(studentId, captures)
   body.append('review_token', reviewToken)
   body.append('confirmed', 'true')
-  const result = await apiClient.POST('/api/v1/enrollments/captures/confirm', {
-    body: body as unknown as components['schemas']['Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post'],
-    cache: 'no-store',
+  return withJsonResponseDeadline(async (signal) => {
+    const result = await apiClient.POST('/api/v1/enrollments/captures/confirm', {
+      body: body as unknown as components['schemas']['Body_confirm_enrollment_captures_api_v1_enrollments_captures_confirm_post'],
+      signal,
+      cache: 'no-store',
+    })
+    return unwrap(result)
   })
-  return unwrap(result)
 }
 
-export async function listFaceTemplates(studentId: string): Promise<FaceTemplate[]> {
-  const result = await apiClient.GET('/api/v1/face-templates', {
-    params: { query: { student_id: studentId, include_revoked: false, limit: 100, offset: 0 } },
-  })
-  return unwrap(result).items
+export async function listFaceTemplates(
+  studentId: string,
+  signal?: AbortSignal,
+): Promise<FaceTemplate[]> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/face-templates', {
+      params: { query: { student_id: studentId, include_revoked: false, limit: 100, offset: 0 } },
+      signal: requestSignal,
+      cache: 'no-store',
+    })
+    return unwrap(result).items
+  }, signal)
 }
 
 export async function revokeFaceTemplate(
@@ -1156,13 +1274,16 @@ export async function commitStudentImport(
   file: File,
   mapping: StudentImportMapping,
 ): Promise<StudentImportCommit> {
-  const result = await apiClient.POST('/api/v1/students/import/commit', {
-    body: studentImportForm(
-      file,
-      mapping,
-    ) as unknown as components['schemas']['Body_commit_student_import_api_v1_students_import_commit_post'],
+  return withJsonResponseDeadline(async (signal) => {
+    const result = await apiClient.POST('/api/v1/students/import/commit', {
+      body: studentImportForm(
+        file,
+        mapping,
+      ) as unknown as components['schemas']['Body_commit_student_import_api_v1_students_import_commit_post'],
+      signal,
+    })
+    return unwrap(result)
   })
-  return unwrap(result)
 }
 
 export type Kiosk = components['schemas']['KioskResponse']
@@ -1189,11 +1310,14 @@ export async function listMyClasses(query: {
   return unwrap(result)
 }
 
-export async function getMyClass(classId: string): Promise<ClassDetails> {
-  const result = await apiClient.GET('/api/v1/my-classes/{class_id}', {
-    params: { path: { class_id: classId } },
-  })
-  return unwrap(result)
+export async function getMyClass(classId: string, signal?: AbortSignal): Promise<ClassDetails> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/my-classes/{class_id}', {
+      params: { path: { class_id: classId } },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 export async function updateEwsFollowUp(
@@ -1259,34 +1383,53 @@ export async function openKioskDisplaySession(
   return unwrap(result)
 }
 
-export async function getKioskDisplay(token: string, light = true): Promise<PublicDisplay> {
-  const result = await apiClient.GET('/api/v1/public/kiosk-display', {
-    params: { query: { light }, header: { authorization: `Bearer ${token}` } },
-  })
-  return unwrap(result)
+export async function getKioskDisplay(
+  token: string,
+  light = true,
+  signal?: AbortSignal,
+): Promise<PublicDisplay> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/public/kiosk-display', {
+      params: { query: { light }, header: { authorization: `Bearer ${token}` } },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
-export async function rotateKioskDisplaySession(token: string): Promise<DisplaySession> {
-  const result = await apiClient.POST('/api/v1/public/kiosk-display/rotate', {
-    body: { display_token: token },
-  })
-  return unwrap(result)
+export async function rotateKioskDisplaySession(
+  token: string,
+  signal?: AbortSignal,
+): Promise<DisplaySession> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.POST('/api/v1/public/kiosk-display/rotate', {
+      body: { display_token: token },
+      signal: requestSignal,
+    })
+    return unwrap(result)
+  }, signal)
 }
 
 export function kioskDisplayStreamUrl(token: string): string {
   return `/api/v1/public/kiosk-display/stream?token=${encodeURIComponent(token)}`
 }
 
-export async function listAuditActivity(query: {
-  action?: string
-  entity_type?: string
-  limit?: number
-  offset?: number
-}): Promise<Page<AuditEntry>> {
-  const result = await apiClient.GET('/api/v1/audit/activity', {
-    params: { query: { limit: 50, offset: 0, ...query } },
-  })
-  return unwrap(result) as unknown as Page<AuditEntry>
+export async function listAuditActivity(
+  query: {
+    action?: string
+    entity_type?: string
+    limit?: number
+    offset?: number
+  },
+  signal?: AbortSignal,
+): Promise<Page<AuditEntry>> {
+  return withJsonResponseDeadline(async (requestSignal) => {
+    const result = await apiClient.GET('/api/v1/audit/activity', {
+      params: { query: { limit: 50, offset: 0, ...query } },
+      signal: requestSignal,
+    })
+    return unwrap(result) as unknown as Page<AuditEntry>
+  }, signal)
 }
 
 export async function listClassTeachers(classId: string): Promise<{
@@ -1400,14 +1543,13 @@ export type PublicKioskOption = {
 }
 
 export async function listPublicKioskScreens(laboratoryId: string): Promise<PublicKioskOption[]> {
-  const result = await apiClient.GET('/api/v1/public/kiosk-screens', {
-    params: { query: { laboratory_id: laboratoryId } },
+  const items = await withJsonResponseDeadline(async (signal) => {
+    const result = await apiClient.GET('/api/v1/public/kiosk-screens', {
+      params: { query: { laboratory_id: laboratoryId } },
+      signal,
+    })
+    return unwrap(result)
   })
-  const items = unwrap(result) as {
-    device_id: string
-    display_name: string
-    camera_label?: string | null
-  }[]
   return items.map((item) => ({
     device_id: item.device_id,
     display_name: item.display_name,

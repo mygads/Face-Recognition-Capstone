@@ -4,6 +4,11 @@ import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_module_internal.
 import type { OverlayFace } from '../components/FaceOverlay.vue'
 import { FACE_MESH_TARGET_FPS, getFaceMeshInputSize } from '../utils/faceMeshPerformance'
 
+// Diagnostic UI only. A stalled browser worker must not retain old annotations.
+const INITIALIZE_TIMEOUT_MS = 30_000
+const FRAME_TIMEOUT_MS = 2_000
+const FRAME_INTERVAL_MS = 1000 / FACE_MESH_TARGET_FPS
+
 type WorkerResponse =
   | { type: 'ready'; delegate: 'GPU' | 'CPU' }
   | {
@@ -49,61 +54,102 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
   const delegate = ref<'GPU' | 'CPU' | null>(null)
   const errorMessage = ref<string | null>(null)
   let worker: Worker | null = null
+  let workerSource: LandmarkSource | null = null
   let frameTimer: ReturnType<typeof setTimeout> | undefined
+  let watchdog: ReturnType<typeof setTimeout> | undefined
   let frameInFlight = false
+  let frameStartedAt = 0
   let generation = 0
   let resultTimes: number[] = []
 
-  function stop(): void {
-    generation += 1
-    if (frameTimer) clearTimeout(frameTimer)
-    frameTimer = undefined
-    worker?.terminate()
-    worker = null
-    frameInFlight = false
+  function clearWatchdog(): void {
+    clearTimeout(watchdog)
+    watchdog = undefined
+  }
+
+  function clearOverlay(): void {
     resultTimes = []
     faces.value = []
     fps.value = null
     frameSize.value = { width: 0, height: 0 }
+  }
+
+  function stop(): void {
+    generation += 1
+    clearTimeout(frameTimer)
+    frameTimer = undefined
+    clearWatchdog()
+    worker?.terminate()
+    worker = null
+    workerSource = null
+    frameInFlight = false
+    clearOverlay()
     delegate.value = null
     errorMessage.value = null
   }
 
-  function scheduleCapture(activeGeneration: number): void {
+  function fail(message: string): void {
+    stop()
+    state.value = 'unavailable'
+    errorMessage.value = message
+  }
+
+  function armWatchdog(activeGeneration: number, delay: number, message: string): void {
+    clearWatchdog()
+    watchdog = setTimeout(() => {
+      if (activeGeneration === generation) fail(message)
+    }, delay)
+  }
+
+  function scheduleCapture(activeGeneration: number, delay = FRAME_INTERVAL_MS): void {
     if (
       activeGeneration !== generation ||
       !worker ||
-      (typeof document !== 'undefined' && document.hidden)
+      frameTimer !== undefined ||
+      state.value !== 'ready' ||
+      document.hidden
     ) {
       return
     }
     frameTimer = setTimeout(() => {
+      frameTimer = undefined
       void captureFrame(activeGeneration)
-    }, 1000 / FACE_MESH_TARGET_FPS)
+    }, delay)
   }
 
   async function captureFrame(activeGeneration: number): Promise<void> {
-    const source = image.value
+    const source = workerSource
     const activeWorker = worker
-    const frame = source ? getSourceFrame(source) : null
     if (
       activeGeneration !== generation ||
       !activeWorker ||
       frameInFlight ||
-      (typeof document !== 'undefined' && document.hidden) ||
+      document.hidden ||
       !source ||
-      !frame?.ready ||
-      frame.width < 1 ||
-      frame.height < 1
+      source !== image.value ||
+      !enabled.value
     ) {
+      return
+    }
+
+    const frame = getSourceFrame(source)
+    if (!frame.ready || frame.width < 1 || frame.height < 1) {
+      clearOverlay()
       scheduleCapture(activeGeneration)
       return
     }
 
     frameInFlight = true
+    frameStartedAt = performance.now()
+    armWatchdog(
+      activeGeneration,
+      FRAME_TIMEOUT_MS,
+      'Mesh wajah berhenti merespons. Video kamera tetap berjalan.',
+    )
+    let bitmap: ImageBitmap | undefined
     try {
       const meshSize = getFaceMeshInputSize(frame.width, frame.height)
-      const bitmap =
+      bitmap =
         meshSize.width === frame.width && meshSize.height === frame.height
           ? await createImageBitmap(source)
           : await createImageBitmap(source, {
@@ -111,91 +157,106 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
               resizeHeight: meshSize.height,
               resizeQuality: 'low',
             })
-      if (activeGeneration !== generation || activeWorker !== worker) {
-        bitmap.close()
-        frameInFlight = false
+      if (
+        activeGeneration !== generation ||
+        activeWorker !== worker ||
+        source !== image.value ||
+        !enabled.value ||
+        document.hidden
+      ) {
         return
       }
-      activeWorker.postMessage({ type: 'frame', bitmap, timestamp: performance.now() }, [bitmap])
+      activeWorker.postMessage({ type: 'frame', bitmap, timestamp: frameStartedAt }, [bitmap])
+      bitmap = undefined // Ownership transferred to the worker.
     } catch {
-      frameInFlight = false
-      state.value = 'unavailable'
-      errorMessage.value = 'Browser tidak dapat membaca stream untuk mesh wajah.'
-      return
+      if (activeGeneration === generation) {
+        fail('Browser tidak dapat membaca stream untuk mesh wajah.')
+      }
+    } finally {
+      bitmap?.close()
     }
-    scheduleCapture(activeGeneration)
   }
 
-  function startForSource(source: LandmarkSource | null, active: boolean): void {
+  function startForSource(source: LandmarkSource | null, active: boolean, preferCpu = false): void {
+    if (worker && workerSource === source && active && !document.hidden) return
     stop()
-    if (!source || !active) {
+    if (!source || !active || document.hidden) {
       state.value = 'idle'
       return
     }
 
     if (typeof Worker === 'undefined' || typeof createImageBitmap === 'undefined') {
-      state.value = 'unavailable'
-      errorMessage.value = 'Browser ini belum mendukung pemroses mesh wajah.'
+      fail('Browser ini belum mendukung pemroses mesh wajah.')
       return
     }
 
     state.value = 'loading'
     const activeGeneration = generation
-    const activeWorker = new Worker(
-      new URL('../workers/faceLandmarker.worker.ts', import.meta.url),
-      { type: 'module', name: 'presensi-face-mesh' },
-    )
-    worker = activeWorker
-    activeWorker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
-      if (activeGeneration !== generation || activeWorker !== worker) return
-      const message = event.data
-      if (message.type === 'ready') {
-        state.value = 'ready'
-        delegate.value = message.delegate
-        scheduleCapture(activeGeneration)
-      } else if (message.type === 'result') {
-        frameInFlight = false
-        faces.value = message.faces
-        frameSize.value = { width: message.width, height: message.height }
-        const now = performance.now()
-        resultTimes.push(now)
-        resultTimes = resultTimes.filter((time) => now - time <= 2000)
-        fps.value =
-          resultTimes.length > 1
-            ? Math.round(
-                ((resultTimes.length - 1) * 1000) /
-                  (resultTimes[resultTimes.length - 1] - resultTimes[0]),
-              )
-            : null
-      } else {
-        frameInFlight = false
-        state.value = 'unavailable'
-        errorMessage.value = message.message
+    try {
+      const activeWorker = new Worker(
+        new URL('../workers/faceLandmarker.worker.ts', import.meta.url),
+        { type: 'module', name: 'presensi-face-mesh' },
+      )
+      worker = activeWorker
+      workerSource = source
+      activeWorker.addEventListener('message', (event: MessageEvent<WorkerResponse>) => {
+        if (
+          activeGeneration !== generation ||
+          activeWorker !== worker ||
+          source !== image.value ||
+          !enabled.value ||
+          document.hidden
+        ) {
+          return
+        }
+        const message = event.data
+        if (message.type === 'ready') {
+          if (state.value !== 'loading') return
+          clearWatchdog()
+          state.value = 'ready'
+          delegate.value = message.delegate
+          scheduleCapture(activeGeneration)
+        } else if (message.type === 'result') {
+          if (state.value !== 'ready' || !frameInFlight) return
+          clearWatchdog()
+          frameInFlight = false
+          faces.value = message.faces
+          frameSize.value = { width: message.width, height: message.height }
+          const now = performance.now()
+          resultTimes.push(now)
+          resultTimes = resultTimes.filter((time) => now - time <= 2000)
+          const windowMs = now - (resultTimes[0] ?? now)
+          fps.value = windowMs > 0 ? Math.round(((resultTimes.length - 1) * 1000) / windowMs) : null
+          scheduleCapture(activeGeneration, Math.max(0, FRAME_INTERVAL_MS - (now - frameStartedAt)))
+        } else {
+          fail(message.message)
+        }
+      })
+      const onWorkerError = () => {
+        if (activeGeneration !== generation) return
+        fail('Pemroses mesh wajah tidak dapat dijalankan pada browser ini.')
       }
-    })
-    activeWorker.addEventListener('error', () => {
-      if (activeGeneration !== generation) return
-      frameInFlight = false
-      state.value = 'unavailable'
-      errorMessage.value = 'Pemroses mesh wajah tidak dapat dijalankan pada browser ini.'
-    })
-    activeWorker.postMessage({
-      type: 'initialize',
-      modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
-      wasmLoaderPath,
-      wasmBinaryPath,
-    })
+      activeWorker.addEventListener('error', onWorkerError)
+      activeWorker.addEventListener('messageerror', onWorkerError)
+      armWatchdog(
+        activeGeneration,
+        INITIALIZE_TIMEOUT_MS,
+        'Memuat mesh wajah terlalu lama. Video kamera tetap berjalan.',
+      )
+      activeWorker.postMessage({
+        type: 'initialize',
+        modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
+        wasmLoaderPath,
+        wasmBinaryPath,
+        preferCpu,
+      })
+    } catch {
+      fail('Pemroses mesh wajah tidak dapat dijalankan pada browser ini.')
+    }
   }
 
   function onVisibilityChange(): void {
-    if (typeof document === 'undefined') return
-    if (document.hidden) {
-      if (frameTimer) clearTimeout(frameTimer)
-      frameTimer = undefined
-      faces.value = []
-      return
-    }
-    if (worker && state.value === 'ready') scheduleCapture(generation)
+    startForSource(image.value, enabled.value)
   }
 
   watch(
@@ -213,5 +274,9 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     stop()
   })
 
-  return { faces, state, fps, frameSize, delegate, errorMessage }
+  function retry(): void {
+    if (state.value === 'unavailable') startForSource(image.value, enabled.value, true)
+  }
+
+  return { faces, state, fps, frameSize, delegate, errorMessage, retry }
 }

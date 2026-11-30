@@ -28,7 +28,7 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
      (join `recognition_events.device_id` + `session_id`). Record manual dan
      record kamera lain tidak pernah menjadi sorotan scan kiosk ini.
    Push dalam proses: write path (tandai manual, keputusan recognition,
-   buka/tutup sesi) menaikkan versi via `display_notify`
+   buka/tutup sesi) menaikkan versi lab terkait via `display_notify`
    sehingga generator bangun dan query ulang segera (< 100 ms, bukan
    menunggu tick). Jaring pengaman: query ulang tiap ~10 detik tanpa
    perubahan (mencakup worker/proses lain yang NOTIFY-nya hilang) + ping
@@ -40,8 +40,11 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
    daemon thread `LISTEN "presensi_display_changed"` (`display_notify.py`:
    `start/stop_pg_display_listener`, dipasang di lifespan `main.py`,
    best-effort — tidak pernah crash). Write path yang sama memancarkan
-   `pg_notify_display_changed` saat commit, sehingga generator SSE di proses
-   lain bangun < 1 detik (poll `notifies(timeout=1.0)`, reconnect backoff).
+   `pg_notify_display_changed` saat commit, sehingga stream lab terkait di
+   proses lain membaca ulang lebih cepat. NOTIFY tanpa UUID lab yang valid
+   tetap disiarkan ke semua lab. Perpindahan perangkat/jadwal memberi sinyal
+   ke lab lama dan baru. Sinyal kondisi thread dibagi, tetapi perubahan lab
+   yang tidak terkait tidak memicu baca ulang basis data.
    Tanpa Postgres (sqlite/dev) listener dilewati; safety tick tetap
    menjamin delivery. Verifikasi nyata (Postgres 16 + 2 proses, DB scratch
    `presensi_push_e2e`, data sintetis, 2026-11-17): (1) NOTIFY via write-path
@@ -61,6 +64,22 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
    mengosongkan `students: []` (hitungan + spotlight tetap ada) agar roster
    penuh tidak pernah keluar untuk kiosk — frontend selalu memakai mode ini.
 
+## Sorotan singkat dan siswa berikutnya
+
+- Kartu konfirmasi hanya tampil untuk hasil hadir/terlambat dari Core pada
+  sesi aktif, selama sisa jendela empat detik dari waktu pencatatan. Pada SSE,
+  umur awal dihitung dari `server_time` dan `recorded_at` pada snapshot yang
+  sama, bukan selisih jam PC dengan server. Snapshot HTTP lama yang tidak
+  punya waktu server menggunakan waktu browser sebagai perkiraan.
+- Timer di browser mengembalikan panduan tanpa menunggu push berikutnya.
+  Snapshot yang mengulang hasil lama tidak mengulang timer. Hasil yang
+  kadaluarsa atau bertanggal masa depan tidak ditampilkan sebagai konfirmasi.
+  Hitungan sesi tidak terpengaruh. Polling 5 detik dapat melewatkan kartu
+  singkat; operator tetap dapat memeriksa catatan dan hitungan Core.
+- Status panduan/konfirmasi diumumkan lewat satu live region `role="status"`,
+  tanpa membacakan nama siswa. Ini perubahan tampilan, bukan perubahan API,
+  penyimpanan biometrik, kebijakan retensi, atau keputusan presensi.
+
 ## Keterbatasan yang diketahui
 
 - httpx `ASGITransport` mem-buffer seluruh body: SSE tak berujung tidak dapat
@@ -72,6 +91,12 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
 ## Pemulihan di pilot
 
 Dalam konfigurasi browser yang mendukung SSE fetch, setelah stream putus atau berakhir normal, kiosk mengambil snapshot dengan polling sekitar 5 detik sambil mencoba kembali koneksi SSE terautentikasi. Jeda percobaan ulang naik sampai maksimum 60 detik. Token yang gagal berotasi sementara dicoba ulang hanya sampai masa berlakunya habis. Ini bukan jaminan tampilan selalu terbaru selama jaringan putus; verifikasi pencatatan di Core API dan gunakan presensi manual bila status tak bisa dikonfirmasi. Uji skenario itu dalam [checklist Windows](windows-lab-pilot.md#4-target-dan-uji-lapangan) sebelum pilot ruang lab.
+
+Saat halaman dibuka kembali, sesi layar yang masih berlaku tidak meminta PIN
+hanya karena snapshot awal gagal. Layar mencoba membaca snapshot lagi tanpa
+membuka sesi baru; petugas juga dapat memilih **Coba sambungkan lagi**. Jika
+server menolak sesi atau waktunya habis, barulah layar kembali ke aktivasi.
+Setelah snapshot pulih, layar terhubung kembali ke satu aliran pembaruan.
 
 Frame JPEG dari agent yang berumur 3 detik atau lebih tidak dilayani sebagai gambar segar. MJPEG tidak mengirim ulang cache usang. Preview staf menandai status sumber tidak terverifikasi bila pemeriksaan terhenti; kiosk menyembunyikan video usang dan petunjuk pengenalan, lalu menampilkan lagi frame segar tanpa membuka stream kedua. Browser atau agent lama yang tidak melaporkan kesegaran masih mengikuti fallback lama. Jika indikator berhenti, cek status agent dan kamera fisik.
 

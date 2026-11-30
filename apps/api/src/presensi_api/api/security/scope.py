@@ -25,21 +25,28 @@ def is_admin(principal: AuthenticatedUser) -> bool:
     return RoleCode.ADMIN in principal.roles
 
 
+def _assignment_active_on(row: TeacherClassAssignment, on: date) -> bool:
+    return (row.starts_on is None or row.starts_on <= on) and (
+        row.ends_on is None or row.ends_on >= on
+    )
+
+
 def teacher_class_ids(
-    session: Session, user_id: UUID, on: date | None = None
+    session: Session,
+    user_id: UUID,
+    on: date | None = None,
+    *,
+    substitutes_only: bool = False,
 ) -> set[UUID]:
     on = on or date.today()
-    rows = session.scalars(
-        select(TeacherClassAssignment).where(TeacherClassAssignment.user_id == user_id)
-    ).all()
-    out: set[UUID] = set()
-    for row in rows:
-        if row.starts_on is not None and row.starts_on > on:
-            continue
-        if row.ends_on is not None and row.ends_on < on:
-            continue
-        out.add(row.class_id)
-    return out
+    query = select(TeacherClassAssignment).where(
+        TeacherClassAssignment.user_id == user_id
+    )
+    if substitutes_only:
+        query = query.where(TeacherClassAssignment.is_substitute.is_(True))
+    return {
+        row.class_id for row in session.scalars(query) if _assignment_active_on(row, on)
+    }
 
 
 def laborant_lab_ids(session: Session, user_id: UUID) -> set[UUID]:
@@ -56,13 +63,7 @@ def is_substitute_teacher(
 ) -> bool:
     on = on or date.today()
     row = session.get(TeacherClassAssignment, (user_id, class_id))
-    if row is None or not row.is_substitute:
-        return False
-    if row.starts_on is not None and row.starts_on > on:
-        return False
-    if row.ends_on is not None and row.ends_on < on:
-        return False
-    return True
+    return row is not None and row.is_substitute and _assignment_active_on(row, on)
 
 
 def schedule_read_allowed(

@@ -37,6 +37,7 @@ class SessionCacheBundle:
     model_name: str
     model_version: str
     students: tuple[CachedStudent, ...] = field(repr=False)
+    session_starts_at: datetime | None = None
 
     def __repr__(self) -> str:
         return (
@@ -106,11 +107,13 @@ def _template(value: object, model_name: str, model_version: str) -> FaceEmbeddi
         raise CacheSchemaError("Invalid cache template values.") from exc
     if not all(math.isfinite(item) for item in values):
         raise CacheSchemaError("Invalid cache template values.")
-    normalized = data.get("normalized") is True
-    if not normalized:
-        raise CacheSchemaError("Cache templates must be L2 normalized.")
     if candidate_model != model_name or candidate_version != model_version:
         raise CacheSchemaError("Cache template model version does not match the agent.")
+    normalized = data.get("normalized") is True
+    # Match the central gallery tolerance, accounting for stored float32
+    # precision, rather than trusting the payload's normalized flag alone.
+    if not normalized or not math.isclose(math.hypot(*values), 1.0, abs_tol=1e-3):
+        raise CacheSchemaError("Cache templates must be L2 normalized.")
     return FaceEmbedding(
         values=values,
         model_name=candidate_model,
@@ -125,6 +128,7 @@ def _students(
     if not isinstance(raw_roster, list):
         raise CacheSchemaError("Invalid cache field: roster.")
     students: list[CachedStudent] = []
+    embedding_dimensions: int | None = None
     for raw_student in raw_roster:
         student = _object(raw_student, "roster[]")
         raw_templates = student.get("templates")
@@ -138,6 +142,14 @@ def _students(
         templates = tuple(
             _template(item, model_name, model_version) for item in raw_templates
         )
+        for embedding in templates:
+            dimension = len(embedding.values)
+            if embedding_dimensions is None:
+                embedding_dimensions = dimension
+            elif dimension != embedding_dimensions:
+                # Reject the snapshot as a whole. Dropping one template
+                # would silently change the roster used to score candidates.
+                raise CacheSchemaError("Cache template dimensions do not match.")
         students.append(
             CachedStudent(
                 student_id=_uuid(student, "student_id"),
@@ -167,6 +179,9 @@ def parse_session_cache(
     if session_status not in ("active", "manual_override"):
         raise CacheSchemaError("Cache session is not active.")
     generated_at = _timestamp(data, "generated_at")
+    session_starts_at = (
+        _timestamp(data, "session_starts_at") if "session_starts_at" in data else None
+    )
     session_ends_at = _timestamp(data, "session_ends_at")
     expires_at = _timestamp(data, "expires_at")
     current_time = (now or datetime.now(UTC)).astimezone(UTC)
@@ -191,6 +206,7 @@ def parse_session_cache(
         expires_at <= current_time
         or generated_at > current_time
         or session_ends_at <= current_time
+        or (session_starts_at is not None and session_starts_at >= session_ends_at)
     ):
         raise CacheSchemaError("Cache is expired or has an invalid timestamp.")
     returned_model_name = _required_string(data, "model_name")
@@ -202,6 +218,7 @@ def parse_session_cache(
         session_id=_uuid(data, "session_id"),
         session_status=session_status,
         generated_at=generated_at,
+        session_starts_at=session_starts_at,
         session_ends_at=session_ends_at,
         expires_at=expires_at,
         model_name=returned_model_name,
@@ -290,12 +307,12 @@ class ActiveSessionCache:
             or max_offline_seconds > 86400
         ):
             raise ValueError("max_offline_seconds must be between 0 and 86400.")
-        current_time = (now or datetime.now(UTC)).astimezone(UTC)
         with self._lock:
             bundle = self._bundle
             if bundle is None:
                 return False
-            if (
+            current_time = (now or datetime.now(UTC)).astimezone(UTC)
+            if bundle.expires_at <= current_time or (
                 bundle.session_ends_at is not None
                 and bundle.session_ends_at <= current_time
             ):

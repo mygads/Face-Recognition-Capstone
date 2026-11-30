@@ -33,6 +33,7 @@ async function loginAsAdmin(page: Page): Promise<void> {
 }
 
 test('the newly rotated credential is visible read-only only until dismissal', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
   const name = 'Perangkat fixture kredensial'
   const dummy = randomUUID()
   let rotations = 0
@@ -82,13 +83,26 @@ test('the newly rotated credential is visible read-only only until dismissal', a
   })
   const panel = page.getByTestId('device-credential-dialog')
   const input = panel.getByTestId('device-token-value')
-  await open.click()
+  await open.press('Enter')
+  await expect(panel).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(panel.getByRole('button', { name: 'Batal' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(panel.getByRole('button', { name: 'Tutup kredensial' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
+  await expect(open).toBeFocused()
+  expect(rotations).toBe(0)
+  await open.press('Enter')
   await expect(input).toHaveCount(0)
   await panel.getByText('Token pernah dibuat, hilang, atau perlu diganti?').click()
   await panel.getByLabel('Alasan rotasi').fill('Uji rotasi tanpa menyimpan token')
   const visibleState = await (async () => {
     try {
       await panel.getByRole('button', { name: 'Rotasi dan tampilkan token baru' }).click()
+      await expect(input).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(input).toBeVisible()
       return await input.evaluate(
         (element: HTMLInputElement, expected) => ({
           matches: element.value === expected,

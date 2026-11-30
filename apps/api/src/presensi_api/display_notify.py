@@ -10,20 +10,26 @@ Cross-process push: write paths emit PostgreSQL
 ``NOTIFY presensi_display_changed, '<laboratory_id>'`` best-effort, and each
 API process runs a daemon thread (``start_pg_display_listener``, installed
 in ``main.py`` lifespan) that LISTENs on the same channel and bumps the
-in-process version on delivery. Without Postgres the listener is skipped
-and the periodic safety re-query still guarantees delivery.
+in-process version for that laboratory. Unscoped payloads broadcast.
+Without Postgres the listener is skipped and the periodic safety re-query
+still guarantees delivery.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import threading
 import time
+from uuid import UUID
 
 _CHANNEL = "presensi_display_changed"
 _lock = threading.Condition()
 _version = 0
+_broadcast_version = 0
+_lab_versions: dict[UUID, int] = {}
+_async_waiters: dict[UUID | None, set[asyncio.Future[None]]] = {}
 
 
 def display_notify_channel() -> str:
@@ -31,30 +37,91 @@ def display_notify_channel() -> str:
     return _CHANNEL
 
 
-def current_display_version() -> int:
-    with _lock:
+def _version_for(laboratory_id: UUID | None) -> int:
+    # Call while holding the shared condition lock.
+    if laboratory_id is None:
         return _version
+    return max(_broadcast_version, _lab_versions.get(laboratory_id, 0))
 
 
-def notify_display_changed() -> int:
-    """Bump the version and wake SSE generators in this process."""
-    global _version
+def current_display_version(laboratory_id: UUID | None = None) -> int:
+    with _lock:
+        return _version_for(laboratory_id)
+
+
+def notify_display_changed(laboratory_id: UUID | None = None) -> int:
+    """Mark one lab stale, or conservatively broadcast without a lab."""
+    global _version, _broadcast_version
     with _lock:
         _version += 1
+        if laboratory_id is None:
+            _broadcast_version = _version
+            # A broadcast supersedes every older scoped notification.
+            _lab_versions.clear()
+        else:
+            _lab_versions[laboratory_id] = _version
         _lock.notify_all()
-        return _version
+        if laboratory_id is None:
+            waiters = {future for group in _async_waiters.values() for future in group}
+            _async_waiters.clear()
+        else:
+            waiters = _async_waiters.pop(laboratory_id, set())
+            waiters.update(_async_waiters.pop(None, set()))
+        version = _version
+
+    for future in waiters:
+        try:
+            future.get_loop().call_soon_threadsafe(_wake_waiter, future)
+        except RuntimeError:
+            # Its loop closed concurrently with this notification.
+            pass
+    return version
 
 
-def wait_for_display_version(last_seen: int, timeout_seconds: float) -> int:
-    """Block until the version changes or the timeout elapses."""
+def wait_for_display_version(
+    last_seen: int, timeout_seconds: float, laboratory_id: UUID | None = None
+) -> int:
+    """Wait for a relevant change or the timeout, even if other labs wake us."""
     deadline = time.monotonic() + max(0.0, timeout_seconds)
     with _lock:
-        while _version == last_seen:
+        current = _version_for(laboratory_id)
+        while current == last_seen:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             _lock.wait(timeout=remaining)
-        return _version
+            current = _version_for(laboratory_id)
+        return current
+
+
+def _wake_waiter(future: asyncio.Future[None]) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
+async def wait_for_display_version_async(
+    last_seen: int, timeout_seconds: float, laboratory_id: UUID | None = None
+) -> int:
+    """Wait for change without occupying an executor thread per kiosk."""
+    loop = asyncio.get_running_loop()
+    with _lock:
+        current = _version_for(laboratory_id)
+        if current != last_seen or timeout_seconds <= 0:
+            return current
+        future: asyncio.Future[None] = loop.create_future()
+        _async_waiters.setdefault(laboratory_id, set()).add(future)
+    try:
+        await asyncio.wait_for(future, timeout_seconds)
+    except TimeoutError:
+        pass
+    finally:
+        with _lock:
+            group = _async_waiters.get(laboratory_id)
+            if group is not None:
+                group.discard(future)
+                if not group:
+                    _async_waiters.pop(laboratory_id, None)
+    return current_display_version(laboratory_id)
 
 
 def pg_notify_display_changed(session: object, laboratory_id: object) -> None:
@@ -108,13 +175,14 @@ def sqlalchemy_url_to_psycopg_dsn(url: str | None) -> str | None:
 
 
 def handle_pg_notification(payload: object) -> int:
-    """Terima satu NOTIFY Postgres dan bangunkan generator SSE proses ini.
-
-    Payload membawa laboratory_id (string); generator memfilter lewat
-    query+diff sehingga payload hanya dipakai sebagai pemicu bangun.
-    """
-    _ = payload
-    return notify_display_changed()
+    """Use a valid lab UUID; broadcast on an empty or legacy payload."""
+    laboratory_id = None
+    if isinstance(payload, str):
+        try:
+            laboratory_id = UUID(payload)
+        except ValueError:
+            pass
+    return notify_display_changed(laboratory_id)
 
 
 def _drain_pg_notifies(conn: object, *, timeout: float = 0.0) -> int:
