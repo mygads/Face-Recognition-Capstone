@@ -162,6 +162,7 @@ const hasVerifiedSelection = computed(
     loadedKioskLabId.value === labId.value &&
     (!deviceId.value || kiosks.value.some((kiosk) => kiosk.device_id === deviceId.value)),
 )
+const displayBoard = ref<HTMLElement | null>(null)
 const isRestoringDisplay = ref(Boolean(restoredSession))
 const isLoadingRestore = ref(false)
 const restoreUnavailable = ref(false)
@@ -237,7 +238,7 @@ let pollTimer: ReturnType<typeof setInterval> | undefined
 let activePoll: symbol | null = null
 let transportGeneration = 0
 let streamReconnectTimer: ReturnType<typeof setTimeout> | undefined
-let streamHandshakeTimer: ReturnType<typeof setTimeout> | undefined
+let streamWatchdogTimer: ReturnType<typeof setTimeout> | undefined
 let streamReconnectAttempts = 0
 let restoreRequest: AbortController | null = null
 let restoreRetryTimer: ReturnType<typeof setTimeout> | undefined
@@ -254,6 +255,7 @@ const SNAPSHOT_POLL_MS = 5000
 const SSE_RECONNECT_BASE_MS = 5000
 const SSE_RECONNECT_MAX_MS = 60_000
 const SSE_HANDSHAKE_TIMEOUT_MS = 8000
+const SSE_IDLE_TIMEOUT_MS = 40_000
 const RESTORE_RETRY_BASE_MS = 5000
 const RESTORE_RETRY_MAX_MS = 30_000
 const ROTATION_RETRY_BASE_MS = 5000
@@ -591,7 +593,8 @@ function stopSnapshotRestore(): void {
   restoreUnavailable.value = false
 }
 
-async function restoreSnapshot(): Promise<void> {
+async function restoreSnapshot(event?: MouseEvent): Promise<void> {
+  const trigger = event?.currentTarget
   const session = restoredSession
   if (!session || !isRestoringDisplay.value || isLoadingRestore.value || disposed) return
   if (
@@ -628,12 +631,25 @@ async function restoreSnapshot(): Promise<void> {
       expireDisplaySession()
       return
     }
+    const keepKeyboardContext = trigger && document.activeElement === trigger
     restoreRequest = null
     stopSnapshotRestore()
     applyPollSnapshot(snapshot)
     error.value = null
     connectStream()
     scheduleRotation(remaining / 1000)
+    if (keepKeyboardContext) {
+      await nextTick()
+      if (
+        !disposed &&
+        displayToken.value === session.token &&
+        deviceId.value === session.deviceId &&
+        labId.value === session.laboratoryId &&
+        (document.activeElement === document.body || document.activeElement === trigger)
+      ) {
+        displayBoard.value?.focus()
+      }
+    }
   } catch (err) {
     if (!isCurrent()) return
     if (isDisplayAuthError(err) || Date.now() >= session.expiresAt) {
@@ -722,9 +738,9 @@ function isDisplayAuthError(error: unknown): boolean {
   return error instanceof ApiError && [401, 403, 404].includes(error.status)
 }
 
-function clearSseHandshake(): void {
-  if (streamHandshakeTimer !== undefined) clearTimeout(streamHandshakeTimer)
-  streamHandshakeTimer = undefined
+function clearSseWatchdog(): void {
+  if (streamWatchdogTimer !== undefined) clearTimeout(streamWatchdogTimer)
+  streamWatchdogTimer = undefined
 }
 
 function clearSseReconnect(): void {
@@ -741,7 +757,7 @@ function stopPolling(): void {
 function disconnectStream(): void {
   transportGeneration += 1
   clearSseReconnect()
-  clearSseHandshake()
+  clearSseWatchdog()
   if (eventSource) {
     const source = eventSource
     eventSource = null
@@ -866,42 +882,55 @@ function connectAuthenticatedStream(reconnecting: boolean): void {
     streamState.value = 'sse'
     startHintPolling()
   }
-  // Both the first connection and subsequent retries can hang without
-  // delivering a snapshot. While retrying, keep the existing polling active.
-  streamHandshakeTimer = setTimeout(() => {
-    if (!isCurrent()) return
-    fetchAbort = null
-    streamHandshakeTimer = undefined
-    controller.abort()
-    startPolling()
-  }, SSE_HANDSHAKE_TIMEOUT_MS)
-  void streamDisplayUpdates(path, token, controller.signal, (event, data, done) => {
-    if (!isCurrent()) return
-    if (event === 'error' && data.includes('display_token_invalid')) {
-      done()
-      expireDisplaySession()
-      return
-    }
-    if (event !== 'snapshot' || !applySnapshotEvent(data)) return
-    clearSseHandshake()
-    clearSseReconnect()
-    if (streamState.value === 'polling') {
-      stopPolling()
-      streamState.value = 'sse'
-    }
-    streamReconnectAttempts = 0
-  }).then(
+  let established = false
+  function armWatchdog(timeout: number): void {
+    clearSseWatchdog()
+    streamWatchdogTimer = setTimeout(() => {
+      if (!isCurrent()) return
+      fetchAbort = null
+      streamWatchdogTimer = undefined
+      controller.abort()
+      startPolling()
+    }, timeout)
+  }
+  // A ping proves a transport is alive, but is not an initial snapshot.
+  armWatchdog(SSE_HANDSHAKE_TIMEOUT_MS)
+  void streamDisplayUpdates(
+    path,
+    token,
+    controller.signal,
+    (event, data, done) => {
+      if (!isCurrent()) return
+      if (event === 'error' && data.includes('display_token_invalid')) {
+        done()
+        expireDisplaySession()
+        return
+      }
+      if (event !== 'snapshot' || !applySnapshotEvent(data)) return
+      established = true
+      armWatchdog(SSE_IDLE_TIMEOUT_MS)
+      clearSseReconnect()
+      if (streamState.value === 'polling') {
+        stopPolling()
+        streamState.value = 'sse'
+      }
+      streamReconnectAttempts = 0
+    },
+    () => {
+      if (established && isCurrent()) armWatchdog(SSE_IDLE_TIMEOUT_MS)
+    },
+  ).then(
     () => {
       // A clean EOF still means that push updates stopped.
       if (!isCurrent()) return
       fetchAbort = null
-      clearSseHandshake()
+      clearSseWatchdog()
       startPolling()
     },
     (error: unknown) => {
       if (!isCurrent()) return
       fetchAbort = null
-      clearSseHandshake()
+      clearSseWatchdog()
       if (isDisplayAuthError(error)) {
         expireDisplaySession()
       } else if (reconnecting) {
@@ -1625,7 +1654,14 @@ onBeforeUnmount(() => {
       </div>
     </main>
 
-    <main v-else class="kiosk__board" data-testid="display-board">
+    <main
+      v-else
+      ref="displayBoard"
+      class="kiosk__board"
+      tabindex="-1"
+      aria-label="Layar presensi kiosk"
+      data-testid="display-board"
+    >
       <div class="kiosk__stage">
         <div class="kiosk__camera" aria-label="Bingkai kamera">
           <p class="kiosk__camera-badge">

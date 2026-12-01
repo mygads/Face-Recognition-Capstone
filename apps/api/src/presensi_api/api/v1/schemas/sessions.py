@@ -9,7 +9,7 @@ from presensi_api.api.v1.schemas.attendance import (
     AttendanceStatus,
     RecognitionOutcome,
 )
-from presensi_api.api.v1.schemas.common import ApiSchema
+from presensi_api.api.v1.schemas.common import ApiSchema, QueueSaturationState
 
 
 class AttendanceSessionCreateRequest(ApiSchema):
@@ -79,6 +79,7 @@ class SessionDashboardDevice(ApiSchema):
     camera_status: Literal["unknown", "online", "offline", "error", "disabled"]
     pending_events: int | None = None
     dead_letter_events: int | None = None
+    queue_saturation_state: QueueSaturationState = "unknown"
     last_seen_at: AwareDatetime | None
 
 

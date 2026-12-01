@@ -248,6 +248,53 @@ describe('sessions view', () => {
     }
   })
 
+  it('keeps retained sessions stale and blocks a late policy result until fresh reload', async () => {
+    let deliver!: (policy: { default_grace_period_minutes: number }) => void
+    api.getSessionOpeningPolicy.mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
+    const w = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+    try {
+      await flushPromises()
+      const reload = () =>
+        w
+          .findAll('button')
+          .find((b) => b.text() === 'Muat ulang')!
+          .trigger('click')
+      const opener = w.get<HTMLButtonElement>('[data-testid="open-session-schedule-1"]')
+      await opener.trigger('click')
+      api.listOpenableSchedules.mockRejectedValueOnce(new Error('temporary failure'))
+      await reload()
+      await flushPromises()
+      expect(w.get('[data-testid="sessions-list-stale"]').text()).toContain('Data sebelumnya')
+      expect(opener.element.disabled).toBe(true)
+      deliver({ default_grace_period_minutes: 23 })
+      await flushPromises()
+      expect(w.find('[data-testid="confirm-open-session"]').exists()).toBe(false)
+      expect(api.openAttendanceSession).not.toHaveBeenCalled()
+
+      await reload()
+      await flushPromises()
+      expect(w.find('[data-testid="sessions-list-stale"]').exists()).toBe(false)
+      expect(opener.element.disabled).toBe(false)
+      expect(api.getSessionOpeningPolicy).toHaveBeenCalledTimes(1)
+      expect(api.openAttendanceSession).not.toHaveBeenCalled()
+
+      api.getSessionOpeningPolicy.mockResolvedValueOnce({ default_grace_period_minutes: 7 })
+      await opener.trigger('click')
+      await flushPromises()
+      expect(w.get('[role="dialog"]').text()).toContain('toleransi 7 menit')
+
+      api.listAttendanceSessions.mockRejectedValueOnce(new Error('temporary failure'))
+      await reload()
+      await flushPromises()
+      const confirm = w.get<HTMLButtonElement>('[data-testid="confirm-open-session"]')
+      expect(confirm.element.disabled).toBe(true)
+      await confirm.trigger('click')
+      expect(api.openAttendanceSession).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+    }
+  })
+
   it.each(['Escape', 'Batal'])(
     'restores the opener when %s dismisses the delayed open dialog',
     async (method) => {
@@ -308,6 +355,39 @@ describe('sessions view', () => {
     const panel = wrapper.get('[data-testid="teacher-opening-preference"]')
     expect(panel.text()).toContain('Profil')
     expect(api.getOpeningPreference).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes an empty session roster from students hidden by a search', async () => {
+    api.getAttendanceSessionStatus.mockResolvedValue(overrideSession)
+    api.getSessionRoster.mockResolvedValueOnce([]).mockResolvedValue([
+      {
+        student_id: 'student-1',
+        student_number: 'S-001',
+        full_name: 'Siswa Satu',
+        record_status: null,
+      },
+    ])
+    const wrapper = mount(SessionsView, { global: { plugins: [teacherPinia()] } })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-testid^="show-status-"]').trigger('click')
+      await flushPromises()
+      const empty = 'Belum ada siswa di roster sesi ini.'
+      const noMatch = 'Tidak ada siswa yang cocok dengan pencarian atau filter.'
+      expect(wrapper.text()).toContain(empty)
+      expect(wrapper.text()).not.toContain(noMatch)
+      expect(wrapper.find('[data-testid^="edit-attendance-"]').exists()).toBe(false)
+
+      await wrapper.get('[data-testid^="show-status-"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Siswa Satu')
+      await wrapper.get('[data-testid="roster-search"]').setValue('not-a-student')
+      expect(wrapper.text()).toContain(noMatch)
+      expect(wrapper.text()).not.toContain(empty)
+      expect(api.markManualAttendance).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('retries only the roster read after an acknowledged manual mark', async () => {
@@ -719,6 +799,7 @@ describe('session roster overview', () => {
           student_number: 'S-001',
           full_name: 'Siswa Satu',
           record_status: 'present',
+          record_note: 'Catatan sintetis',
         },
       ])
       const permissions = correctionGranted
@@ -739,6 +820,18 @@ describe('session roster overview', () => {
       expect(historyStatus.text()).toBe('Pembaruan riwayat tidak aktif')
       const canCorrect = status === 'closed' && correctionGranted
       expect(banner.text()).toContain(canCorrect ? 'Akses koreksi terbatas' : 'Akses baca riwayat')
+      const roster = wrapper.get('[data-testid="roster-table"]')
+      const columns = roster.findAll('th').map((header) => header.text())
+      const noteColumn = columns.indexOf('Catatan')
+      expect(noteColumn).toBeGreaterThanOrEqual(0)
+      expect(columns).not.toContain('Verifikasi')
+      expect(roster.get('[data-testid="roster-row"]').findAll('td')[noteColumn].text()).toBe(
+        'Catatan sintetis',
+      )
+      const hint = wrapper.get('.st-datatable__mobile-hint').text()
+      expect(hint).toContain('Geser tabel ke samping')
+      expect(hint.includes('aksi')).toBe(canCorrect)
+      expect(columns.includes('Aksi')).toBe(canCorrect)
       expect(wrapper.find('[data-testid="edit-attendance-student-1"]').exists()).toBe(canCorrect)
       wrapper.unmount()
     },

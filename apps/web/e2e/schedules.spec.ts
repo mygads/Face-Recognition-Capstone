@@ -53,6 +53,7 @@ async function loginAsAdmin(page: Page): Promise<void> {
 }
 
 test('shows schedule conflict and saves a corrected schedule', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
   // Fallback generik DULU agar request yang belum di-stub tidak jatuh ke API dev lokal (401 -> logout).
   await page.route('**/api/v1/**', (route) => {
     return route.fulfill({
@@ -62,6 +63,8 @@ test('shows schedule conflict and saves a corrected schedule', async ({ page }) 
   })
   let schedule: Record<string, unknown> | null = null
   let createAttempt = 0
+  let releaseSave!: () => void
+  const holdSave = new Promise<void>((resolve) => (releaseSave = resolve))
   const timestamp = '2026-10-01T00:00:00Z'
 
   await page.route('**/api/v1/classes**', (route) =>
@@ -127,6 +130,7 @@ test('shows schedule conflict and saves a corrected schedule', async ({ page }) 
           },
         })
       }
+      await holdSave
       const body = request.postDataJSON() as Record<string, unknown>
       schedule = {
         ...body,
@@ -151,7 +155,8 @@ test('shows schedule conflict and saves a corrected schedule', async ({ page }) 
   })
 
   await loginAsAdmin(page)
-  await page.getByTestId('schedules-link').click()
+  await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+  await page.getByTestId('schedules-link').press('Enter')
   await expect(page.getByRole('heading', { name: 'Jadwal praktikum' })).toBeVisible()
   await page.getByRole('button', { name: 'Tambah Jadwal' }).click()
   await page.getByLabel('Nama pertemuan').fill('Praktikum Biologi')
@@ -161,14 +166,39 @@ test('shows schedule conflict and saves a corrected schedule', async ({ page }) 
   await page.getByLabel('Jam Mulai').fill('09:00')
   await page.getByLabel('Jam Selesai').fill('10:00')
 
-  await page.getByRole('button', { name: 'Simpan jadwal' }).click()
+  const save = page.getByRole('button', { name: 'Simpan jadwal' })
+  const start = page.getByLabel('Jam Mulai')
+  await start.fill('')
+  await save.press('Enter')
+  await expect(start).toBeFocused({ timeout: 1000 })
+  expect(createAttempt).toBe(0)
+  await expect(page.getByLabel('Nama pertemuan')).toHaveValue('Praktikum Biologi')
+  const finish = page.getByLabel('Jam Selesai')
+  await start.fill('09:00')
+  await finish.fill('')
+  await save.press('Enter')
+  await expect(finish).toBeFocused({ timeout: 1000 })
+  expect(createAttempt).toBe(0)
+  await finish.fill('10:00')
+  await save.press('Enter')
   await expect(page.getByRole('alert')).toContainText('Jadwal bertabrakan')
   await page.getByLabel('Jam Mulai').fill('10:00')
   await page.getByLabel('Jam Selesai').fill('11:00')
-  await page.getByRole('button', { name: 'Simpan jadwal' }).click()
+  try {
+    await save.press('Enter')
+    await expect.poll(() => createAttempt).toBe(2)
+    await expect(page.getByRole('button', { name: 'Menyimpan…' })).toBeDisabled()
+    await page
+      .locator('#schedule-editor-form')
+      .evaluate((form: HTMLFormElement) => form.requestSubmit())
+    expect(createAttempt).toBe(2)
+  } finally {
+    releaseSave()
+  }
 
   await expect(page.getByRole('heading', { name: 'Praktikum Biologi' })).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(createAttempt).toBe(2)
 })
 
 test('failed schedule search hides stale actions and retries with the keyboard', async ({

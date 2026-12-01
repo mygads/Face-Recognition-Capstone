@@ -90,7 +90,7 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
 
 ## Pemulihan di pilot
 
-Dalam konfigurasi browser yang mendukung SSE fetch, setelah stream putus atau berakhir normal, kiosk mengambil snapshot dengan polling sekitar 5 detik sambil mencoba kembali koneksi SSE terautentikasi. Jeda percobaan ulang naik sampai maksimum 60 detik. Token yang gagal berotasi sementara dicoba ulang hanya sampai masa berlakunya habis. Ini bukan jaminan tampilan selalu terbaru selama jaringan putus; verifikasi pencatatan di Core API dan gunakan presensi manual bila status tak bisa dikonfirmasi. Uji skenario itu dalam [checklist Windows](windows-lab-pilot.md#4-target-dan-uji-lapangan) sebelum pilot ruang lab.
+Dalam konfigurasi browser yang mendukung SSE fetch, kiosk beralih ke polling sekitar 5 detik sambil mencoba kembali SSE terautentikasi jika stream putus, berakhir normal, atau diam selama 40 detik tanpa snapshot valid maupun ping Core. Ping tidak memperpanjang batas 8 detik untuk menerima snapshot pertama. Peramban lama yang memakai EventSource tidak memakai batas diam ini. Jeda percobaan ulang naik sampai maksimum 60 detik. Token yang gagal berotasi sementara dicoba ulang hanya sampai masa berlakunya habis. Ini bukan jaminan tampilan selalu terbaru selama jaringan putus; verifikasi pencatatan di Core API dan gunakan presensi manual bila status tak bisa dikonfirmasi. Uji skenario itu dalam [checklist Windows](windows-lab-pilot.md#4-target-dan-uji-lapangan) sebelum pilot ruang lab.
 
 Saat halaman dibuka kembali, sesi layar yang masih berlaku tidak meminta PIN
 hanya karena snapshot awal gagal. Layar mencoba membaca snapshot lagi tanpa

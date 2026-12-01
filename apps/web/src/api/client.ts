@@ -915,6 +915,7 @@ export async function streamDisplayUpdates(
   token: string,
   signal: AbortSignal,
   onEvent: DisplayStreamEventHandler,
+  onPing?: () => void,
 ): Promise<void> {
   let done = false
   const finish = (): void => {
@@ -953,8 +954,8 @@ export async function streamDisplayUpdates(
         buffer = buffer.slice(boundary + 1)
         if (line === '') {
           currentEvent = 'message'
-        } else if (line.startsWith(':')) {
-          // komentar/ping SSE: abaikan
+        } else if (line === ': ping') {
+          onPing?.()
         } else if (line.startsWith('event:')) {
           currentEvent = line.slice(6).trim() || 'message'
         } else if (line.startsWith('data:')) {

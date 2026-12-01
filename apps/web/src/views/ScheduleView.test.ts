@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import ScheduleView from './ScheduleView.vue'
 
@@ -18,10 +19,13 @@ const api = vi.hoisted(() => ({
 
 vi.mock('../api/client', () => ({
   ApiError: class ApiError extends Error {
-    details?: { field: string; message: string }[]
-    constructor(message: string) {
+    constructor(
+      readonly status: number,
+      readonly code: string,
+      message: string,
+      readonly details?: { field: string; message: string }[],
+    ) {
       super(message)
-      this.details = []
     }
   },
   ...api,
@@ -414,9 +418,10 @@ describe('schedule view (Stitch B02-09/10)', () => {
   })
 
   it('menampilkan saran lab alternatif saat jadwal bertabrakan', async () => {
-    const { ApiError } = await import('../api/client')
     api.createSchedule.mockRejectedValueOnce(
-      new (ApiError as unknown as new (message: string) => Error)(
+      new ApiError(
+        409,
+        'schedule_conflict',
         'Jadwal bertabrakan untuk kelas, laboratorium, atau guru pada waktu yang sama.',
       ),
     )
@@ -435,10 +440,17 @@ describe('schedule view (Stitch B02-09/10)', () => {
     await selects[0].setValue('class-1')
     await selects[2].setValue('lab-1')
     await wrapper.find('input[name="subject"]').setValue('Uji Konflik')
-    await wrapper
-      .findAll('button')
-      .find((b) => b.text() === 'Simpan jadwal')!
-      .trigger('click')
+    const start = dialog.get<HTMLInputElement>('input[name="start_time"]')
+    const effectiveFrom = dialog.get<HTMLInputElement>('input[name="effective_from"]')
+    const [defaultTime, defaultDate] = [start.element.value, effectiveFrom.element.value]
+    await start.setValue('')
+    await effectiveFrom.setValue('')
+    await dialog.get('#schedule-editor-form').trigger('submit')
+    expect(wrapper.get('[role="alert"]').text()).toContain('Jam Mulai, Tanggal Mulai Berlaku')
+    expect(api.createSchedule).not.toHaveBeenCalled()
+    await start.setValue(defaultTime)
+    await effectiveFrom.setValue(defaultDate)
+    await dialog.get('#schedule-editor-form').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('Jadwal bertabrakan')
     expect(wrapper.text()).toContain('Jika hanya laboratorium yang bentrok')
@@ -503,6 +515,178 @@ describe('schedule view (Stitch B02-09/10)', () => {
     })
     wrapper.unmount()
   })
+
+  const indeterminateResponses = [
+    [
+      'jaringan putus',
+      () =>
+        api.duplicateSchedule.mockRejectedValueOnce(
+          new ApiError(0, 'network_error', 'Koneksi putus.'),
+        ),
+    ],
+    [
+      'waktu habis',
+      () =>
+        api.duplicateSchedule.mockRejectedValueOnce(
+          new ApiError(408, 'request_timeout', 'Waktu habis.'),
+        ),
+    ],
+    [
+      'kegagalan server',
+      () =>
+        api.duplicateSchedule.mockRejectedValueOnce(
+          new ApiError(500, 'internal_error', 'Kesalahan server.'),
+        ),
+    ],
+    [
+      'JSON rusak',
+      () => api.duplicateSchedule.mockRejectedValueOnce(new SyntaxError('invalid JSON')),
+    ],
+    [
+      'respons jumlah tidak lengkap',
+      () =>
+        api.duplicateSchedule.mockResolvedValueOnce({ source: schedule, duplicates: [schedule] }),
+    ],
+    [
+      'respons isi tidak lengkap',
+      () =>
+        api.duplicateSchedule.mockResolvedValueOnce({
+          source: schedule,
+          duplicates: [schedule, { ...schedule, subject: ' ' }, schedule],
+        }),
+    ],
+  ] as const
+
+  it.each(indeterminateResponses)(
+    'membekukan draf dan meminta verifikasi bila hasil salinan belum pasti: %s',
+    async (_name, setResponse) => {
+      const r = router()
+      await r.push('/app/schedules')
+      const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+      try {
+        await flushPromises()
+        setResponse()
+        const submit = () => w.get('[data-testid="submit-schedule-duplicate"]')
+        const form = () => w.get('#duplicate-schedule-form')
+        const confirm = () => w.get<HTMLInputElement>('[data-testid="confirm-duplicate-not-saved"]')
+        const date = () => w.get<HTMLInputElement>('[data-testid="duplicate-start-date"]')
+        const weeks = () => w.get<HTMLInputElement>('[data-testid="duplicate-weeks"]')
+        await w.get('[data-testid="duplicate-schedule-sch-1"]').trigger('click')
+        await weeks().setValue('3')
+        const first = date().element.value
+        await submit().trigger('click')
+        await flushPromises()
+
+        expect(w.get('[role="alert"]').text()).toContain('Server mungkin sudah menyimpan salinan')
+        expect(w.get('[role="alert"]').text()).toContain('di tab lain')
+        expect(w.text()).not.toContain('jadwal berhasil dibuat')
+        expect(w.text()).toContain('3 pertemuan akan dibuat')
+        expect(date().element.disabled).toBe(true)
+        expect(weeks().element.disabled).toBe(true)
+        expect(w.get<HTMLFieldSetElement>('.st-duplicate-mode').element.disabled).toBe(true)
+        expect(confirm().element.checked).toBe(false)
+        expect(submit().attributes('disabled')).toBeDefined()
+        await form().trigger('submit')
+        expect(api.duplicateSchedule).toHaveBeenCalledTimes(1)
+
+        await confirm().setValue(true)
+        expect(date().element.disabled).toBe(true)
+        expect(weeks().element.disabled).toBe(true)
+        expect(submit().attributes('disabled')).toBeUndefined()
+        expect(api.duplicateSchedule).toHaveBeenCalledTimes(1)
+
+        await form().trigger('submit')
+        await flushPromises()
+        expect(api.duplicateSchedule.mock.calls).toEqual([
+          ['sch-1', { start_date: first, additional_weeks: 3 }],
+          ['sch-1', { start_date: first, additional_weeks: 3 }],
+        ])
+        expect(w.text()).toContain('3 jadwal berhasil dibuat')
+        expect(w.find('#duplicate-schedule-form').exists()).toBe(false)
+      } finally {
+        w.unmount()
+      }
+    },
+  )
+
+  it('mempertahankan tanggal akhir yang dibekukan saat dialog dibuka ulang dan meminta verifikasi baru', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      api.duplicateSchedule
+        .mockRejectedValueOnce(new TypeError('network'))
+        .mockRejectedValueOnce(new TypeError('network'))
+      const duplicate = () => w.get('[data-testid="duplicate-schedule-sch-1"]')
+      const confirm = () => w.get<HTMLInputElement>('[data-testid="confirm-duplicate-not-saved"]')
+      const form = () => w.get('#duplicate-schedule-form')
+      const through = () => w.get<HTMLInputElement>('[data-testid="duplicate-through-date"]')
+      await duplicate().trigger('click')
+      const first = w.get<HTMLInputElement>('[data-testid="duplicate-start-date"]').element.value
+      const end = addDays(first, 14)
+      await w.get('input[type="radio"][value="through"]').setValue('through')
+      await through().setValue(end)
+      await form().trigger('submit')
+      await flushPromises()
+      expect(through().element.disabled).toBe(true)
+      await confirm().setValue(true)
+      await w.get('[role="dialog"] button[aria-label="Tutup"]').trigger('click')
+      await duplicate().trigger('click')
+      expect(through().element.disabled).toBe(true)
+      expect(through().element.value).toBe(end)
+      expect(confirm().element.checked).toBe(false)
+      await form().trigger('submit')
+      expect(api.duplicateSchedule).toHaveBeenCalledTimes(1)
+
+      await confirm().setValue(true)
+      await form().trigger('submit')
+      await flushPromises()
+      expect(api.duplicateSchedule.mock.calls).toEqual([
+        ['sch-1', { start_date: first, through_date: end }],
+        ['sch-1', { start_date: first, through_date: end }],
+      ])
+      expect(confirm().element.checked).toBe(false)
+      await form().trigger('submit')
+      expect(api.duplicateSchedule).toHaveBeenCalledTimes(2)
+    } finally {
+      w.unmount()
+    }
+  })
+
+  it('tetap menampilkan konflik resmi 409 dan mengizinkan perubahan draf', async () => {
+    const r = router()
+    await r.push('/app/schedules')
+    const w = mount(ScheduleView, { global: { plugins: [piniaTeacher(), r] } })
+    try {
+      await flushPromises()
+      api.duplicateSchedule.mockRejectedValueOnce(
+        new ApiError(409, 'schedule_conflict', 'Pertemuan bertabrakan. Ganti tanggal.'),
+      )
+      await w.get('[data-testid="duplicate-schedule-sch-1"]').trigger('click')
+      const weeks = w.get<HTMLInputElement>('[data-testid="duplicate-weeks"]')
+      const date = w.get<HTMLInputElement>('[data-testid="duplicate-start-date"]')
+      await weeks.setValue('3')
+      await w.get('#duplicate-schedule-form').trigger('submit')
+      await flushPromises()
+      expect(w.get('[role="alert"]').text()).toBe('Pertemuan bertabrakan. Ganti tanggal.')
+      expect(w.find('[data-testid="confirm-duplicate-not-saved"]').exists()).toBe(false)
+      expect(weeks.element.disabled).toBe(false)
+      expect(date.element.disabled).toBe(false)
+      const newDate = addDays(date.element.value, 7)
+      await date.setValue(newDate)
+      expect(api.duplicateSchedule).toHaveBeenCalledTimes(1)
+      await w.get('#duplicate-schedule-form').trigger('submit')
+      await flushPromises()
+      expect(api.duplicateSchedule).toHaveBeenLastCalledWith('sch-1', {
+        start_date: newDate,
+        additional_weeks: 3,
+      })
+      expect(w.text()).toContain('3 jadwal berhasil dibuat')
+    } finally {
+      w.unmount()
+    }
+  })
 })
 
 it.each([true, false])(
@@ -541,9 +725,8 @@ it.each([true, false])(
       api.listScheduleTeachers.mockRejectedValueOnce(new Error('Network error'))
       await date.setValue('2026-12-02')
       await flushPromises()
-      const save = () =>
-        dialog.findAll('button').find((button) => button.text() === 'Simpan jadwal')!
-      await save().trigger('click')
+      const form = dialog.get('#schedule-editor-form')
+      await form.trigger('submit')
       await flushPromises()
       expect(api.createSchedule).not.toHaveBeenCalled()
       expect(api.updateSchedule).not.toHaveBeenCalled()
@@ -561,7 +744,7 @@ it.each([true, false])(
         'Praktikum yang belum disimpan',
       )
       if (!stillEligible) {
-        await save().trigger('click')
+        await form.trigger('submit')
         await flushPromises()
       }
       expect(api.createSchedule).not.toHaveBeenCalled()

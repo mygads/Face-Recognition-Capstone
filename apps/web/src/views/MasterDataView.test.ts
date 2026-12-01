@@ -708,6 +708,9 @@ describe('master data view (Stitch B02)', () => {
       .find((b) => b.text().includes('Impor Siswa'))!
       .trigger('click')
     await flushPromises()
+    const numberGuidance = wrapper.get('[data-testid="student-import-number-guidance"]')
+    expect(numberGuidance.text()).toContain('NIS/NISN sebagai teks')
+    expect(numberGuidance.text()).toContain('Bandingkan nomor pada pratinjau')
     const file = new File(['NIS,Nama,Kelas\nS-900,,UNKNOWN'], 'students.csv', { type: 'text/csv' })
     const fileInput = wrapper.find('input[type="file"]')
     Object.defineProperty(fileInput.element, 'files', { value: [file] })

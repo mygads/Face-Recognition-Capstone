@@ -99,6 +99,7 @@ class CoreApiClient:
         self._cache_path = session_cache_path or settings.cache_path
         self._heartbeat_metadata = heartbeat_metadata or {}
         self._last_heartbeat_expiry: datetime | None = None
+        self._queue_saturation_supported = False
         self._camera_status_provider: Callable[[], str] | None = None
         self._camera_metrics_provider: Callable[[], dict[str, object]] | None = None
         self._latency_summary_provider: Callable[[], dict[str, float] | None] | None = (
@@ -200,6 +201,19 @@ class CoreApiClient:
                 payload.pop("queue_status", None)
             else:
                 payload["queue_status"] = queue_status
+        # Old Core accepts the known counts, but rejects extra queue fields.
+        # Send saturation only after an authenticated ACK has advertised support.
+        wire_queue_status = payload.get("queue_status")
+        if isinstance(wire_queue_status, dict) and not self._queue_saturation_supported:
+            payload["queue_status"] = {
+                key: value
+                for key, value in wire_queue_status.items()
+                if key != "is_saturated"
+            }
+        # A rollout/rollback or invalid ACK invalidates the negotiation. The next
+        # scheduled heartbeat uses the legacy payload, rather than retrying a
+        # heartbeat whose result might be uncertain.
+        self._queue_saturation_supported = False
         response = self._request(
             "POST",
             f"/api/v1/devices/{self.device_id}/device-heartbeat",
@@ -208,6 +222,11 @@ class CoreApiClient:
         expiry: datetime | None = None
         try:
             response_payload = response.json()
+            self._queue_saturation_supported = (
+                response.status_code == 200
+                and isinstance(response_payload, dict)
+                and response_payload.get("queue_saturation_supported") is True
+            )
             raw_expiry = (
                 response_payload.get("credential_expires_at")
                 if isinstance(response_payload, dict)

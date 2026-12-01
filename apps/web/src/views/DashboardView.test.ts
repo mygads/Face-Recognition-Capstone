@@ -138,6 +138,50 @@ beforeEach(() => {
 })
 
 describe('dashboard admin ala Stitch B01-03', () => {
+  it('uses explicit per-lab capacity instead of counts and does not report a full queue as ready', async () => {
+    api.listLaboratories.mockResolvedValue({
+      items: [...labs, { id: 'lab-other', code: 'L2', name: 'Lab Lain', is_active: true }],
+    })
+    api.listDevices.mockResolvedValue({
+      items: [
+        { ...devices[0], queue_saturation_state: 'full', pending_events: 1 },
+        {
+          ...devices[0],
+          device_id: 'dev-stale',
+          queue_saturation_state: 'stale',
+          pending_events: 60,
+          laboratory_id: 'lab-other',
+          laboratory_name: 'Lab Lain',
+        },
+        { ...devices[0], device_id: 'dev-available', queue_saturation_state: 'available' },
+        { ...devices[0], device_id: 'dev-legacy', pending_events: 500, dead_letter_events: 0 },
+      ],
+      pagination: { total: 4 },
+    })
+    const wrapper = mount(DashboardView, {
+      global: { plugins: [piniaWith(adminAccount), testRouter()] },
+    })
+    try {
+      await flushPromises()
+      const summary = wrapper.get('[data-testid="dashboard-queue-saturation"]')
+      expect(summary.text()).toContain('Antrean penuh: 1 perangkat')
+      expect(summary.text()).toContain('Antrean belum penuh: 1 perangkat')
+      expect(summary.text()).toContain('Laporan kapasitas antrean kedaluwarsa: 1 perangkat')
+      expect(summary.text()).toContain('Kapasitas antrean belum dilaporkan: 1 perangkat')
+      expect(summary.text()).toContain(
+        'Gunakan presensi manual jika kehadiran belum tercatat di Core.',
+      )
+      expect(wrapper.get('[data-testid="dashboard-device-kpi"]').text()).toContain('3 / 4')
+      await wrapper.get('select[aria-label="Filter laboratorium"]').setValue('lab-other')
+      expect(summary.text()).toContain('Laporan kapasitas antrean kedaluwarsa')
+      expect(summary.text()).not.toContain('Gunakan presensi manual')
+      expect(summary.text()).not.toContain('Antrean belum penuh')
+      expect(summary.text()).not.toContain('Kapasitas antrean belum dilaporkan')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('menampilkan KPI, kartu lab, dan aksi operasional', async () => {
     const wrapper = mount(DashboardView, {
       global: { plugins: [piniaWith(adminAccount), testRouter()] },
@@ -395,6 +439,7 @@ describe('dashboard laboran ala Stitch B01-06/B01-07', () => {
           device_id: 'dev-backlog',
           name: 'Kamera Antrean Penuh',
           health_status: 'warning',
+          queue_saturation_state: 'full',
           last_seen_at: recent,
           pending_events: 50,
           dead_letter_events: 0,
@@ -437,6 +482,11 @@ describe('dashboard laboran ala Stitch B01-06/B01-07', () => {
       expect(wrapper.text()).toContain('54 menunggu')
       expect(wrapper.text()).toContain('2 gagal dikirim')
       expect(wrapper.text()).toContain('3 dari 5 perangkat')
+      expect(wrapper.text()).toContain('Antrean penuh: 1 perangkat')
+      expect(wrapper.text()).toContain('Kapasitas antrean belum dilaporkan: 4 perangkat')
+      expect(wrapper.get('[data-testid="dashboard-queue-full-guidance"]').text()).toBe(
+        'Antrean penuh. Gunakan presensi manual jika kehadiran belum tercatat di Core.',
+      )
       expect(wrapper.text()).not.toContain('99 gagal dikirim')
       const cameraRows = wrapper.findAll('.st-listrow').map((row) => row.text())
       expect(cameraRows.find((row) => row.includes('Pintu Masuk 01'))).toContain('Kamera siap')

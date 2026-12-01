@@ -114,6 +114,84 @@ describe('device installation setup', () => {
     })
   })
 
+  it.each([
+    [
+      'full',
+      'full',
+      'Antrean penuh. Gunakan presensi manual jika kehadiran belum tercatat di Core.',
+    ],
+    ['available', 'available', 'Antrean belum penuh'],
+    ['stale', 'stale', 'Laporan kapasitas antrean kedaluwarsa'],
+    ['future-state', 'unknown', 'Kapasitas antrean belum dilaporkan'],
+    [undefined, 'unknown', 'Kapasitas antrean belum dilaporkan'],
+  ])(
+    'shows queue capacity without inferring it from delivery counts (%s)',
+    async (wire, state, copy) => {
+      api.listDevices.mockResolvedValue({
+        items: [
+          {
+            ...device,
+            camera_enabled: true,
+            camera_status: 'online',
+            last_seen_at: '2026-11-06T06:20:00Z',
+            health_status: wire === 'full' ? 'warning' : 'online',
+            pending_events: wire === 'full' ? 1 : 50,
+            dead_letter_events: 0,
+            ...(wire === undefined ? {} : { queue_saturation_state: wire }),
+          },
+        ],
+        pagination: { total: 1, limit: 10, offset: 0 },
+      })
+      const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
+      try {
+        await flushPromises()
+        const cell = wrapper.get('[data-testid="device-queue-saturation"]')
+        expect(cell.text()).toBe(copy)
+        expect(cell.attributes('data-state')).toBe(state)
+        expect(wrapper.get('[data-label="Status"] > span').text()).toBe(
+          wire === 'full' ? 'Perlu perhatian' : 'Online',
+        )
+        expect(wrapper.text().includes('Gunakan presensi manual')).toBe(wire === 'full')
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('hides capacity guidance when the inventory refresh fails; only a fresh read restores it', async () => {
+    const full = {
+      ...device,
+      camera_enabled: true,
+      camera_status: 'online',
+      health_status: 'warning',
+      last_seen_at: '2026-11-06T06:20:00Z',
+      queue_saturation_state: 'full',
+    }
+    const first = { items: [full], pagination: { total: 1, limit: 10, offset: 0 } }
+    const selector = '[data-testid="device-queue-saturation"]'
+    api.listDevices.mockResolvedValue(first)
+    const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
+    try {
+      await flushPromises()
+      expect(wrapper.get(selector).attributes('data-state')).toBe('full')
+      api.listDevices.mockRejectedValueOnce(new Error('Inventory offline'))
+      await wrapper.get('form[role="search"]').trigger('submit')
+      await flushPromises()
+      expect(wrapper.find(selector).exists()).toBe(false)
+      expect(wrapper.text()).not.toContain('Gunakan presensi manual')
+      api.listDevices.mockResolvedValueOnce({
+        ...first,
+        items: [{ ...full, queue_saturation_state: 'stale' }],
+      })
+      await wrapper.get('[data-testid="retry-device-inventory"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.get(selector).attributes('data-state')).toBe('stale')
+      expect(wrapper.text()).not.toContain('Gunakan presensi manual')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('recovers the edit laboratory catalogue without trusting stale options or changing the binding', async () => {
     const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()] } })
     const findButton = (name: string) =>
@@ -490,6 +568,153 @@ describe('device installation setup', () => {
     }
   })
 
+  it('does not show an empty inventory as a successful first read after a request fails', async () => {
+    api.listDevices.mockRejectedValueOnce(new Error('inventory read failed'))
+    const wrapper = mount(DevicesView, {
+      global: { plugins: [adminPinia()], stubs: ['RouterLink'] },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.get('[data-testid="device-inventory-warning"]').text()).toContain(
+        'Daftar perangkat belum dapat dimuat',
+      )
+      expect(wrapper.text()).not.toContain('Belum ada perangkat dalam daftar ini.')
+      await wrapper.get('[data-testid="retry-device-inventory"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="device-inventory-warning"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain(device.name)
+      expect(api.listDevices.mock.calls).toHaveLength(2)
+      expect(api.getAiReadiness).toHaveBeenCalledOnce()
+      expect(api.getDeviceRuntimeConfiguration).not.toHaveBeenCalled()
+      expect(api.setDeviceCameraEnabled).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('labels retained inventory and does not clear its warning on an obsolete filter response', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    const firstReadAt = '2026-12-01T10:00:00.000Z'
+    vi.setSystemTime(new Date(firstReadAt))
+    const online = {
+      ...device,
+      camera_enabled: true,
+      health_status: 'online',
+      camera_status: 'online',
+      last_seen_at: '2026-12-01T09:59:00Z',
+    }
+    const inventory = (items: (typeof online)[]) => ({ items, pagination: { total: items.length } })
+    api.listDevices.mockResolvedValue(inventory([online]))
+    const wrapper = mount(DevicesView, {
+      global: { plugins: [adminPinia()], stubs: ['RouterLink'] },
+    })
+    let finishOldRetry!: (result: ReturnType<typeof inventory>) => void
+    let finishMatchingRetry!: (result: ReturnType<typeof inventory>) => void
+    try {
+      await flushPromises()
+      vi.setSystemTime(new Date('2026-12-01T10:03:00Z'))
+      api.listDevices.mockRejectedValueOnce(new Error('offline filter read failed'))
+      const filter = wrapper.get('select[aria-label="Filter status perangkat"]')
+      await filter.setValue('offline')
+      await flushPromises()
+      const warning = () => wrapper.get('[data-testid="device-inventory-warning"]')
+      const retry = () => wrapper.get('[data-testid="retry-device-inventory"]')
+      expect(warning().text()).toContain('data terakhir')
+      expect(warning().text()).toContain('belum cocok dengan filter')
+      expect(warning().get('time').attributes('datetime')).toBe(firstReadAt)
+      expect(wrapper.get('[aria-label="Status sebelumnya: Online"]').classes()).not.toContain(
+        'status-badge--online',
+      )
+
+      api.listDevices.mockReturnValueOnce(new Promise((resolve) => (finishOldRetry = resolve)))
+      await retry().trigger('click')
+      expect(retry().attributes('aria-busy')).toBe('true')
+      const count = api.listDevices.mock.calls.length
+      await retry().trigger('click')
+      expect(api.listDevices).toHaveBeenCalledTimes(count)
+      expect(warning().get('time').attributes('datetime')).toBe(firstReadAt)
+      expect(api.listDevices.mock.lastCall?.[0]).toMatchObject({ health_status: 'offline' })
+
+      api.listDevices.mockRejectedValueOnce(new Error('warning filter read failed'))
+      await filter.setValue('warning')
+      await flushPromises()
+      finishOldRetry(inventory([{ ...online, name: 'Not current' }]))
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('Not current')
+      expect(warning().get('time').attributes('datetime')).toBe(firstReadAt)
+      expect(retry().attributes('aria-busy')).toBe('false')
+      expect(api.listDevices.mock.lastCall?.[0]).toMatchObject({ health_status: 'warning' })
+
+      api.listDevices.mockReturnValueOnce(new Promise((resolve) => (finishMatchingRetry = resolve)))
+      await retry().trigger('click')
+      expect(warning().text()).toContain('data terakhir')
+      finishMatchingRetry(inventory([{ ...online, health_status: 'warning', name: 'Current lab' }]))
+      await flushPromises()
+      expect(wrapper.find('[data-testid="device-inventory-warning"]').exists()).toBe(false)
+      expect(wrapper.get('[aria-label="Status Perlu perhatian"]').text()).toBe('Perlu perhatian')
+      expect(wrapper.text()).toContain('Current lab')
+      expect(api.getAiReadiness).toHaveBeenCalledOnce()
+      expect(api.setDeviceCameraEnabled).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps action errors separate and does not hide a stale warning during automatic retry', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const visibility = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+    const online = {
+      ...device,
+      camera_enabled: true,
+      health_status: 'online',
+      camera_status: 'online',
+      last_seen_at: '2026-12-01T09:59:00Z',
+    }
+    const result = { items: [online], pagination: { total: 1 } }
+    api.listDevices.mockResolvedValue(result)
+    const wrapper = mount(DevicesView, {
+      global: { plugins: [adminPinia()], stubs: ['RouterLink'] },
+    })
+    let finishPolling!: (value: typeof result) => void
+    try {
+      await flushPromises()
+      api.listDevices.mockRejectedValueOnce(new Error('table offline'))
+      await vi.advanceTimersByTimeAsync(15000)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="device-inventory-warning"]').exists()).toBe(true)
+
+      api.setDeviceCameraEnabled.mockRejectedValueOnce(new Error('write error'))
+      await wrapper.get('button[aria-label="Jeda kamera"]').trigger('click')
+      await flushPromises()
+      const actionError = wrapper.get('[data-testid="device-camera-action-error"]')
+      expect(actionError.text()).toContain('Permintaan tidak dapat diproses')
+      expect(wrapper.get('[data-testid="device-inventory-warning"]').text()).toContain(
+        'data terakhir',
+      )
+
+      api.listDevices.mockReturnValueOnce(new Promise((resolve) => (finishPolling = resolve)))
+      await vi.advanceTimersByTimeAsync(15000)
+      await flushPromises()
+      expect(wrapper.get('[data-testid="retry-device-inventory"]').attributes('aria-busy')).toBe(
+        'true',
+      )
+      expect(wrapper.get('[data-testid="device-inventory-warning"]').text()).toContain(
+        'data terakhir',
+      )
+      expect(wrapper.find('[aria-label="Status sebelumnya: Online"]').exists()).toBe(true)
+      finishPolling(result)
+      await flushPromises()
+      expect(wrapper.find('[data-testid="device-inventory-warning"]').exists()).toBe(false)
+      expect(wrapper.find('[aria-label="Status Online"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="device-camera-action-error"]').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('explains a warning caused by the admin pausing the camera', async () => {
     api.listDevices.mockResolvedValue({
       items: [
@@ -668,3 +893,80 @@ it.each([false, true])(
     }
   },
 )
+
+it('keeps first-load setup profile failure visible and retries without resetting the inventory filter', async () => {
+  vi.clearAllMocks()
+  api.getAiReadiness.mockRejectedValueOnce(new Error('Profil setup tidak tersedia'))
+  api.listDevices.mockImplementation(async ({ limit }) => ({
+    items: limit === 1 ? [] : [device],
+    pagination: { total: limit === 1 ? 0 : 1 },
+  }))
+  const wrapper = mount(DevicesView, { global: { plugins: [adminPinia()], stubs: ['RouterLink'] } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('table').text()).toContain(device.name)
+    expect(wrapper.get('[data-testid="device-setup-profile-error"]').text()).toContain(
+      'Profil setup perangkat belum dapat diperiksa',
+    )
+    expect(wrapper.find('[data-testid="start-edge-setup"]').exists()).toBe(false)
+    await wrapper.get('select[aria-label="Filter status perangkat"]').setValue('online')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-setup-profile-error"]').exists()).toBe(true)
+    const listReads = api.listDevices.mock.calls.length
+    let complete!: () => void
+    api.getAiReadiness.mockReturnValueOnce(
+      new Promise((resolve) => {
+        complete = () =>
+          resolve({
+            deployment_profile: 'AI_EDGE',
+            enrollment_models_ready: true,
+            enrollment_model_version: 'model-fixture',
+          })
+      }),
+    )
+    const retry = wrapper.get('[data-testid="retry-device-setup-profile"]')
+    await retry.trigger('click')
+    expect(retry.attributes('aria-busy')).toBe('true')
+    await retry.trigger('click')
+    expect(api.getAiReadiness).toHaveBeenCalledTimes(2)
+    expect(api.listDevices).toHaveBeenCalledTimes(listReads)
+    expect(wrapper.get('table').text()).toContain(device.name)
+    expect(wrapper.find('[data-testid="start-edge-setup"]').exists()).toBe(false)
+    complete()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="device-setup-profile-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="start-edge-setup"]').exists()).toBe(true)
+    expect(api.listDevices.mock.calls.slice(listReads).map(([query]) => query)).toEqual([
+      expect.objectContaining({
+        limit: 10,
+        offset: 0,
+        deployment_profile: 'AI_EDGE',
+        health_status: 'online',
+      }),
+      expect.objectContaining({ limit: 1, offset: 0, deployment_profile: 'AI_EDGE' }),
+    ])
+    expect(api.createDevice).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('does not request or offer setup profile recovery for restricted roles', async () => {
+  vi.clearAllMocks()
+  const pinia = adminPinia()
+  const auth = useAuthStore(pinia)
+  auth.$patch({
+    account: { ...auth.account!, roles: ['LABORANT'], permissions: ['device_operate'] },
+  })
+  api.listDevices.mockResolvedValue({ items: [device], pagination: { total: 1 } })
+  const wrapper = mount(DevicesView, { global: { plugins: [pinia], stubs: ['RouterLink'] } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('table').text()).toContain(device.name)
+    expect(api.getAiReadiness).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="retry-device-setup-profile"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="start-edge-setup"]').exists()).toBe(false)
+  } finally {
+    wrapper.unmount()
+  }
+})

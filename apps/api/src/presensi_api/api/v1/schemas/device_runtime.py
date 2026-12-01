@@ -67,3 +67,4 @@ class DeviceHeartbeatDeviceResponse(ApiSchema):
     device_id: UUID
     last_seen_at: AwareDatetime
     credential_expires_at: AwareDatetime
+    queue_saturation_supported: Literal[True] = True

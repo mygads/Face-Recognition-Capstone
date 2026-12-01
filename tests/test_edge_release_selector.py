@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import sqlite3
 import subprocess
@@ -51,6 +52,69 @@ def invoke(root: Path, config: Path, *args: str) -> subprocess.CompletedProcess[
 
 def state(root: Path) -> dict[str, object]:
     return json.loads((root / "active.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("native_probe_passes", [True, False])
+def test_new_stage_gates_ready_marker_on_slot_native_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_probe_passes: bool
+) -> None:
+    monkeypatch.syspath_prepend(str(SCRIPT.parent))
+    launcher = runpy.run_path(str(SCRIPT))
+    root = tmp_path / "releases-root"
+    root.mkdir()
+    source = tmp_path / "source"
+    (source / ".git").mkdir(parents=True)
+    pointer = root / "active.json"
+    before = json.dumps({"version": 1, "active": A, "previous": None})
+    pointer.write_text(before, encoding="utf-8")
+    slot = root / "releases" / B
+    ready = slot / "ready.json"
+    slot_python = (
+        slot / "venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    )
+    events: list[str] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert not ready.exists()
+        stdout = ""
+        if argv[:2] == ["git", "clone"]:
+            for name in ("apps/edge-agent", "libs/recognition-core"):
+                (slot / "source" / name).mkdir(parents=True)
+        elif argv[0] == "git":
+            if argv[3] == "rev-parse":
+                stdout = B + "\n"
+        elif argv[1:3] == ["-m", "venv"]:
+            slot_python.parent.mkdir(parents=True)
+            slot_python.touch()
+            (slot / "venv" / "pyvenv.cfg").write_text(
+                "include-system-site-packages = false\n", encoding="utf-8"
+            )
+        else:
+            assert argv[0] == str(slot_python)
+            if argv[1:4] == ["-I", "-m", "pip"]:
+                events.append("install")
+            elif argv[1:] == ["-I", "-B", "-m", "presensi_edge_agent", "--help"]:
+                events.append("help")
+            else:
+                assert argv[1:4] == ["-I", "-B", "-c"]
+                assert kwargs == {"check": True, "timeout": 30}
+                assert "import numpy" in argv[4] and "from cv2 import" in argv[4]
+                assert "VideoCapture" not in argv[4]
+                events.append("native")
+                if not native_probe_passes:
+                    raise subprocess.CalledProcessError(1, argv)
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if native_probe_passes:
+        launcher["_stage"](root, B, source)
+        assert json.loads(ready.read_text(encoding="utf-8")) == {"version": 1, "ref": B}
+    else:
+        with pytest.raises(ValueError, match="could not load NumPy and the OpenCV"):
+            launcher["_stage"](root, B, source)
+        assert not ready.exists()
+    assert events == ["install", "help", "native"]
+    assert pointer.read_text(encoding="utf-8") == before
 
 
 @pytest.fixture
@@ -161,6 +225,32 @@ def test_bad_release_preserves_previous_and_explicit_rollback(
         "previous": C,
         "config": os.path.normcase(str(config)),
     }
+
+
+def test_rollback_expected_previous_matches_before_slot_checks_and_swap(
+    staging: tuple[Path, Path],
+) -> None:
+    root, config = staging
+    for ref in (A, B):
+        make_slot(root, ref, passes=True)
+        assert synthetic_cli(root, config, "activate", ref).returncode == 0
+
+    pointer = root / "active.json"
+    before = pointer.read_bytes()
+    # Mismatch must be rejected before slot validation or pointer mutation.
+    checkout = root / "releases" / A / "source"
+    hidden_checkout = checkout.with_name("source-not-yet-verified")
+    checkout.rename(hidden_checkout)
+    rejected = synthetic_cli(root, config, "rollback", "--expected-previous", C)
+    assert rejected.returncode == 2
+    assert "Previous release does not match the expected commit." in rejected.stderr
+    assert pointer.read_bytes() == before
+    hidden_checkout.rename(checkout)
+
+    switched = synthetic_cli(root, config, "rollback", "--expected-previous", A)
+    assert switched.returncode == 0, switched.stderr
+    assert state(root)["active"] == A
+    assert state(root)["previous"] == B
 
 
 def test_rollback_refuses_system_site_packages_and_keeps_selection(

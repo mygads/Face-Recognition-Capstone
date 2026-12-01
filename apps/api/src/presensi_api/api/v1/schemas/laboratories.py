@@ -1,9 +1,9 @@
 from typing import Literal, Self
 from uuid import UUID
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import AwareDatetime, Field, StrictBool, model_validator
 
-from presensi_api.api.v1.schemas.common import ApiSchema
+from presensi_api.api.v1.schemas.common import ApiSchema, QueueSaturationState
 
 
 class LaboratoryCreateRequest(ApiSchema):
@@ -96,6 +96,7 @@ class DeviceCameraMetrics(ApiSchema):
 class DeviceQueueStatus(ApiSchema):
     pending_events: int = Field(ge=0, le=100_000)
     dead_letter_events: int = Field(ge=0, le=100_000)
+    is_saturated: StrictBool | None = None
 
 
 class DeviceHeartbeatRequest(ApiSchema):
@@ -127,6 +128,7 @@ class DeviceResponse(ApiSchema):
     pending_events: int | None = Field(default=None, ge=0)
     dead_letter_events: int | None = Field(default=None, ge=0)
     queue_updated_at: AwareDatetime | None = None
+    queue_saturation_state: QueueSaturationState = "unknown"
     config_applied_revision: int = Field(ge=0)
     config_apply_status: Literal["not_configured", "pending", "applied", "error"]
     config_error_code: str | None

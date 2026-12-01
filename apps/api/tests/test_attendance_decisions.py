@@ -532,6 +532,51 @@ def test_duplicate_student_session_attendance_keeps_second_event_only(
         assert len(db.scalars(select(AttendanceRecord)).all()) == 1
 
 
+def test_manual_mark_survives_edge_delivery_and_replay(
+    attendance_database: tuple[sessionmaker[Session], dict[str, UUID]],
+) -> None:
+    factory, ids = attendance_database
+    note = "Synthetic outage fallback"
+
+    async def mark_manually() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            return await client.post(
+                f"/api/v1/attendance/sessions/{ids['session']}/manual-marks",
+                json={
+                    "student_id": str(ids["student"]),
+                    "status": "present",
+                    "note": note,
+                    "occurred_at": (
+                        frozen_now_utc() - timedelta(minutes=10)
+                    ).isoformat(),
+                },
+            )
+
+    manual = asyncio.run(mark_manually())
+    assert manual.status_code == 201, manual.text
+
+    payload = event_body(ids)
+    first_delivery = post_event(payload)
+    replay = post_event(payload)
+    assert first_delivery.status_code == replay.status_code == 200
+    assert first_delivery.json()["reason"] == "attendance_already_recorded"
+    assert replay.json()["reason"] == "attendance_already_recorded"
+    assert first_delivery.json()["event_id"] == replay.json()["event_id"]
+
+    with factory() as db:
+        record = db.scalars(select(AttendanceRecord)).one()
+        recognition = db.scalars(select(RecognitionEvent)).one()
+        assert str(record.id) == manual.json()["record"]["id"]
+        assert record.source == "manual"
+        assert record.status == "present"
+        assert record.recorded_by_user_id == ids["teacher"]
+        assert record.recognition_event_id is None
+        assert record.note == note
+        assert str(recognition.event_uuid) == first_delivery.json()["event_id"]
+
+
 def test_concurrent_duplicate_keeps_audit_event_and_reports_clean_duplicate(
     attendance_database: tuple[sessionmaker[Session], dict[str, UUID]],
     monkeypatch: pytest.MonkeyPatch,

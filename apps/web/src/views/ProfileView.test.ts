@@ -24,7 +24,7 @@ beforeEach(() => {
   api.saveOpeningPreference.mockResolvedValue({ opening_mode: 'manual' })
 })
 
-function mountProfile(role: 'TEACHER' | 'LABORANT' = 'TEACHER') {
+function mountProfile(role: 'TEACHER' | 'LABORANT' = 'TEACHER', attachTo?: HTMLElement) {
   const pinia = createPinia()
   useAuthStore(pinia).$patch({
     account: {
@@ -41,6 +41,7 @@ function mountProfile(role: 'TEACHER' | 'LABORANT' = 'TEACHER') {
     routes: [{ path: '/', component: { template: '<div />' } }],
   })
   return mount(ProfileView, {
+    attachTo,
     global: { plugins: [pinia, router], stubs: ['PasswordChangeForm'] },
   })
 }
@@ -116,3 +117,40 @@ it('loads classes in parallel while the preference is still pending, without cha
     w.unmount()
   }
 })
+
+it.each(['initial', 'manual'])(
+  'does not steal moved focus on a successful %s preference read',
+  async (read) => {
+    let finish!: () => void
+    if (read === 'manual')
+      api.getOpeningPreference.mockRejectedValueOnce(new Error('Synthetic outage'))
+    api.getOpeningPreference.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = () => resolve({ opening_mode: 'automatic' })
+      }),
+    )
+    const elsewhere = document.createElement('button')
+    document.body.appendChild(elsewhere)
+    const w = mountProfile('TEACHER', document.body)
+    try {
+      await flushPromises()
+      if (read === 'manual') {
+        const retry = w.get<HTMLButtonElement>('[data-testid="retry-opening-preference"]')
+        retry.element.focus()
+        await retry.trigger('click')
+      }
+      elsewhere.focus()
+      finish()
+      await flushPromises()
+      expect(w.get<HTMLInputElement>('[data-testid="opening-automatic"]').element.checked).toBe(
+        true,
+      )
+      expect(document.activeElement).toBe(elsewhere)
+      expect(api.listMyClasses).toHaveBeenCalledTimes(1)
+      expect(api.saveOpeningPreference).not.toHaveBeenCalled()
+    } finally {
+      w.unmount()
+      elsewhere.remove()
+    }
+  },
+)

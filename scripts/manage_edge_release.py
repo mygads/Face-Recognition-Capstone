@@ -209,6 +209,29 @@ def _stage(root: Path, ref: str, source: Path) -> None:
             check=True,
             timeout=30,
         )
+        # CLI help returns before the lazily imported native camera stack.
+        try:
+            subprocess.run(
+                [
+                    str(executable),
+                    "-I",
+                    "-B",
+                    "-c",
+                    (
+                        "import numpy\n"
+                        "from cv2 import FaceDetectorYN, FaceRecognizerSF\n"
+                        "factories = (FaceDetectorYN.create, FaceRecognizerSF.create)\n"
+                        "if not all(callable(f) for f in factories):\n"
+                        "    raise RuntimeError('OpenCV face bindings unavailable')\n"
+                    ),
+                ],
+                check=True,
+                timeout=30,
+            )
+        except subprocess.SubprocessError as exc:
+            raise ValueError(
+                "Release slot could not load NumPy and the OpenCV camera bindings."
+            ) from exc
         _clean_source(slot, ref)
         _write_json(slot / "ready.json", {"version": 1, "ref": ref})
     except Exception:
@@ -364,7 +387,12 @@ def main() -> int:
     stage.add_argument("--source", type=Path, required=True)
     activate = actions.add_parser("activate")
     activate.add_argument("ref")
-    actions.add_parser("rollback")
+    rollback = actions.add_parser("rollback")
+    rollback.add_argument(
+        "--expected-previous",
+        metavar="SHA",
+        help="Require the stored previous release to match this exact Git commit",
+    )
     actions.add_parser("inspect")
     actions.add_parser("run")
     opts = parser.parse_args()
@@ -406,6 +434,14 @@ def main() -> int:
                     check=False,
                 ).returncode
             with _setup_lock(config):
+                if (
+                    opts.action == "rollback"
+                    and opts.expected_previous is not None
+                    and previous != _ref(opts.expected_previous)
+                ):
+                    raise ValueError(
+                        "Previous release does not match the expected commit."
+                    )
                 ref = _ref(opts.ref) if opts.action == "activate" else previous
                 if ref is None:
                     raise ValueError("No previous release to roll back to.")

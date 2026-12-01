@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { todayLocalISO } from '../utils/dateFormat'
 import {
+  ApiError,
   createSchedule,
   deleteSchedule,
   duplicateSchedule,
@@ -179,6 +180,17 @@ const duplicateMode = ref<'weeks' | 'through'>('weeks')
 const duplicateWeeks = ref(4)
 const duplicateStartDate = ref('')
 const duplicateThroughDate = ref('')
+type DuplicateDraft = {
+  mode: 'weeks' | 'through'
+  weeks: number
+  startDate: string
+  throughDate: string
+}
+// Keep ambiguous drafts for this visit to Jadwal, including when the dialog closes and reopens.
+const uncertainDuplicateDrafts = new Map<string, DuplicateDraft>()
+const duplicateOutcomeUnknown = ref(false)
+const checkedDuplicateWasNotSaved = ref(false)
+const duplicateDraftLocked = computed(() => isDuplicating.value || duplicateOutcomeUnknown.value)
 const duplicateError = ref<string | null>(null)
 const successMessage = ref<string | null>(null)
 const pendingDelete = ref<Schedule | null>(null)
@@ -499,10 +511,13 @@ function openEdit(schedule: Schedule): void {
 
 function openDuplicate(schedule: Schedule): void {
   duplicateTarget.value = schedule
-  duplicateMode.value = 'weeks'
-  duplicateWeeks.value = 4
-  duplicateStartDate.value = firstDuplicateDate(schedule)
-  duplicateThroughDate.value = ''
+  const uncertainDraft = uncertainDuplicateDrafts.get(schedule.id)
+  duplicateMode.value = uncertainDraft?.mode ?? 'weeks'
+  duplicateWeeks.value = uncertainDraft?.weeks ?? 4
+  duplicateStartDate.value = uncertainDraft?.startDate ?? firstDuplicateDate(schedule)
+  duplicateThroughDate.value = uncertainDraft?.throughDate ?? ''
+  duplicateOutcomeUnknown.value = Boolean(uncertainDraft)
+  checkedDuplicateWasNotSaved.value = false
   duplicateError.value = null
   selected.value = null
   isDuplicateOpen.value = true
@@ -515,29 +530,67 @@ function closeDuplicate(): void {
 }
 
 async function submitDuplicate(): Promise<void> {
-  if (!duplicateTarget.value || duplicateDateError.value || isDuplicating.value) return
+  if (
+    !duplicateTarget.value ||
+    duplicateDateError.value ||
+    isDuplicating.value ||
+    (duplicateOutcomeUnknown.value && !checkedDuplicateWasNotSaved.value)
+  )
+    return
+  const scheduleId = duplicateTarget.value.id
+  const expectedCount = duplicatePreviewDates.value.length
+  const draft = uncertainDuplicateDrafts.get(scheduleId) ?? {
+    mode: duplicateMode.value,
+    weeks: duplicateWeeks.value,
+    startDate: duplicateStartDate.value,
+    throughDate: duplicateThroughDate.value,
+  }
   duplicateError.value = null
   successMessage.value = null
+  checkedDuplicateWasNotSaved.value = false
   isDuplicating.value = true
   const body: ScheduleDuplicateRequest = {
-    start_date: duplicateStartDate.value,
-    ...(duplicateMode.value === 'weeks'
-      ? { additional_weeks: duplicateWeeks.value }
-      : { through_date: duplicateThroughDate.value }),
+    start_date: draft.startDate,
+    ...(draft.mode === 'weeks'
+      ? { additional_weeks: draft.weeks }
+      : { through_date: draft.throughDate }),
   }
   try {
-    const result = await duplicateSchedule(duplicateTarget.value.id, body)
+    const result = await duplicateSchedule(scheduleId, body)
+    if (
+      !Array.isArray(result?.duplicates) ||
+      expectedCount < 1 ||
+      result.duplicates.length !== expectedCount ||
+      !result.duplicates.every((copy) => typeof copy?.subject === 'string' && copy.subject.trim())
+    ) {
+      throw new Error('Incomplete schedule duplicate response')
+    }
+    uncertainDuplicateDrafts.delete(scheduleId)
+    duplicateOutcomeUnknown.value = false
     const firstSubject = result.duplicates[0]?.subject
     const lastSubject = result.duplicates[result.duplicates.length - 1]?.subject
     successMessage.value = `${result.duplicates.length} jadwal berhasil dibuat: ${firstSubject} sampai ${lastSubject}.`
     isDuplicateOpen.value = false
     duplicateTarget.value = null
-    await loadRows()
   } catch (error) {
-    duplicateError.value = formatError(error)
+    // Known API rejections happen before saving; a timeout, 5xx or incomplete
+    // response can occur after the transaction committed.
+    if (
+      error instanceof ApiError &&
+      [400, 401, 403, 404, 409, 422].includes(error.status) &&
+      error.code !== 'request_failed'
+    ) {
+      uncertainDuplicateDrafts.delete(scheduleId)
+      duplicateOutcomeUnknown.value = false
+      duplicateError.value = formatError(error)
+    } else {
+      uncertainDuplicateDrafts.set(scheduleId, draft)
+      duplicateOutcomeUnknown.value = true
+    }
   } finally {
     isDuplicating.value = false
   }
+  if (!isDuplicateOpen.value) await loadRows()
 }
 
 async function submitForm(): Promise<void> {
@@ -548,6 +601,9 @@ async function submitForm(): Promise<void> {
   if (!form.value.laboratory_id) missing.push('Laboratorium')
   if (!form.value.teacher_user_id) missing.push('Guru')
   if (!form.value.subject.trim()) missing.push('Nama pertemuan')
+  if (!form.value.start_time) missing.push('Jam Mulai')
+  if (!form.value.end_time) missing.push('Jam Selesai')
+  if (!form.value.effective_from) missing.push('Tanggal Mulai Berlaku')
   if (
     isDelegatedScheduler.value &&
     (scopedTeachersLoading.value ||
@@ -999,6 +1055,22 @@ function goToPage(nextPage: number): void {
         {{ duplicateError }}
       </p>
       <form id="duplicate-schedule-form" class="st-form" @submit.prevent="submitDuplicate">
+        <template v-if="duplicateOutcomeUnknown">
+          <p class="st-alert st-alert--warning" role="alert">
+            Server mungkin sudah menyimpan salinan, tetapi hasil penyalinan belum diketahui. Buka
+            menu Jadwal di tab lain untuk memeriksa jadwal sumber dan salinan pada tanggal ini. Jika
+            salinan sudah ada, tutup dialog ini tanpa mengirim ulang.
+          </p>
+          <label class="st-radio-card">
+            <input
+              v-model="checkedDuplicateWasNotSaved"
+              :disabled="isDuplicating"
+              type="checkbox"
+              data-testid="confirm-duplicate-not-saved"
+            />
+            <span>Saya sudah memeriksa dan memastikan salinan belum tersimpan.</span>
+          </label>
+        </template>
         <UiField
           label="Tanggal salinan pertama"
           :hint="`Jadwal sumber: ${weekdayName(duplicateTarget.weekday)}, ${displayTime(duplicateTarget.start_time)}–${displayTime(duplicateTarget.end_time)} · tanggal harus pada hari yang sama.`"
@@ -1009,10 +1081,11 @@ function goToPage(nextPage: number): void {
             type="date"
             required
             :min="firstDuplicateDate(duplicateTarget)"
+            :disabled="duplicateDraftLocked"
             data-testid="duplicate-start-date"
           />
         </UiField>
-        <fieldset class="st-duplicate-mode">
+        <fieldset class="st-duplicate-mode" :disabled="duplicateDraftLocked">
           <legend>Jumlah pertemuan</legend>
           <label
             class="st-radio-card"
@@ -1043,6 +1116,7 @@ function goToPage(nextPage: number): void {
             min="1"
             max="52"
             required
+            :disabled="duplicateDraftLocked"
             data-testid="duplicate-weeks"
           />
         </UiField>
@@ -1056,6 +1130,7 @@ function goToPage(nextPage: number): void {
             type="date"
             required
             :min="duplicateStartDate"
+            :disabled="duplicateDraftLocked"
             data-testid="duplicate-through-date"
           />
         </UiField>
@@ -1079,7 +1154,11 @@ function goToPage(nextPage: number): void {
         <UiButton
           variant="primary"
           type="submit"
-          :disabled="isDuplicating || Boolean(duplicateDateError)"
+          :disabled="
+            isDuplicating ||
+            Boolean(duplicateDateError) ||
+            (duplicateOutcomeUnknown && !checkedDuplicateWasNotSaved)
+          "
           form="duplicate-schedule-form"
           data-testid="submit-schedule-duplicate"
           @click="submitDuplicate"
@@ -1116,7 +1195,7 @@ function goToPage(nextPage: number): void {
           </button>
         </span>
       </div>
-      <form @submit.prevent="submitForm">
+      <form id="schedule-editor-form" @submit.prevent="submitForm">
         <UiField label="Pilih Kelas Praktikum" required>
           <UiSelect v-model="form.class_id" required>
             <option value="" disabled>Pilih kelas aktif</option>
@@ -1212,10 +1291,11 @@ function goToPage(nextPage: number): void {
         <UiButton variant="secondary" @click="isFormOpen = false">Batal</UiButton>
         <UiButton
           variant="primary"
+          type="submit"
+          form="schedule-editor-form"
           :disabled="
             isSaving || (isDelegatedScheduler && (scopedTeachersLoading || scopedTeachersError))
           "
-          @click="submitForm"
           >{{ isSaving ? 'Menyimpan…' : 'Simpan jadwal' }}</UiButton
         >
       </template>

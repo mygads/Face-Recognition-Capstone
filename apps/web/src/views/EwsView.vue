@@ -66,7 +66,22 @@ const failedPage = ref<number | null>(null)
 let watchlistVersion = 0
 const error = ref<string | null>(null)
 const noteActionError = ref<string | null>(null)
-const uncertainNote = ref<'check' | 'reviewed' | null>(null)
+type NoteCreateState =
+  | { phase: 'pending' | 'check' | 'reviewed'; draft: string }
+  | { phase: 'rejected'; draft: string; error: string }
+const noteCreates = ref(new Map<string, NoteCreateState>())
+const selectedNoteCreate = computed(() =>
+  selectedStudent.value ? noteCreates.value.get(selectedStudent.value) : undefined,
+)
+const uncertainNote = computed(() => {
+  const phase = selectedNoteCreate.value?.phase
+  return phase === 'check' || phase === 'reviewed' ? phase : null
+})
+const noteWritePending = computed(
+  () => isSavingNotes.value || selectedNoteCreate.value?.phase === 'pending',
+)
+let notesReadVersion = 0
+let disposed = false
 const message = ref<string | null>(null)
 const hasTriggerTimestamp = computed(() =>
   Number.isFinite(new Date(page.value?.generated_at ?? Number.NaN).getTime()),
@@ -139,7 +154,6 @@ function resetDetail(): void {
   notes.value = []
   triggerRows.value = []
   noteText.value = ''
-  uncertainNote.value = null
   message.value = null
   noteActionError.value = null
   notesError.value = null
@@ -149,29 +163,37 @@ function resetDetail(): void {
   isSavingNotes.value = false
 }
 
+function rememberInterruptedNoteDraft(): void {
+  const pending = selectedNoteCreate.value
+  if (pending && pending.phase !== 'pending') pending.draft = noteText.value
+}
+
 function closeDetail(): void {
+  rememberInterruptedNoteDraft()
   detailVersion += 1
   selectedStudent.value = null
   resetDetail()
 }
 
-async function loadNotes(studentId: string, version: number): Promise<boolean> {
-  if (!isCurrentDetail(studentId, version) || notesLoading.value) return false
+async function loadNotes(studentId: string, version: number, supersede = false): Promise<boolean> {
+  if (!isCurrentDetail(studentId, version) || (notesLoading.value && !supersede)) return false
+  const request = ++notesReadVersion
+  const isCurrent = () => request === notesReadVersion && isCurrentDetail(studentId, version)
   notesError.value = null
   notesLoading.value = true
   try {
     const result = await listEwsFollowUps(studentId)
-    if (!isCurrentDetail(studentId, version)) return false
+    if (!isCurrent()) return false
     notes.value = result
     return true
   } catch (err) {
-    if (isCurrentDetail(studentId, version)) {
+    if (isCurrent()) {
       notes.value = []
       notesError.value = formatError(err)
     }
     return false
   } finally {
-    if (isCurrentDetail(studentId, version)) notesLoading.value = false
+    if (isCurrent()) notesLoading.value = false
   }
 }
 
@@ -225,9 +247,13 @@ async function loadTriggerRows(studentId: string, version: number): Promise<void
 
 function openStudent(studentId: string): void {
   if (isLoading.value || !page.value?.items.some((item) => item.student_id === studentId)) return
+  rememberInterruptedNoteDraft()
   const version = ++detailVersion
   resetDetail()
   selectedStudent.value = studentId
+  const interrupted = selectedNoteCreate.value
+  if (interrupted) noteText.value = interrupted.draft
+  if (interrupted?.phase === 'rejected') noteActionError.value = interrupted.error
   void loadNotes(studentId, version)
   void loadTriggerRows(studentId, version)
 }
@@ -235,17 +261,22 @@ function openStudent(studentId: string): void {
 async function retryNotes(): Promise<void> {
   const studentId = selectedStudent.value
   const version = detailVersion
-  if (!studentId || isSavingNotes.value) return
+  if (!studentId || noteWritePending.value) return
   if (await loadNotes(studentId, version)) {
     if (isCurrentDetail(studentId, version) && uncertainNote.value === 'check') {
-      uncertainNote.value = 'reviewed'
+      noteCreates.value.set(studentId, { phase: 'reviewed', draft: noteText.value })
     }
   }
 }
 
 function allowNoteResend(): void {
-  if (uncertainNote.value === 'reviewed' && !notesLoading.value && !notesError.value) {
-    uncertainNote.value = null
+  if (
+    selectedStudent.value &&
+    uncertainNote.value === 'reviewed' &&
+    !notesLoading.value &&
+    !notesError.value
+  ) {
+    noteCreates.value.delete(selectedStudent.value)
   }
 }
 
@@ -258,14 +289,13 @@ function retryTriggers(): void {
 async function saveNoteAction(
   action: (studentId: string) => Promise<unknown>,
   afterSave?: () => void,
-  creating = false,
 ): Promise<void> {
   const studentId = selectedStudent.value
   const version = detailVersion
   if (
     !studentId ||
     !canFollowUp.value ||
-    isSavingNotes.value ||
+    noteWritePending.value ||
     notesLoading.value ||
     notesError.value
   )
@@ -279,31 +309,51 @@ async function saveNoteAction(
     afterSave?.()
     await loadNotes(studentId, version)
   } catch (err) {
-    if (isCurrentDetail(studentId, version)) {
-      const definitivelyRejected =
-        err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408
-      if (creating && !definitivelyRejected) {
-        uncertainNote.value = 'check'
-      } else {
-        noteActionError.value = formatError(err)
-      }
-    }
+    if (isCurrentDetail(studentId, version)) noteActionError.value = formatError(err)
   } finally {
     if (isCurrentDetail(studentId, version)) isSavingNotes.value = false
   }
 }
 
-function addNote(): void {
-  const draft = noteText.value.trim()
-  if (!draft || uncertainNote.value) return
-  void saveNoteAction(
-    (studentId) => createEwsFollowUp(studentId, draft),
-    () => {
-      noteText.value = ''
-      message.value = 'Catatan tindak lanjut tersimpan.'
-    },
-    true,
+async function addNote(): Promise<void> {
+  const studentId = selectedStudent.value
+  const draft = noteText.value
+  if (
+    !studentId ||
+    !draft.trim() ||
+    !canFollowUp.value ||
+    noteWritePending.value ||
+    uncertainNote.value ||
+    notesLoading.value ||
+    notesError.value
   )
+    return
+
+  noteCreates.value.set(studentId, { phase: 'pending', draft })
+  noteActionError.value = null
+  message.value = null
+  try {
+    await createEwsFollowUp(studentId, draft.trim())
+  } catch (err) {
+    if (disposed) return
+    const definitivelyRejected =
+      err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 408
+    if (definitivelyRejected) {
+      const error = formatError(err)
+      noteCreates.value.set(studentId, { phase: 'rejected', draft, error })
+      if (selectedStudent.value === studentId) noteActionError.value = error
+    } else {
+      noteCreates.value.set(studentId, { phase: 'check', draft })
+    }
+    return
+  }
+  if (disposed) return
+  noteCreates.value.delete(studentId)
+  if (selectedStudent.value !== studentId) return
+  noteText.value = ''
+  message.value = 'Catatan tindak lanjut tersimpan.'
+  // A reopened drawer may still have a pre-acknowledgement read in flight.
+  await loadNotes(studentId, detailVersion, true)
 }
 
 function markDone(note: EwsFollowUp): void {
@@ -318,6 +368,8 @@ function markDone(note: EwsFollowUp): void {
 
 onMounted(() => void load())
 onBeforeUnmount(() => {
+  disposed = true
+  noteCreates.value.clear()
   watchlistVersion += 1
   detailVersion += 1
 })
@@ -591,7 +643,7 @@ onBeforeUnmount(() => {
             variant="secondary"
             type="button"
             data-testid="retry-ews-notes"
-            :disabled="isSavingNotes"
+            :disabled="noteWritePending"
             @click="retryNotes"
           >
             Coba lagi muat riwayat
@@ -612,7 +664,7 @@ onBeforeUnmount(() => {
               v-if="n.status === 'open' && canFollowUp"
               variant="secondary"
               type="button"
-              :disabled="isSavingNotes"
+              :disabled="noteWritePending"
               @click="markDone(n)"
               >Tandai selesai</UiButton
             >
@@ -627,7 +679,7 @@ onBeforeUnmount(() => {
             v-if="uncertainNote === 'check' && !notesError"
             variant="secondary"
             type="button"
-            :disabled="notesLoading || isSavingNotes"
+            :disabled="notesLoading || noteWritePending"
             data-testid="check-ews-note-after-unknown"
             @click="retryNotes"
           >
@@ -637,7 +689,7 @@ onBeforeUnmount(() => {
             v-else-if="uncertainNote === 'reviewed' && !notesError"
             variant="secondary"
             type="button"
-            :disabled="notesLoading || isSavingNotes"
+            :disabled="notesLoading || noteWritePending"
             data-testid="allow-ews-note-resend"
             @click="allowNoteResend"
           >
@@ -656,7 +708,7 @@ onBeforeUnmount(() => {
               data-testid="ews-note-input"
               maxlength="2000"
               required
-              :disabled="isSavingNotes"
+              :disabled="noteWritePending"
               rows="3"
             />
           </label>
@@ -672,10 +724,14 @@ onBeforeUnmount(() => {
               variant="primary"
               data-testid="ews-note-save"
               :disabled="
-                isSavingNotes || notesLoading || !!notesError || !!uncertainNote || !noteText.trim()
+                noteWritePending ||
+                notesLoading ||
+                !!notesError ||
+                !!uncertainNote ||
+                !noteText.trim()
               "
             >
-              {{ isSavingNotes ? 'Menyimpan…' : 'Tambah tindak lanjut' }}
+              {{ noteWritePending ? 'Menyimpan…' : 'Tambah tindak lanjut' }}
             </UiButton>
           </div>
         </form>

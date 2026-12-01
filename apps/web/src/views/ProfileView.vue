@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import PasswordChangeForm from '../components/PasswordChangeForm.vue'
 import { useAuthStore } from '../stores/auth'
@@ -23,6 +23,8 @@ type OpeningMode = 'manual' | 'automatic'
 type ReadState = 'loading' | 'ready' | 'error'
 const openingMode = ref<OpeningMode | null>(null)
 const savedOpeningMode = ref<OpeningMode | null>(null)
+const manualOpeningInput = ref<HTMLInputElement | null>(null)
+const automaticOpeningInput = ref<HTMLInputElement | null>(null)
 const prefState = ref<ReadState>('loading')
 const prefLoadError = ref<string | null>(null)
 const prefSaveError = ref<string | null>(null)
@@ -51,18 +53,31 @@ function ownsTeacherRead(accountId: string): boolean {
   return !disposed && isTeacher.value && auth.account?.id === accountId
 }
 
-async function loadPreference(): Promise<void> {
+async function loadPreference(event?: MouseEvent): Promise<void> {
+  const trigger = event?.currentTarget
   const accountId = auth.account?.id
   if (!accountId || !ownsTeacherRead(accountId) || preferenceReadPending || isSaving.value) return
   preferenceReadPending = true
   prefState.value = 'loading'
-  prefLoadError.value = null
   try {
     const pref = await getOpeningPreference()
     if (!ownsTeacherRead(accountId)) return
+    const keepKeyboardContext = trigger && document.activeElement === trigger
     openingMode.value = pref.opening_mode
     savedOpeningMode.value = pref.opening_mode
     prefState.value = 'ready'
+    prefLoadError.value = null
+    if (keepKeyboardContext) {
+      await nextTick()
+      if (
+        ownsTeacherRead(accountId) &&
+        (document.activeElement === document.body || document.activeElement === trigger)
+      ) {
+        const selected =
+          pref.opening_mode === 'automatic' ? automaticOpeningInput.value : manualOpeningInput.value
+        if (selected?.checked) selected.focus()
+      }
+    }
   } catch (err) {
     if (!ownsTeacherRead(accountId)) return
     prefState.value = 'error'
@@ -167,7 +182,7 @@ onBeforeUnmount(() => {
       subtitle="Berlaku untuk jadwal praktikum Anda sendiri."
     >
       <p
-        v-if="prefState === 'loading'"
+        v-if="prefState === 'loading' && !prefLoadError"
         class="st-table__muted"
         role="status"
         data-testid="opening-loading"
@@ -183,10 +198,16 @@ onBeforeUnmount(() => {
           variant="secondary"
           size="sm"
           data-testid="retry-opening-preference"
+          :class="{ 'st-btn--disabled': prefState === 'loading' }"
+          :aria-disabled="prefState === 'loading' || undefined"
+          :aria-busy="prefState === 'loading'"
           @click="loadPreference"
         >
           Muat ulang preferensi
         </UiButton>
+        <p v-if="prefState === 'loading'" class="st-table__muted" role="status">
+          Memuat ulang preferensi sesi…
+        </p>
       </div>
       <form @submit.prevent="save">
         <div class="st-radio-cards" role="group" aria-label="Cara sesi dibuka">
@@ -195,6 +216,7 @@ onBeforeUnmount(() => {
             :class="{ 'st-radio-card--active': openingMode === 'manual' }"
           >
             <input
+              ref="manualOpeningInput"
               v-model="openingMode"
               name="opening-mode"
               :disabled="prefState !== 'ready' || isSaving"
@@ -209,6 +231,7 @@ onBeforeUnmount(() => {
             :class="{ 'st-radio-card--active': openingMode === 'automatic' }"
           >
             <input
+              ref="automaticOpeningInput"
               v-model="openingMode"
               name="opening-mode"
               :disabled="prefState !== 'ready' || isSaving"

@@ -19,6 +19,12 @@ import {
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
 import { formatDateTime } from '../utils/dateFormat'
+import {
+  FULL_QUEUE_GUIDANCE,
+  queueSaturationLabel,
+  queueSaturationState,
+  type QueueSaturationState,
+} from '../utils/queueSaturation'
 import UiBadge from '../components/ui/UiBadge.vue'
 import UiButton from '../components/ui/UiButton.vue'
 import UiCard from '../components/ui/UiCard.vue'
@@ -98,9 +104,30 @@ const visibleSessions = computed(() => {
   const selectedLab = visibleLabs.value[0]
   return selectedLab ? sessionsForLab(selectedLab.name) : []
 })
-const onlineDevices = computed(
-  () => visibleDevices.value.filter((d) => (d.health_status ?? 'unknown') === 'online').length,
+function isCameraReady(device: Device): boolean {
+  return device.health_status === 'online' && queueSaturationState(device) !== 'full'
+}
+
+const onlineDevices = computed(() => visibleDevices.value.filter(isCameraReady).length)
+
+const saturationCounts = computed(() => {
+  const counts: Record<QueueSaturationState, number> = {
+    full: 0,
+    available: 0,
+    stale: 0,
+    unknown: 0,
+  }
+  for (const device of visibleDevices.value) {
+    if (device.is_active !== false) counts[queueSaturationState(device)] += 1
+  }
+  return counts
+})
+const reportedSaturationCounts = computed(() =>
+  (['full', 'available', 'stale', 'unknown'] as const)
+    .map((state) => ({ state, count: saturationCounts.value[state] }))
+    .filter(({ count }) => count > 0),
 )
+
 const queue = computed(() => {
   // The API marks recent devices with queue trouble as warning, not offline.
   const reported = devices.value.filter(
@@ -121,9 +148,7 @@ function sessionsForLab(labName: string): AttendanceSession[] {
 }
 
 function labOnline(labName: string): number {
-  return devices.value.filter(
-    (d) => d.laboratory_name === labName && (d.health_status ?? '') === 'online',
-  ).length
+  return devices.value.filter((d) => d.laboratory_name === labName && isCameraReady(d)).length
 }
 
 function labDeviceCount(labName: string): number {
@@ -412,6 +437,22 @@ onMounted(load)
                 }}%</UiBadge
               >
             </p>
+            <div
+              v-if="!deviceInventoryUnavailable && visibleDevices.length"
+              data-testid="dashboard-queue-saturation"
+            >
+              <p class="st-listrow__desc">Kapasitas antrean saat dashboard dimuat:</p>
+              <p
+                v-for="{ state, count } in reportedSaturationCounts"
+                :key="state"
+                class="st-listrow__desc"
+              >
+                {{ queueSaturationLabel[state] }}: {{ count }} perangkat
+              </p>
+              <p v-if="saturationCounts.full" class="st-listrow__desc">
+                {{ FULL_QUEUE_GUIDANCE }}
+              </p>
+            </div>
           </UiCard>
           <UiCard>
             <p class="st-kpi__label">Siswa Terpantau EWS</p>
@@ -705,14 +746,30 @@ onMounted(load)
                     Terakhir terhubung:
                     {{ d.last_seen_at ? formatDateTime(d.last_seen_at, 'Asia/Jakarta') : '-' }}
                   </p>
+                  <p
+                    v-if="d.is_active !== false"
+                    class="st-listrow__desc"
+                    data-testid="dashboard-device-queue-saturation"
+                    :data-state="queueSaturationState(d)"
+                  >
+                    {{ queueSaturationLabel[queueSaturationState(d)] }}
+                  </p>
                 </div>
-                <UiBadge :tone="(d.health_status ?? '') === 'online' ? 'present' : 'neutral'">
+                <UiBadge
+                  :tone="
+                    isCameraReady(d)
+                      ? 'present'
+                      : d.health_status === 'warning' || queueSaturationState(d) === 'full'
+                        ? 'late'
+                        : 'neutral'
+                  "
+                >
                   {{
-                    (d.health_status ?? '') === 'online'
+                    isCameraReady(d)
                       ? 'Kamera siap'
-                      : (d.health_status ?? '') === 'offline'
+                      : d.health_status === 'offline'
                         ? 'Offline'
-                        : (d.health_status ?? '') === 'warning'
+                        : d.health_status === 'warning' || queueSaturationState(d) === 'full'
                           ? 'Perlu perhatian'
                           : '-'
                   }}
@@ -756,8 +813,22 @@ onMounted(load)
         <UiCard
           v-if="canOperateDevices"
           title="Antrean dan sinkronisasi"
-          subtitle="Status antrean pengiriman perangkat lab penugasan"
+          subtitle="Status antrean pengiriman perangkat lab penugasan saat dashboard dimuat"
         >
+          <p
+            v-for="{ state, count } in reportedSaturationCounts"
+            :key="state"
+            class="st-listrow__desc"
+          >
+            {{ queueSaturationLabel[state] }}: {{ count }} perangkat
+          </p>
+          <p
+            v-if="saturationCounts.full"
+            class="st-listrow__desc"
+            data-testid="dashboard-queue-full-guidance"
+          >
+            {{ FULL_QUEUE_GUIDANCE }}
+          </p>
           <UiEmptyState
             v-if="!queue.reported"
             title="Status antrean belum tersedia"

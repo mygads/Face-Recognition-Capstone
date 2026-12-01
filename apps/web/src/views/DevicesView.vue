@@ -43,6 +43,11 @@ import { triggerDownload } from '../utils/download'
 import { formatDateTimeLocal } from '../utils/dateFormat'
 import { createRefreshEpoch } from '../utils/refresh'
 import { isFactoryDefaultReference } from '../utils/recognitionConfig'
+import {
+  FULL_QUEUE_GUIDANCE,
+  queueSaturationLabel,
+  queueSaturationState,
+} from '../utils/queueSaturation'
 
 type DeviceForm = {
   name: string
@@ -77,6 +82,8 @@ const edgeSetupDevice = ref<Device | null>(null)
 const edgeSetupRuntime = ref<DeviceRuntimeConfiguration | null>(null)
 const isProfileLoading = ref(true)
 const hasResolvedInitialProfile = ref(false)
+const isReadingProfile = ref(false)
+const profileReadError = ref<string | null>(null)
 const edgeDeviceCount = ref(0)
 const edgeRegistryState = ref<'unknown' | 'ready' | 'error'>('unknown')
 const edgeRegistryChecking = ref(false)
@@ -90,7 +97,9 @@ const onlineCount = computed(() => devices.value.filter((d) => d.health_status =
 const warnCount = computed(() => devices.value.filter((d) => d.health_status !== 'online').length)
 const includeInactive = ref(false)
 const isLoading = ref(false)
-const errorMessage = ref<string | null>(null)
+const inventoryError = ref<string | null>(null)
+const lastInventoryRead = ref<{ key: string; at: string } | null>(null)
+const cameraActionError = ref<string | null>(null)
 const formError = ref<string | null>(null)
 const isFormOpen = ref(false)
 const isSaving = ref(false)
@@ -124,6 +133,28 @@ let refreshTimer: ReturnType<typeof setInterval> | undefined
 let wizardRefreshTimer: ReturnType<typeof setInterval> | undefined
 
 const activeProfile = computed(() => aiReadiness.value?.deployment_profile ?? null)
+const inventoryQuery = computed<Parameters<typeof listDevices>[0]>(() => ({
+  limit: pageSize,
+  offset: page.value * pageSize,
+  search: search.value || undefined,
+  deployment_profile: activeProfile.value
+    ? activeProfile.value === 'AI_CENTRAL'
+      ? 'STB_GATEWAY'
+      : 'AI_EDGE'
+    : undefined,
+  is_active: includeInactive.value ? undefined : true,
+  health_status: statusFilter.value === 'all' ? undefined : statusFilter.value,
+}))
+const inventoryQueryKey = computed(() => JSON.stringify(inventoryQuery.value))
+const inventoryScopeChanged = computed(
+  () => lastInventoryRead.value !== null && lastInventoryRead.value.key !== inventoryQueryKey.value,
+)
+const isInventoryStale = computed(
+  () =>
+    lastInventoryRead.value !== null &&
+    (inventoryError.value !== null || inventoryScopeChanged.value),
+)
+
 const enrollmentModelVersion = computed(
   () => aiReadiness.value?.enrollment_model_version?.trim() || '',
 )
@@ -138,7 +169,8 @@ const setupDefaultsConnectionLabel = computed(() => {
     : 'LAN/VPN sekolah · HTTPS'
 })
 const canRegisterDevice = computed(() => {
-  if (!canManage.value || isProfileLoading.value || !activeProfile.value) return false
+  if (!canManage.value || isProfileLoading.value || profileReadError.value || !activeProfile.value)
+    return false
   return (
     activeProfile.value === 'AI_CENTRAL' ||
     (edgeRegistryState.value === 'ready' &&
@@ -494,7 +526,7 @@ function cameraLatencyLabel(device: Device): string {
 async function toggleDeviceCamera(device: Device): Promise<void> {
   if (isCameraControlSaving.value) return
   isCameraControlSaving.value = true
-  errorMessage.value = null
+  cameraActionError.value = null
   try {
     const updated = await setDeviceCameraEnabled(device.device_id, !device.camera_enabled)
     if (disposed) return
@@ -507,7 +539,7 @@ async function toggleDeviceCamera(device: Device): Promise<void> {
     // A pending pre-write list/wizard read must not replace the acknowledged state.
     void loadDevices({ refreshTableOnly: true })
   } catch (error) {
-    errorMessage.value = formatError(error)
+    cameraActionError.value = formatError(error)
   } finally {
     isCameraControlSaving.value = false
   }
@@ -554,54 +586,64 @@ async function loadEdgeSetupRegistry(): Promise<void> {
   }
 }
 
-async function loadDevices({ refreshTableOnly = false } = {}): Promise<void> {
+async function loadDevices({
+  refreshTableOnly = false,
+  invalidateSetupRegistry = true,
+} = {}): Promise<void> {
   if (disposed) return
   const epoch = loadDevicesEpoch.next()
-  edgeRegistryEpoch.next()
-  edgeRegistryChecking.value = false
-  isLoading.value = !refreshTableOnly
-  errorMessage.value = null
+  const query = inventoryQuery.value
+  const queryKey = inventoryQueryKey.value
+  const isLatestRequest = () => !disposed && loadDevicesEpoch.isCurrent(epoch)
+  const isCurrent = () => isLatestRequest() && queryKey === inventoryQueryKey.value
+  if (invalidateSetupRegistry) {
+    edgeRegistryEpoch.next()
+    edgeRegistryChecking.value = false
+  }
+  isLoading.value = true
   try {
-    const result = await listDevices({
-      limit: pageSize,
-      offset: page.value * pageSize,
-      search: search.value || undefined,
-      deployment_profile: activeProfile.value
-        ? activeProfile.value === 'AI_CENTRAL'
-          ? 'STB_GATEWAY'
-          : 'AI_EDGE'
-        : undefined,
-      is_active: includeInactive.value ? undefined : true,
-      health_status: statusFilter.value === 'all' ? undefined : statusFilter.value,
-    })
-    if (!loadDevicesEpoch.isCurrent(epoch)) return
+    const result = await listDevices(query)
+    if (!isCurrent()) return
     devices.value = result.items
     total.value = result.pagination.total
-    if (refreshTableOnly) return
-    if (activeProfile.value === 'AI_EDGE') {
-      await loadEdgeSetupRegistry()
-    } else {
-      edgeRegistryState.value = 'unknown'
-      edgeDeviceCount.value = 0
-      edgeSetupDevice.value = null
-      edgeSetupRuntime.value = null
-    }
+    lastInventoryRead.value = { key: queryKey, at: new Date().toISOString() }
+    inventoryError.value = null
   } catch (error) {
-    if (loadDevicesEpoch.isCurrent(epoch)) errorMessage.value = formatError(error)
+    if (isCurrent()) inventoryError.value = formatError(error)
+    return
   } finally {
-    if (loadDevicesEpoch.isCurrent(epoch)) isLoading.value = false
+    if (isLatestRequest()) isLoading.value = false
+  }
+  if (refreshTableOnly || !isCurrent()) return
+  if (activeProfile.value === 'AI_EDGE') {
+    await loadEdgeSetupRegistry()
+  } else {
+    edgeRegistryState.value = 'unknown'
+    edgeDeviceCount.value = 0
+    edgeSetupDevice.value = null
+    edgeSetupRuntime.value = null
   }
 }
 
-async function loadAiReadiness(): Promise<void> {
+async function retryInventory(): Promise<void> {
+  if (!inventoryError.value || isLoading.value) return
+  await loadDevices({ refreshTableOnly: true, invalidateSetupRegistry: false })
+}
+
+async function loadAiReadiness(): Promise<boolean> {
+  if (disposed || isReadingProfile.value) return false
   if (!canManage.value) {
     isProfileLoading.value = false
     hasResolvedInitialProfile.value = true
-    return
+    return false
   }
+  isReadingProfile.value = true
   isProfileLoading.value = !hasResolvedInitialProfile.value
   try {
-    aiReadiness.value = await getAiReadiness()
+    const readiness = await getAiReadiness()
+    if (disposed || !canManage.value) return false
+    aiReadiness.value = readiness
+    profileReadError.value = null
     setupDefaults.value.modelVersion = enrollmentModelVersion.value
     if (activeProfile.value === 'AI_EDGE') {
       setupDefaults.value.centralAiUrl = ''
@@ -611,11 +653,26 @@ async function loadAiReadiness(): Promise<void> {
     } else if (!setupDefaults.value.centralAiUrl) {
       setupDefaults.value.centralAiUrl = defaultCentralAiUrl()
     }
+    return true
   } catch (error) {
-    errorMessage.value = formatError(error)
+    if (!disposed && canManage.value) profileReadError.value = formatError(error)
+    return false
   } finally {
+    isReadingProfile.value = false
     isProfileLoading.value = false
     hasResolvedInitialProfile.value = true
+  }
+}
+
+async function retryProfileRead(): Promise<void> {
+  if (!canManage.value || isReadingProfile.value || !profileReadError.value) return
+  const previousProfile = activeProfile.value
+  if (!(await loadAiReadiness()) || disposed) return
+  if (previousProfile !== activeProfile.value && page.value > 0) {
+    // The page watcher performs the scoped refresh; do not start another request.
+    page.value = 0
+  } else {
+    await loadDevices()
   }
 }
 
@@ -1077,7 +1134,7 @@ onMounted(() => {
     await loadDevices()
   })()
   refreshTimer = setInterval(() => {
-    if (shouldPausePolling()) return
+    if (shouldPausePolling() || isReadingProfile.value) return
     void (async () => {
       await loadAiReadiness()
       await loadDevices()
@@ -1114,7 +1171,29 @@ onBeforeUnmount(() => {
       </template>
     </UiPageHeader>
 
-    <p v-if="errorMessage" class="master-data__alert" role="alert">{{ errorMessage }}</p>
+    <p
+      v-if="cameraActionError"
+      class="master-data__alert"
+      role="alert"
+      data-testid="device-camera-action-error"
+    >
+      {{ cameraActionError }}
+    </p>
+    <div v-if="canManage && profileReadError" class="st-alert st-alert--error">
+      <p role="alert" data-testid="device-setup-profile-error">
+        Profil setup perangkat belum dapat diperiksa. {{ profileReadError }}
+      </p>
+      <UiButton
+        type="button"
+        variant="secondary"
+        :aria-disabled="isReadingProfile || undefined"
+        :aria-busy="isReadingProfile"
+        data-testid="retry-device-setup-profile"
+        @click="retryProfileRead"
+      >
+        {{ isReadingProfile ? 'Memuat profil setup…' : 'Muat ulang profil setup' }}
+      </UiButton>
+    </div>
     <UiCard
       v-if="canManage && activeProfile === 'AI_EDGE'"
       title="Siapkan PC kamera AI_EDGE"
@@ -1262,20 +1341,20 @@ onBeforeUnmount(() => {
     <div class="st-kpi" aria-label="Ringkasan armada">
       <UiStat
         label="Total perangkat"
-        :value="`${devices.length} unit`"
-        caption="Semua lab tercakup"
+        :value="lastInventoryRead ? `${devices.length} unit` : '—'"
+        :caption="isInventoryStale ? 'Data terakhir yang dimuat' : 'Pada halaman ini'"
       />
       <UiStat
         label="Kamera aktif"
-        :value="`${onlineCount} unit`"
-        caption="Online & siap deteksi"
-        tone="success"
+        :value="lastInventoryRead ? `${onlineCount} unit` : '—'"
+        :caption="isInventoryStale ? 'Status sebelumnya' : 'Online & siap deteksi'"
+        :tone="lastInventoryRead && !isInventoryStale ? 'success' : 'default'"
       />
       <UiStat
         label="Perlu perhatian"
-        :value="`${warnCount} unit`"
-        caption="Kamera offline / standby"
-        tone="warning"
+        :value="lastInventoryRead ? `${warnCount} unit` : '—'"
+        :caption="isInventoryStale ? 'Status sebelumnya' : 'Kamera offline / standby'"
+        :tone="lastInventoryRead && !isInventoryStale ? 'warning' : 'default'"
       />
     </div>
 
@@ -1558,6 +1637,39 @@ onBeforeUnmount(() => {
       </template>
     </UiModal>
 
+    <div
+      v-if="inventoryError || inventoryScopeChanged"
+      class="st-alert st-alert--warning"
+      data-testid="device-inventory-warning"
+    >
+      <p :role="inventoryError ? 'alert' : 'status'">
+        <template v-if="inventoryError">
+          Daftar perangkat belum dapat dimuat. {{ inventoryError }}
+        </template>
+        <template v-if="lastInventoryRead">
+          Menampilkan data terakhir dari
+          <time :datetime="lastInventoryRead.at">{{
+            formatDateTimeLocal(lastInventoryRead.at)
+          }}</time
+          >. Status bisa berubah.
+        </template>
+        <template v-if="inventoryScopeChanged">
+          Data yang tampil belum cocok dengan filter atau halaman yang dipilih.
+        </template>
+      </p>
+      <UiButton
+        v-if="inventoryError"
+        type="button"
+        variant="secondary"
+        :aria-disabled="isLoading || undefined"
+        :aria-busy="isLoading"
+        data-testid="retry-device-inventory"
+        @click="retryInventory"
+      >
+        {{ isLoading ? 'Memuat daftar…' : 'Muat ulang daftar perangkat' }}
+      </UiButton>
+    </div>
+
     <UiDataTable
       caption="Daftar perangkat presensi"
       table-class="devices-view__table"
@@ -1577,18 +1689,21 @@ onBeforeUnmount(() => {
         </tr>
       </thead>
       <tbody>
-        <tr v-if="isLoading">
+        <tr v-if="!lastInventoryRead || devices.length === 0">
           <td :colspan="canManage ? 9 : 8" class="master-data__empty st-table__empty">
-            Memuat perangkat…
-          </td>
-        </tr>
-        <tr v-else-if="devices.length === 0">
-          <td :colspan="canManage ? 9 : 8" class="master-data__empty st-table__empty">
-            {{
-              search || statusFilter !== 'all'
-                ? 'Tidak ada perangkat yang cocok dengan pencarian atau filter.'
-                : 'Belum ada perangkat dalam daftar ini.'
-            }}
+            <template v-if="!lastInventoryRead">
+              {{ inventoryError ? 'Data perangkat belum tersedia.' : 'Memuat perangkat…' }}
+            </template>
+            <template v-else-if="isInventoryStale">
+              Tidak ada baris pada data terakhir yang dimuat.
+            </template>
+            <template v-else>
+              {{
+                search || statusFilter !== 'all'
+                  ? 'Tidak ada perangkat yang cocok dengan pencarian atau filter.'
+                  : 'Belum ada perangkat dalam daftar ini.'
+              }}
+            </template>
           </td>
         </tr>
         <tr v-for="device in devices" v-else :key="device.device_id">
@@ -1606,8 +1721,9 @@ onBeforeUnmount(() => {
             <small>Model: {{ device.model_version ?? 'Belum dilaporkan' }}</small>
           </td>
           <td data-label="Kamera & kualitas">
-            <strong>{{ cameraLabel(device) }}</strong>
-            <small v-if="!device.last_seen_at">
+            <strong>{{ isInventoryStale ? 'Sebelumnya: ' : '' }}{{ cameraLabel(device) }}</strong>
+            <small v-if="isInventoryStale">Koneksi kamera terbaru belum terkonfirmasi.</small>
+            <small v-else-if="!device.last_seen_at">
               Menunggu agent terpasang dan kamera tersambung.
             </small>
             <small v-else-if="device.camera_enabled">{{ cameraModeLabel(device) }}</small>
@@ -1640,12 +1756,13 @@ onBeforeUnmount(() => {
           <td data-label="Status">
             <span
               class="status-badge"
-              :class="`status-badge--${device.health_status}`"
-              :aria-label="`Status ${healthLabel(device.health_status)}`"
+              :class="isInventoryStale ? undefined : `status-badge--${device.health_status}`"
+              :aria-label="`${isInventoryStale ? 'Status sebelumnya:' : 'Status'} ${healthLabel(device.health_status)}`"
             >
-              {{ healthLabel(device.health_status) }}
+              {{ isInventoryStale ? 'Sebelumnya: ' : '' }}{{ healthLabel(device.health_status) }}
             </span>
-            <small v-if="!device.is_active">Perangkat sudah dinonaktifkan.</small>
+            <small v-if="isInventoryStale">Status terbaru belum terkonfirmasi.</small>
+            <small v-else-if="!device.is_active">Perangkat sudah dinonaktifkan.</small>
             <small v-else-if="!device.last_seen_at">
               Perangkat terdaftar, tetapi agent belum melaporkan status. Periksa apakah agent sudah
               dipasang dan dijalankan pada perangkat ini.
@@ -1655,6 +1772,17 @@ onBeforeUnmount(() => {
             </small>
             <small v-else-if="device.health_status === 'warning'">
               {{ warningStatusMessage(device) }}
+            </small>
+            <small
+              v-if="!isInventoryStale && device.is_active"
+              data-testid="device-queue-saturation"
+              :data-state="queueSaturationState(device)"
+            >
+              {{
+                queueSaturationState(device) === 'full'
+                  ? FULL_QUEUE_GUIDANCE
+                  : queueSaturationLabel[queueSaturationState(device)]
+              }}
             </small>
           </td>
           <td v-if="canManage" class="st-table__actions" data-label="Aksi">
@@ -1728,7 +1856,7 @@ onBeforeUnmount(() => {
       :total-pages="totalPages"
       :page-size="pageSize"
       :total="total"
-      :disabled="isLoading"
+      :disabled="isLoading || isInventoryStale"
       label="perangkat"
       @update:page="goToPage($event - 1)"
     />

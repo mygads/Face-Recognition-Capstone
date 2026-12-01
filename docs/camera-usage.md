@@ -107,16 +107,23 @@ menjelaskan pengaturan desktop app untuk Windows 10/11.
 3. Jalankan `py -3 scripts/dev.py dev-up` lagi agar konfigurasi Compose dibaca.
    Model dipakai backend saat enrollment; browser tidak mengunduh ONNX.
 4. Buka `http://127.0.0.1:5173`, masuk sebagai ADMIN/LABORANT, lalu buka
-   **Pendaftaran siswa**. Pilih kelas dan siswa; browser akan meminta izin
-   kamera ketika capture dimulai. Setelah countdown, UI menangkap empat frame
-   selama beberapa detik dan mengirimkannya ke API.
+   **Pendaftaran siswa**. Pilih kelas dan siswa yang akan didaftarkan,
+   lalu gunakan **Kamera perangkat ini**. Browser meminta izin saat
+   preview kamera mulai, sebelum pengambilan gambar.
+5. Pastikan preview bergerak dan cocok dengan siswa yang dipilih, lalu
+   centang konfirmasi identitas. Setelah countdown, UI menangkap empat
+   frame untuk **review** oleh Core API. Review belum mengaktifkan acuan.
+   Periksa hasilnya, lalu pilih **Simpan dan aktifkan acuan** hanya jika
+   identitas dan hasilnya benar.
 
-Preview enrollment memakai webcam komputer yang menjalankan browser. Jika web
-dibuka dari laptop operator, kamera yang dipakai adalah kamera laptop operator,
-bukan webcam PC server yang jauh. Browser memerlukan izin kamera. `localhost`
-dan `127.0.0.1` tersedia sebagai secure context untuk development; alamat LAN
-HTTP biasa umumnya tidak. Production harus memakai HTTPS agar `getUserMedia`
-tersedia dan izin browser dapat diberikan.
+Preview enrollment memakai kamera perangkat yang menjalankan browser. Jika
+web dibuka dari laptop operator, kamera yang dipakai adalah kamera laptop
+operator, bukan webcam PC server yang jauh. Browser memerlukan izin kamera.
+`localhost` dan `127.0.0.1` tersedia sebagai secure context untuk
+development; alamat LAN HTTP biasa umumnya tidak. Production harus memakai
+HTTPS agar `getUserMedia` tersedia dan izin browser dapat diberikan. Untuk
+Chrome Android lewat HTTPS jaringan sekolah tanpa memakai kamera agent,
+ikuti [Kamera HP untuk pendaftaran](windows-lab-pilot.md#kamera-hp-untuk-pendaftaran).
 
 Kamera browser dan native edge-agent bisa berebut perangkat UVC yang sama.
 Selesaikan/tinggalkan enrollment dan hentikan salah satu pemakai kamera sebelum
@@ -198,6 +205,18 @@ log pembukaan kamera adalah nilai yang dilaporkan driver. Preview menggunakan
 latest-frame consumer supaya inference yang lebih lambat tidak menahan capture.
 Dashboard dan kiosk memakai stream kamera yang sama dengan target sampai 30 FPS;
 angka aktual tetap dibatasi capture webcam dan kecepatan encoding JPEG.
+
+Untuk uji awal di Windows, pakai adegan netral tanpa orang dan mulai dari
+640×480, target 30 FPS. Catat backend, resolusi, dan FOURCC aktual. Jangan
+anggap permintaan MJPG, autofocus, atau target FPS pasti diterima driver.
+Jalankan agent rilis uji dari PowerShell yang sama dengan
+`$env:PRESENSI_EDGE_PERFORMANCE_LOGS = '1'`, lalu tunggu jendela log
+`edge_performance_window` sekitar 10 detik. Bandingkan `camera_read_fps`,
+`preview_fps`, p95 durasi baca/enkode, dan latensi keputusan secara terpisah.
+Setelah selesai, hentikan agent uji lalu hapus pengaturan proses dengan
+`Remove-Item Env:PRESENSI_EDGE_PERFORMANCE_LOGS -ErrorAction SilentlyContinue`.
+Catat keadaan sebelum uji dan pulihkan konfigurasi pilot jika perlu; angka
+tanpa orang hanya mengukur capture/preview, bukan akurasi pengenalan.
 
 Pada sesi pengukuran laptop development ini, kamera UVC index 0 menghasilkan
 sekitar 8,5 FPS pada 1280×720 dan 24,9 FPS pada 640×480 ketika hanya mengukur

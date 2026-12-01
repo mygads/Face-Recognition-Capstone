@@ -281,12 +281,16 @@ test('phone report exports only the current verified filter after a failed refre
   await page.setViewportSize({ width: 390, height: 844 })
   const empty = { items: [], pagination: { total: 0, limit: 20, offset: 0 } }
   let filterReads = 0
+  let summaryReads = 0
   let release!: () => void
   const heldRead = new Promise<void>((resolve) => (release = resolve))
   const exports: string[] = []
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: empty }))
-  await page.route('**/api/v1/reports/attendance?*', (route) =>
-    route.fulfill({
+  await page.route('**/api/v1/reports/attendance?*', (route) => {
+    if (new URL(route.request().url()).searchParams.get('student_number') === 'QA-RECORD') {
+      summaryReads += 1
+    }
+    return route.fulfill({
       json: {
         total_rows: 0,
         present_count: 0,
@@ -295,8 +299,8 @@ test('phone report exports only the current verified filter after a failed refre
         excused_count: 0,
         not_recorded_count: 0,
       },
-    }),
-  )
+    })
+  })
   await page.route('**/api/v1/reports/attendance/records?*', async (route) => {
     if (new URL(route.request().url()).searchParams.get('student_number') === 'QA-RECORD') {
       filterReads += 1
@@ -334,17 +338,31 @@ test('phone report exports only the current verified filter after a failed refre
     await page.getByLabel('Siswa · NIS/NISN').fill('QA-RECORD')
     await expect(csv).toBeDisabled()
     await expect(page.locator('#reports-export-scope')).toContainText('Terapkan perubahan filter')
-    await page.getByRole('button', { name: 'Terapkan filter' }).press('Enter')
+    const apply = page.locator('form[aria-label="Filter laporan"] button[type="submit"]')
+    await apply.press('Enter')
     await expect.poll(() => filterReads).toBe(1)
+    await expect(apply).toBeFocused()
+    await expect(apply).toHaveAttribute('aria-busy', 'true')
+    await expect(apply).toHaveAttribute('aria-disabled', 'true')
+    await expect(apply).toHaveCSS('opacity', '0.55')
+    await page.keyboard.press('Enter')
+    await page.locator('form[aria-label="Filter laporan"]').evaluate((element) => {
+      ;(element as HTMLFormElement).requestSubmit()
+    })
     await expect(csv).toBeDisabled()
     await expect(xlsx).toBeDisabled()
+    await csv.evaluate((element) => (element as HTMLButtonElement).click())
+    await xlsx.evaluate((element) => (element as HTMLButtonElement).click())
     expect(exports).toEqual([])
     release()
     await expect(page.getByRole('alert')).toContainText('Rekap sementara gagal dimuat')
+    await expect(apply).toBeFocused({ timeout: 1000 })
     await expect(csv).toBeDisabled()
 
-    await page.getByRole('button', { name: 'Terapkan filter' }).press('Enter')
+    await page.keyboard.press('Enter')
     await expect(csv).toBeEnabled()
+    expect(filterReads).toBe(2)
+    expect(summaryReads).toBe(2)
     await page.getByRole('searchbox', { name: 'Cari NIS atau nama siswa' }).fill('Cari lokal saja')
     await expect(csv).toBeEnabled()
     const download = page.waitForEvent('download')

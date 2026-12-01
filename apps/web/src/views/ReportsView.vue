@@ -139,7 +139,11 @@ const appliedQuery = ref<AttendanceReportQuery | null>(null)
 const isLoading = ref(false)
 const downloading = ref<'csv' | 'xlsx' | null>(null)
 const errorMessage = ref<string | null>(null)
-const exportError = ref<string | null>(null)
+const exportFeedback = ref<
+  | { state: 'pending' | 'ready'; label: string }
+  | { state: 'error'; label: string; message: string }
+  | null
+>(null)
 const hasUnappliedFilters = computed(() => {
   const current = appliedQuery.value
   if (!current) return false
@@ -209,7 +213,6 @@ async function applyFilters(): Promise<void> {
   reportLoadFailed.value = false
   isLoading.value = true
   errorMessage.value = null
-  exportError.value = null
   const query = buildQuery(0)
   try {
     const [reportSummary, reportRows] = await Promise.all([
@@ -271,16 +274,40 @@ async function goToPage(nextPage: number): Promise<void> {
   }
 }
 
+function exportScopeLabel(query: AttendanceReportQuery): string {
+  const labels = [`${query.starts_on} s.d. ${query.ends_on} (WIB)`]
+  if (query.student_number) labels.push(`NIS/NISN: ${query.student_number}`)
+  if (query.class_id) {
+    const name = classOptions.value.find((cls) => cls.class_id === query.class_id)?.class_name
+    labels.push(`Kelas: ${name ?? query.class_id}`)
+  }
+  if (query.laboratory_id) {
+    const name = laboratoryOptions.value.find(
+      (lab) => lab.laboratory_id === query.laboratory_id,
+    )?.laboratory_name
+    labels.push(`Lab: ${name ?? query.laboratory_id}`)
+  }
+  if (query.session_id) {
+    const session = sessions.value.find(({ id }) => id === query.session_id)
+    labels.push(`Sesi: ${session ? sessionLabel(session) : query.session_id}`)
+  }
+  if (query.status) labels.push(`Status: ${statusLabel(query.status)}`)
+  return labels.join(' · ')
+}
+
 async function exportReport(format: 'csv' | 'xlsx'): Promise<void> {
-  const query = appliedQuery.value
-  if (!canDownload.value || !query) return
+  const applied = appliedQuery.value
+  if (!canDownload.value || !applied) return
+  const query = { ...applied }
+  const label = `${format.toUpperCase()} (${exportScopeLabel(query)})`
   downloading.value = format
-  exportError.value = null
+  exportFeedback.value = { state: 'pending', label }
   try {
     const { blob, filename } = await downloadAttendanceReport(query, format)
     triggerDownload(blob, filename)
+    exportFeedback.value = { state: 'ready', label }
   } catch (error) {
-    exportError.value = formatError(error)
+    exportFeedback.value = { state: 'error', label, message: formatError(error) }
   } finally {
     downloading.value = null
   }
@@ -416,8 +443,16 @@ onMounted(async () => {
         WIB.
       </span>
     </p>
-    <p v-if="exportError" class="st-alert st-alert--error" role="alert">
-      Ekspor belum dapat disiapkan. {{ exportError }}
+    <div role="status" data-testid="report-export-status">
+      <p v-if="exportFeedback?.state === 'pending'" class="st-table__muted">
+        Sedang menyiapkan {{ exportFeedback.label }}.
+      </p>
+      <p v-else-if="exportFeedback?.state === 'ready'" class="st-table__muted">
+        Unduhan {{ exportFeedback.label }} dikirim ke browser.
+      </p>
+    </div>
+    <p v-if="exportFeedback?.state === 'error'" class="st-alert st-alert--error" role="alert">
+      Ekspor belum dapat disiapkan: {{ exportFeedback.label }}. {{ exportFeedback.message }}
     </p>
 
     <UiCard title="Filter laporan">
@@ -529,9 +564,15 @@ onMounted(async () => {
           </UiButton>
         </div>
         <div class="st-data-filter-actions">
-          <UiButton variant="primary" type="submit" :disabled="isLoading">{{
-            isLoading ? 'Memuat…' : 'Terapkan filter'
-          }}</UiButton>
+          <UiButton
+            variant="primary"
+            type="submit"
+            :class="{ 'st-btn--disabled': isLoading }"
+            :aria-disabled="isLoading || undefined"
+            :aria-busy="isLoading"
+          >
+            {{ isLoading ? 'Memuat…' : 'Terapkan filter' }}
+          </UiButton>
         </div>
       </form>
     </UiCard>

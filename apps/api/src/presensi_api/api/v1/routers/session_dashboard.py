@@ -40,7 +40,11 @@ from presensi_api.db.models import (
     User,
 )
 from presensi_api.db.session import get_db_session
-from presensi_api.device_health import device_health_status, has_recent_heartbeat
+from presensi_api.device_health import (
+    device_health_status,
+    has_recent_heartbeat,
+    queue_saturation_state,
+)
 from presensi_api.session_lifecycle import as_utc, close_expired_sessions
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -258,6 +262,7 @@ def _build_snapshot(
                 device.camera_status,
             ),
             pending_events=device.pending_events,
+            queue_saturation_state=queue_saturation_state(device, now=now),
             dead_letter_events=device.dead_letter_events,
             last_seen_at=(
                 as_utc(device.last_seen_at) if device.last_seen_at is not None else None

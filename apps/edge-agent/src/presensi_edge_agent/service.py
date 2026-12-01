@@ -167,6 +167,7 @@ class EdgeService:
         return {
             "pending_events": pending,
             "dead_letter_events": dead_letter,
+            "is_saturated": pending >= self.outbox.max_pending,
         }
 
     def _camera_status_snapshot(self) -> Literal["online", "offline", "disabled"]:

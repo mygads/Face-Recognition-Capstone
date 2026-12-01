@@ -401,7 +401,9 @@ test('stored kiosk session reconnects after a startup 503 without asking for a P
     true,
   )
   await page.getByTestId('retry-display-restore').press('Enter')
-  await expect(page.getByTestId('display-board')).toBeVisible()
+  const board = page.getByTestId('display-board')
+  await expect(board).toBeVisible()
+  await expect(board).toBeFocused()
   await expect.poll(() => streamConnections).toBe(1)
   expect(screenReads).toBe(2)
   expect(writes).toEqual([])

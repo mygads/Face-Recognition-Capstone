@@ -57,6 +57,11 @@ const closingSessionId = ref<string | null>(null)
 const isLoading = ref(false)
 const isSessionDetailLoading = ref(false)
 const pageError = ref<string | null>(null)
+const listRefreshError = ref<string | null>(null)
+const hasLoadedList = ref(false)
+const canUseSessionList = computed(
+  () => hasLoadedList.value && !isLoading.value && !listRefreshError.value,
+)
 const successMessage = ref<string | null>(null)
 const selected = ref<AttendanceSession | null>(null)
 const roster = ref<SessionRosterEntry[]>([])
@@ -401,12 +406,14 @@ async function reload(): Promise<void> {
     if (!isCurrent()) return
     schedules.value = available
     sessions.value = page.items
+    hasLoadedList.value = true
+    listRefreshError.value = null
     void refreshLiveRoster(
       page.items.filter((s) => s.status !== 'closed' && s.status !== 'cancelled'),
       isCurrent,
     )
   } catch (error) {
-    if (isCurrent()) pageError.value = formatError(error)
+    if (isCurrent()) listRefreshError.value = formatError(error)
   } finally {
     if (isCurrent()) isLoading.value = false
   }
@@ -637,7 +644,7 @@ async function askOpenSession(schedule: OpenableSchedule, event: MouseEvent): Pr
   if (
     isSessionDetailRoute.value ||
     !canOperateSessions.value ||
-    isLoading.value ||
+    !canUseSessionList.value ||
     openingPolicyRequest ||
     confirmOpenSchedule.value ||
     openingScheduleId.value !== null
@@ -654,7 +661,7 @@ async function askOpenSession(schedule: OpenableSchedule, event: MouseEvent): Pr
   gracePeriodMinutes.value = null
   try {
     const policy = await getSessionOpeningPolicy(controller.signal)
-    if (!isCurrent() || !canOperateSessions.value) return
+    if (!isCurrent() || !canOperateSessions.value || !canUseSessionList.value) return
     const currentGrace = policy.default_grace_period_minutes
     if (!Number.isInteger(currentGrace) || currentGrace < 0 || currentGrace > 1440) {
       throw new Error('Invalid grace period')
@@ -698,7 +705,7 @@ async function confirmOpenSession(): Promise<void> {
   confirmOpenSchedule.value = null
   gracePeriodMinutes.value = null
   if (!schedule || grace === null || isSessionDetailRoute.value || !canOperateSessions.value) return
-  if (isLoading.value || !schedules.value.some(({ id }) => id === schedule.id)) {
+  if (!canUseSessionList.value || !schedules.value.some(({ id }) => id === schedule.id)) {
     pageError.value = 'Periksa daftar jadwal terbaru sebelum mencoba membuka sesi lagi.'
     void restoreOpenScheduleFocus()
     return
@@ -731,7 +738,7 @@ async function openSession(schedule: OpenableSchedule, grace: number): Promise<v
       // Race with another opener (or the auto-open worker): the schedule left
       // the openable list on the server, so refresh before telling the teacher.
       await reload()
-      if (!pageError.value) {
+      if (!pageError.value && !listRefreshError.value) {
         pageError.value = 'Sesi untuk jadwal ini sudah dibuka. Daftar dimuat ulang.'
       }
     } else {
@@ -979,11 +986,21 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       description="Buka sesi, pantau kehadiran, dan tinjau sesi yang sudah selesai."
     >
       <template #actions>
-        <UiButton variant="secondary" @click="reload">Muat ulang</UiButton>
+        <UiButton variant="secondary" :disabled="isLoading" @click="reload">Muat ulang</UiButton>
       </template>
     </UiPageHeader>
 
     <p v-if="pageError" class="st-alert st-alert--error" role="alert">{{ pageError }}</p>
+    <p
+      v-if="!isSessionDetailRoute && listRefreshError"
+      class="st-alert st-alert--warning"
+      role="alert"
+      data-testid="sessions-list-stale"
+    >
+      Daftar sesi dan jadwal belum dapat dimuat.
+      <span v-if="hasLoadedList">Data sebelumnya mungkin sudah berubah.</span>
+      Pilih Muat ulang untuk memperbarui daftar. {{ listRefreshError }}
+    </p>
     <p v-if="successMessage" class="st-alert st-alert--success" role="status">
       {{ successMessage }}
     </p>
@@ -1052,7 +1069,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                 variant="primary"
                 :data-testid="'open-session-' + schedule.id"
                 :disabled="
-                  isLoading || openingScheduleId !== null || checkingPolicyScheduleId !== null
+                  !canUseSessionList ||
+                  openingScheduleId !== null ||
+                  checkingPolicyScheduleId !== null
                 "
                 @click="askOpenSession(schedule, $event)"
               >
@@ -1075,7 +1094,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           </div>
         </article>
       </div>
-      <p v-else class="st-table__muted" data-testid="no-openable-schedules">
+      <p v-else-if="canUseSessionList" class="st-table__muted" data-testid="no-openable-schedules">
         Belum ada jadwal yang siap dibuka hari ini.
       </p>
     </section>
@@ -1218,7 +1237,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           </div>
         </article>
       </div>
-      <p v-else class="st-table__muted">Tidak ada sesi yang sedang berlangsung.</p>
+      <p v-else-if="canUseSessionList" class="st-table__muted">
+        Tidak ada sesi yang sedang berlangsung.
+      </p>
     </section>
 
     <!-- Riwayat -->
@@ -1252,9 +1273,11 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             <tr v-else-if="!historySessions.length">
               <td colspan="6" class="st-table__empty">
                 <UiEmptyState
-                  :title="pageError ? 'Riwayat sesi belum dapat dimuat' : 'Belum ada riwayat sesi'"
+                  :title="
+                    listRefreshError ? 'Riwayat sesi belum dapat dimuat' : 'Belum ada riwayat sesi'
+                  "
                   :description="
-                    pageError
+                    listRefreshError
                       ? 'Coba muat ulang halaman.'
                       : 'Sesi yang selesai akan muncul di sini.'
                   "
@@ -1440,16 +1463,28 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             Muat ulang roster
           </UiButton>
         </div>
+        <p v-else-if="roster.length === 0" class="st-table__muted">
+          Belum ada siswa di roster sesi ini. Pastikan sesi yang dipilih sudah benar.
+        </p>
         <p v-else-if="filteredRoster.length === 0" class="st-table__muted">
           Tidak ada siswa yang cocok dengan pencarian atau filter.
         </p>
-        <UiDataTable v-else caption="Daftar presensi sesi" table-test-id="roster-table">
+        <UiDataTable
+          v-else
+          caption="Daftar presensi sesi"
+          table-test-id="roster-table"
+          :mobile-scroll-hint="
+            canManualMark
+              ? 'Geser tabel ke samping untuk melihat catatan, status, dan aksi.'
+              : 'Geser tabel ke samping untuk melihat catatan dan status.'
+          "
+        >
           <thead>
             <tr>
               <th scope="col" class="st-table__numeric">No.</th>
               <th scope="col">Nama Siswa</th>
               <th scope="col">Waktu Presensi</th>
-              <th scope="col">Verifikasi</th>
+              <th scope="col">Catatan</th>
               <th scope="col">Status</th>
               <th v-if="canManualMark" scope="col" class="st-table__actions">Aksi</th>
             </tr>
@@ -1634,7 +1669,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         <UiButton
           variant="primary"
           type="button"
-          :disabled="draftFor(editingRosterEntry.student_id).saving"
+          :aria-disabled="draftFor(editingRosterEntry.student_id).saving || undefined"
+          :aria-busy="draftFor(editingRosterEntry.student_id).saving || undefined"
+          :class="{ 'st-btn--disabled': draftFor(editingRosterEntry.student_id).saving }"
           data-testid="submit-attendance-edit"
           @click="submitEditedAttendance"
         >
@@ -1653,6 +1690,9 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     <UiModal v-if="confirmOpenSchedule" title="Buka sesi presensi?" @close="cancelOpenSession">
       <p class="st-table__muted">
         Periksa kembali detail pertemuan. Daftar peserta disalin dari kelas saat sesi dibuka.
+      </p>
+      <p v-if="listRefreshError" class="st-alert st-alert--warning" role="status">
+        Daftar belum terverifikasi. Batalkan dialog ini, lalu pilih Muat ulang.
       </p>
       <dl class="st-def">
         <div>
@@ -1688,7 +1728,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
         <UiButton
           variant="primary"
           data-testid="confirm-open-session"
-          :disabled="openingScheduleId !== null"
+          :disabled="!canUseSessionList || openingScheduleId !== null"
           @click="confirmOpenSession"
         >
           {{ openingScheduleId ? 'Membuka…' : 'Konfirmasi & Buka Sesi' }}

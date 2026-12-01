@@ -2597,6 +2597,53 @@ def test_heartbeat_reports_outbox_backlog_to_core_api(tmp_path: Path) -> None:
     }
 
 
+def test_heartbeat_queue_saturation_negotiates_literal_capability_and_rollback() -> (
+    None
+):
+    captured: list[dict[str, object]] = []
+    answers = iter(
+        (
+            httpx.Response(200, json={"queue_saturation_supported": 1}),
+            httpx.Response(200, json={"queue_saturation_supported": True}),
+            httpx.Response(422, json={"detail": "legacy strict schema"}),
+            httpx.Response(200, json={}),
+            httpx.Response(200, json={"queue_saturation_supported": True}),
+            httpx.Response(200, text="malformed"),
+            httpx.Response(200, json={}),
+        )
+    )
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content)["queue_status"])
+        return next(answers)
+
+    config = load_config(EXAMPLE_CONFIG)
+    client_transport = httpx.MockTransport(respond)
+    with httpx.Client(
+        base_url="https://api.example.test", transport=client_transport
+    ) as http:
+        client = CoreApiClient(
+            config.api, DEVICE_ID, lambda: "synthetic-token", client=http
+        )
+        sample: dict[str, object] = {
+            "pending_events": 2,
+            "dead_letter_events": 0,
+            "is_saturated": True,
+        }
+        client.set_queue_status_provider(lambda: sample)
+        client.heartbeat()
+        client.heartbeat()
+        with pytest.raises(ApiCallError) as rejected:
+            client.heartbeat()
+        assert rejected.value.status_code == 422
+        for _ in range(4):
+            client.heartbeat()
+
+    legacy = {"pending_events": 2, "dead_letter_events": 0}
+    assert captured == [legacy, legacy, sample, legacy, legacy, sample, legacy]
+    assert sample["is_saturated"] is True
+
+
 def test_edge_service_wires_outbox_queue_provider(tmp_path: Path) -> None:
     config = load_config(
         EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
@@ -2641,7 +2688,7 @@ def test_edge_service_wires_outbox_queue_provider(tmp_path: Path) -> None:
 
         def reset(self) -> None: ...
 
-    outbox = EventOutbox(tmp_path / "queue-wired.sqlite3", max_pending=10)
+    outbox = EventOutbox(tmp_path / "queue-wired.sqlite3", max_pending=1)
     service = EdgeService(
         config,
         FakeCamera(),
@@ -2671,6 +2718,7 @@ def test_edge_service_wires_outbox_queue_provider(tmp_path: Path) -> None:
         assert service._queue_status_snapshot() == {
             "pending_events": 1,
             "dead_letter_events": 0,
+            "is_saturated": True,
         }
         service._camera_open = True
         service._publish_camera_frame(object())

@@ -269,11 +269,24 @@ def test_openapi_documents_device_queue_status_in_heartbeat() -> None:
         for option in queue_options
     )
     queue_schema = document["components"]["schemas"]["DeviceQueueStatus"]["properties"]
-    assert set(queue_schema) == {"pending_events", "dead_letter_events"}
-    device_schema = document["components"]["schemas"]["DeviceResponse"]["properties"]
-    assert {"pending_events", "dead_letter_events", "queue_updated_at"} <= set(
-        device_schema
+    assert set(queue_schema) == {"pending_events", "dead_letter_events", "is_saturated"}
+    assert {item["type"] for item in queue_schema["is_saturated"]["anyOf"]} == {
+        "boolean",
+        "null",
+    }
+    assert (
+        "is_saturated"
+        not in document["components"]["schemas"]["DeviceQueueStatus"]["required"]
     )
+    ack_schema = document["components"]["schemas"]["DeviceHeartbeatDeviceResponse"]
+    assert ack_schema["properties"]["queue_saturation_supported"]["const"] is True
+    device_schema = document["components"]["schemas"]["DeviceResponse"]["properties"]
+    assert {
+        "pending_events",
+        "dead_letter_events",
+        "queue_updated_at",
+        "queue_saturation_state",
+    } <= set(device_schema)
 
 
 def _generated_web_schema() -> str:

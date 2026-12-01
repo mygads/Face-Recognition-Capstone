@@ -167,6 +167,7 @@ class StbGatewayService:
         return {
             "pending_events": pending,
             "dead_letter_events": dead_letter,
+            "is_saturated": pending >= self.outbox.max_pending,
         }
 
     def _latency_summary_snapshot(self) -> dict[str, float] | None:

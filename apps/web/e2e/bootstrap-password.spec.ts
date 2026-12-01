@@ -131,3 +131,81 @@ test('profile offers password change to an authenticated user', async ({ page })
     new_password: newPassword,
   })
 })
+
+test('first-login standard rejection preserves keyboard focus', async ({ page }) => {
+  let writes = 0
+  let release!: () => void
+  const held = new Promise<void>((resolve) => (release = resolve))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await stubNoActiveBrowserSession(page)
+  await page.route('**/api/v1/**', (route) =>
+    route.fulfill({
+      status: 200,
+      json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } },
+    }),
+  )
+  await page.route('**/api/v1/auth/login', (route) =>
+    route.fulfill({
+      status: 200,
+      json: {
+        access_token: 'bootstrap-only-test-token',
+        token_type: 'bearer',
+        expires_in_seconds: 900,
+        password_change_required: true,
+      },
+    }),
+  )
+  await page.route('**/api/v1/auth/change-password', async (route) => {
+    ++writes
+    if (writes === 1) {
+      await held
+      return route.fulfill({
+        status: 422,
+        json: { error: { code: 'validation_error', message: 'Kata sandi fixture ditolak' } },
+      })
+    }
+    return route.fulfill({ json: { password_changed: true, sign_in_again: true } })
+  })
+
+  await page.goto('/auth/login')
+  await page.getByLabel('Email sekolah').fill('admin@local.test')
+  await page.getByLabel('Kata sandi').fill(temporaryPassword)
+  await page.getByRole('button', { name: 'Masuk' }).click()
+
+  await expect(page).toHaveURL(/\/auth\/change-password$/)
+  await expect(page.getByRole('heading', { name: 'Buat kata sandi baru' })).toBeVisible()
+  await page.locator('#profile-current-password').fill(temporaryPassword)
+  await page.locator('#profile-new-password').fill(newPassword)
+  await page.locator('#profile-confirm-password').fill(newPassword)
+  const save = page.getByRole('button', { name: 'Simpan kata sandi baru' })
+  await save.press('Enter')
+  await expect.poll(() => writes).toBe(1)
+  const busySave = page.getByRole('button', { name: 'Menyimpan…' })
+  await expect(busySave).toBeFocused()
+  await expect(busySave).toHaveAttribute('aria-busy', 'true')
+  await expect(busySave).toHaveAttribute('aria-disabled', 'true')
+  await page.keyboard.press('Enter')
+  await busySave
+    .locator('xpath=ancestor::form')
+    .evaluate((form: HTMLFormElement) => form.requestSubmit())
+  release()
+  await expect(page.getByRole('alert')).toContainText('Kata sandi fixture ditolak')
+  await expect(save).toBeFocused()
+  expect(writes).toBe(1)
+  await page.keyboard.press('Shift+Tab')
+  const confirmation = page.locator('#profile-confirm-password')
+  await expect(confirmation).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  const replacement = page.locator('#profile-new-password')
+  await expect(replacement).toBeFocused()
+  await page.keyboard.press('End')
+  await page.keyboard.type('a')
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('End')
+  await page.keyboard.type('a')
+  await page.keyboard.press('Tab')
+  await expect(save).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(page).toHaveURL(/\/auth\/login\?passwordChanged=1$/)
+  expect(writes).toBe(2)
+})

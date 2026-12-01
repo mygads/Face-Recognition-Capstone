@@ -389,6 +389,9 @@ def main() -> int:
 
     try:
         web_dependencies_ready = ensure_web_dependencies()
+    except KeyboardInterrupt:
+        report_web_failure("Web dependency installation interrupted.")
+        return 130
     except OSError:
         report_web_failure(
             "Could not prepare web dependencies. Check the npm launcher and filesystem."

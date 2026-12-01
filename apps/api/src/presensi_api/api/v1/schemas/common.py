@@ -46,3 +46,6 @@ class ApiError(ApiSchema):
 
 class ErrorEnvelope(ApiSchema):
     error: ApiError
+
+
+QueueSaturationState = Literal["full", "available", "stale", "unknown"]

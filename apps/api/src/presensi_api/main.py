@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import AsyncIterator
@@ -80,6 +81,8 @@ def retention_sweep_interval_seconds() -> float:
     try:
         configured = float(raw)
     except (TypeError, ValueError):
+        return 24 * 3600.0
+    if not math.isfinite(configured):
         return 24 * 3600.0
     if configured <= 0:
         return 0.0

@@ -189,6 +189,7 @@ const isSelectionLocked = computed(
     capturePhase.value === 'verify' ||
     isRevoking.value,
 )
+const canSelectLabCamera = computed(() => !!previewBaseUrl && !isSelectionLocked.value)
 const stream = ref<MediaStream | null>(null)
 const selectedStudent = computed(
   () => students.value.find((student) => student.id === selectedStudentId.value) ?? null,
@@ -519,7 +520,8 @@ async function startDevicePreview(): Promise<void> {
         'Akses kamera belum diizinkan. Izinkan kamera pada browser lalu muat ulang preview.'
     } else if (error instanceof DOMException && error.name === 'NotReadableError') {
       devicePreviewError.value =
-        'Kamera sedang dipakai aplikasi lain. Jika ini kamera lab, pilih Kamera lab via AI_EDGE.'
+        'Kamera sedang dipakai aplikasi lain. Tutup aplikasi atau tab yang memakai kamera, lalu muat ulang preview.' +
+        (canSelectLabCamera.value ? ' Jika ini kamera lab, pilih Kamera lab via AI_EDGE.' : '')
     } else {
       devicePreviewError.value = 'Preview kamera tidak dapat dibuka. Periksa kamera lalu coba lagi.'
     }
@@ -1766,7 +1768,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               type="radio"
               value="lab"
               name="camera-source"
-              :disabled="!previewBaseUrl || isSelectionLocked"
+              :disabled="!canSelectLabCamera"
               data-testid="enrollment-source-lab"
             />
             Kamera lab via AI_EDGE · deteksi aktif

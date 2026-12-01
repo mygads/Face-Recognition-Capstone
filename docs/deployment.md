@@ -561,8 +561,19 @@ kamera 1080p.
   manual tetap bisa); event dengan `occurred_at` lebih dari
   `PRESENSI_EVENT_FUTURE_SKEW_SECONDS` (default 300) ke masa depan ditolak
   422 agar jam perangkat yang ngaco tidak mencemari presensi; dashboard
-  menandai device `warning` saat antrean ≥ `PRESENSI_DEVICE_QUEUE_WARNING_DEPTH`
-  (default 50) atau ada dead-letter.
+  menandai device `warning` jika agent melaporkan antrean penuh, jumlah tertunda
+  ≥ `PRESENSI_DEVICE_QUEUE_WARNING_DEPTH` (default 50), atau ada dead-letter.
+  Laporan kapasitas penuh/tersedia dianggap usang setelah melewati
+  `PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS`. Status tidak diketahui berarti
+  agent belum mengirim laporan kapasitas yang kompatibel, misalnya karena
+  versinya lama dan hanya mengirim jumlah event. Keduanya bukan bukti bahwa
+  antrean masih tersedia.
+- **Upgrade laporan kapasitas**: migrasikan database dan upgrade seluruh
+  replika Core lebih dulu sebelum memperbarui agent. Jangan mencampur versi
+  Core lama dan baru di belakang alamat yang sama. Agent baru tetap mengirim
+  jumlah event ke Core lama, tanpa status kapasitas. Saat rollback Core,
+  satu heartbeat bisa ditolak jika agent baru masih memakai format yang
+  sebelumnya diakui; heartbeat terjadwal berikutnya kembali ke format lama.
 - **Operating point YuNet**: `PRESENSI_AI_YUNET_SCORE_THRESHOLD` (default 0.9)
   + `PRESENSI_AI_YUNET_NMS_THRESHOLD` (default 0.3) diteruskan ke container
   AI Central via compose overlay; ubah hanya dari laporan kalibrasi lokal
@@ -574,9 +585,19 @@ Hanya untuk akses browser operator tanpa buka inbound router; device memakai
 DNS internal/VPN + TLS (agent tidak mendukung Access service token). Named
 Tunnel → origin Nginx loopback (bukan port Vite/API/AI/Postgres); tambah
 aplikasi Access self-hosted (Allow grup staf + MFA bila ada; hindari Bypass);
-Nginx tetap same-origin Vue + `/api/`. Quick Tunnel (`cloudflared tunnel
---url http://localhost:5171 --allowed-mail ...`) hanya demo sintetis sementara
-(tanpa SLA; PIN email tak cocok untuk agent). Verifikasi: staf tak bisa
-lewati Access/login; agent mencapai DNS internal tanpa halaman login HTML;
+Nginx tetap same-origin Vue + `/api/`. Aktifkan dan verifikasi pembatasan Access
+sebelum menerbitkan hostname uji.
+
+[Quick Tunnel dengan autentikasi email](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+hanya untuk demo browser sintetis sementara; fitur ini membutuhkan
+[`cloudflared` 2026.9.2 atau lebih baru](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-utils/CHANGELOG.md#0451).
+Jika versi terlalu lama, opsi `--allowed-mail` ditolak, atau pengunjung
+tanpa izin masih bisa mencapai aplikasi, hentikan uji. Jangan membuka tunnel
+tanpa pembatasan akses sebagai pengganti. Quick Tunnel tidak mendukung SSE
+atau klien noninteraktif pada alur autentikasi email, jadi bukan pengganti
+Named Tunnel untuk uji kiosk atau jalur internal agent.
+
+Verifikasi: tanpa sesi Access, aplikasi tidak bisa dibuka. Setelah lolos Access,
+login aplikasi tetap diwajibkan. Agent mencapai DNS internal tanpa halaman login HTML;
 5432/8000/8001/Vite/SSH/OpenAPI/metrik tak terjangkau Internet; rotasi token
 tunnel bila bocor (jangan ke Git/log/tiket).

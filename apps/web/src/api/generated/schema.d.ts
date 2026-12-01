@@ -2691,6 +2691,12 @@ export interface components {
              * Format: date-time
              */
             credential_expires_at: string;
+            /**
+             * Queue Saturation Supported
+             * @default true
+             * @constant
+             */
+            queue_saturation_supported: true;
         };
         /** DeviceHeartbeatRequest */
         DeviceHeartbeatRequest: {
@@ -2732,6 +2738,8 @@ export interface components {
             pending_events: number;
             /** Dead Letter Events */
             dead_letter_events: number;
+            /** Is Saturated */
+            is_saturated?: boolean | null;
         };
         /** DeviceResponse */
         DeviceResponse: {
@@ -2780,6 +2788,12 @@ export interface components {
             dead_letter_events?: number | null;
             /** Queue Updated At */
             queue_updated_at?: string | null;
+            /**
+             * Queue Saturation State
+             * @default unknown
+             * @enum {string}
+             */
+            queue_saturation_state: "full" | "available" | "stale" | "unknown";
             /** Config Applied Revision */
             config_applied_revision: number;
             /**
@@ -3789,6 +3803,12 @@ export interface components {
             pending_events?: number | null;
             /** Dead Letter Events */
             dead_letter_events?: number | null;
+            /**
+             * Queue Saturation State
+             * @default unknown
+             * @enum {string}
+             */
+            queue_saturation_state: "full" | "available" | "stale" | "unknown";
             /** Last Seen At */
             last_seen_at: string | null;
         };

@@ -467,3 +467,117 @@ it('allows ordinary correction of a definitively rejected note', async () => {
     wrapper.unmount()
   }
 })
+
+it('keeps unfinished EWS creation and its uncertainty scoped to the selected student', async () => {
+  const first = deferred<unknown>()
+  api.createEwsFollowUp.mockReturnValueOnce(first.promise).mockResolvedValueOnce({})
+  const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+  const input = () => wrapper.get<HTMLTextAreaElement>('[data-testid="ews-note-input"]')
+  const submit = () => wrapper.get('form:has([data-testid="ews-note-input"])').trigger('submit')
+  const close = () => wrapper.get('.st-drawer__close').trigger('click')
+  try {
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    await input().setValue('Catatan untuk Alfa')
+    await submit()
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+
+    await close()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    expect(input().element.value).toBe('Catatan untuk Alfa')
+    expect(wrapper.get('[data-testid="ews-note-save"]').attributes('disabled')).toBeDefined()
+    await submit()
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+
+    await close()
+    await openRow(wrapper, 1)
+    await flushPromises()
+    expect(input().element.value).toBe('')
+    await input().setValue('Catatan untuk Beta')
+    await submit()
+    await flushPromises()
+    expect(api.createEwsFollowUp.mock.calls).toEqual([
+      ['a', 'Catatan untuk Alfa'],
+      ['b', 'Catatan untuk Beta'],
+    ])
+    first.reject(new TypeError('simulated transport after commit'))
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Catatan mungkin sudah tersimpan')
+
+    await close()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    expect(input().element.value).toBe('Catatan untuk Alfa')
+    expect(wrapper.text()).toContain('Catatan mungkin sudah tersimpan')
+    expect(wrapper.find('[data-testid="allow-ews-note-resend"]').exists()).toBe(false)
+    const reads = api.listEwsFollowUps.mock.calls.length
+    await submit()
+    await wrapper.get('[data-testid="check-ews-note-after-unknown"]').trigger('click')
+    await flushPromises()
+    expect(api.listEwsFollowUps.mock.calls.length).toBe(reads + 1)
+    expect(api.listEwsFollowUps).toHaveBeenLastCalledWith('a')
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="allow-ews-note-resend"]').exists()).toBe(true)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('supersedes a stale history read when an acknowledged save returns to the reopened drawer', async () => {
+  const save = deferred<unknown>()
+  const stale = deferred<unknown>()
+  api.createEwsFollowUp.mockReturnValueOnce(save.promise)
+  api.listEwsFollowUps
+    .mockResolvedValueOnce([])
+    .mockReturnValueOnce(stale.promise)
+    .mockResolvedValueOnce([note('saved', 'Catatan sintetis')])
+  const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+  try {
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    await wrapper.get('[data-testid="ews-note-input"]').setValue('Catatan sintetis')
+    await wrapper.get('form:has([data-testid="ews-note-input"])').trigger('submit')
+    await wrapper.get('.st-drawer__close').trigger('click')
+    await openRow(wrapper, 0)
+    save.resolve({})
+    await flushPromises()
+    expect(wrapper.text()).toContain('Catatan tindak lanjut tersimpan.')
+    expect(wrapper.get('[data-testid="ews-note"]').text()).toContain('Catatan sintetis')
+    stale.resolve([])
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ews-note"]').text()).toContain('Catatan sintetis')
+    expect(api.listEwsFollowUps.mock.calls.map(([student]) => student)).toEqual(['a', 'a', 'a'])
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it('restores the draft and ordinary rejection after reopening the same student', async () => {
+  const save = deferred<unknown>()
+  api.createEwsFollowUp.mockReturnValueOnce(save.promise)
+  const wrapper = mountFor(['ews_read', 'ews_follow_up'])
+  try {
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    await wrapper.get('[data-testid="ews-note-input"]').setValue('Perbaiki draf sintetis')
+    await wrapper.get('form:has([data-testid="ews-note-input"])').trigger('submit')
+    await wrapper.get('.st-drawer__close').trigger('click')
+    save.reject(Object.assign(new ApiError(422, 'empty_note', 'Catatan ditolak.'), { status: 422 }))
+    await flushPromises()
+    await openRow(wrapper, 0)
+    await flushPromises()
+    expect(wrapper.get<HTMLTextAreaElement>('[data-testid="ews-note-input"]').element.value).toBe(
+      'Perbaiki draf sintetis',
+    )
+    expect(wrapper.text()).not.toContain('Catatan mungkin sudah tersimpan')
+    expect(wrapper.get('[data-testid="ews-note-save"]').attributes('disabled')).toBeUndefined()
+    expect(api.createEwsFollowUp).toHaveBeenCalledTimes(1)
+  } finally {
+    wrapper.unmount()
+  }
+})

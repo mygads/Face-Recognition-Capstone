@@ -263,6 +263,83 @@ describe('report export scope', () => {
     }
   })
 
+  it.each([
+    { format: 'csv', fails: false },
+    { format: 'xlsx', fails: true },
+  ] as const)(
+    'keeps the original $format scope across filter changes (failure: $fails)',
+    async ({ format, fails }) => {
+      const w = mount(ReportsView, { global: { plugins: [staffPinia()] } })
+      try {
+        await flushPromises()
+        const studentNumber = w.get('input[placeholder="Contoh: 2401"]')
+        const form = w.get('form[aria-label="Filter laporan"]')
+        const [startDate, endDate] = w.findAll('input[type="date"]')
+        const attendanceStatus = w
+          .findAll('select')
+          .find((select) => select.find('option[value="late"]').exists())!
+        await startDate.setValue('2026-09-01')
+        await endDate.setValue('2026-09-30')
+        await studentNumber.setValue('S-EXPORT-A')
+        await attendanceStatus.setValue('late')
+        await form.trigger('submit')
+        await flushPromises()
+
+        const blob = new Blob(['synthetic complete report'])
+        const filename = `fixture.${format}`
+        let complete!: () => void
+        api.downloadAttendanceReport.mockReturnValueOnce(
+          new Promise((resolve, reject) => {
+            complete = () =>
+              fails ? reject(new Error('transfer interrupted')) : resolve({ blob, filename })
+          }),
+        )
+        await w.get(`[data-testid="export-${format}"]`).trigger('click')
+        const feedback = w.get('[data-testid="report-export-status"]')
+        const originalScope = `${format.toUpperCase()} (2026-09-01 s.d. 2026-09-30 (WIB) · NIS/NISN: S-EXPORT-A · Status: Terlambat)`
+        expect(feedback.text()).toContain(`Sedang menyiapkan ${originalScope}`)
+
+        await studentNumber.setValue('S-EXPORT-B')
+        await attendanceStatus.setValue('present')
+        await form.trigger('submit')
+        await flushPromises()
+        expect(api.listAttendanceReportRows).toHaveBeenLastCalledWith(
+          expect.objectContaining({ student_number: 'S-EXPORT-B', status: 'present' }),
+        )
+        expect(feedback.text()).toContain(originalScope)
+        expect(feedback.text()).not.toContain('S-EXPORT-B')
+        expect(saveFile).not.toHaveBeenCalled()
+
+        complete()
+        await flushPromises()
+        if (fails) {
+          const error = w.get('[role="alert"]').text()
+          expect(error).toContain(originalScope)
+          expect(error).not.toContain('S-EXPORT-B')
+          expect(feedback.text()).toBe('')
+          expect(saveFile).not.toHaveBeenCalled()
+        } else {
+          expect(feedback.text()).toContain(`Unduhan ${originalScope} dikirim ke browser.`)
+          expect(feedback.text()).not.toContain('S-EXPORT-B')
+          expect(saveFile).toHaveBeenCalledExactlyOnceWith(blob, filename)
+        }
+        expect(api.downloadAttendanceReport).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            starts_on: '2026-09-01',
+            ends_on: '2026-09-30',
+            timezone_name: 'Asia/Jakarta',
+            student_number: 'S-EXPORT-A',
+            status: 'late',
+          }),
+          format,
+        )
+        expect(w.get('[data-testid="export-csv"]').attributes('disabled')).toBeUndefined()
+      } finally {
+        w.unmount()
+      }
+    },
+  )
+
   it('blocks both downloads while newly applied filter rows are pending and after a failed read', async () => {
     const w = mount(ReportsView, { global: { plugins: [staffPinia()] } })
     try {

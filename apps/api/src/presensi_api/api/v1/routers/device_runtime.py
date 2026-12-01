@@ -705,6 +705,8 @@ def apply_heartbeat_request(
     if request.queue_status is not None:
         device.pending_events = request.queue_status.pending_events
         device.dead_letter_events = request.queue_status.dead_letter_events
+        # A count-only sample means compatible capacity is not currently known.
+        device.queue_is_saturated = request.queue_status.is_saturated
         device.queue_updated_at = now
 
 

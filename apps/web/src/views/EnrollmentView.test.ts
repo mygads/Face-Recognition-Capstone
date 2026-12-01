@@ -1,3 +1,5 @@
+/// <reference types="vitest/jsdom" />
+
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 import { markRaw } from 'vue'
@@ -433,8 +435,9 @@ describe('enrollment revoke dialog', () => {
     }
   })
 
-  it('membuka dialog konfirmasi kritis dan memvalidasi alasan', async () => {
+  it('membuka dialog konfirmasi kritis dan memvalidasi alasan', async ({ onTestFinished }) => {
     const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
     await flushPromises()
 
     await wrapper.find('[data-testid="enrollment-select-student-enrolled"]').trigger('click')
@@ -563,8 +566,11 @@ describe('enrollment revoke dialog', () => {
     }
   })
 
-  it('menyegarkan status dan menutup dialog jika acuan sudah dicabut di server', async () => {
+  it('menyegarkan status dan menutup dialog jika acuan sudah dicabut di server', async ({
+    onTestFinished,
+  }) => {
     const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
     await flushPromises()
 
     await wrapper.find('[data-testid="enrollment-select-student-enrolled"]').trigger('click')
@@ -1115,61 +1121,87 @@ describe('enrollment camera source', () => {
     }
   })
 
-  it('menjelaskan saat webcam perangkat sedang dipakai AI_EDGE atau aplikasi lain', async () => {
-    api.listClasses.mockResolvedValue({
-      items: [
-        {
-          id: 'class-1',
-          code: 'XII-RPL-1',
-          name: 'Kelas XII RPL 1',
-          academic_year: '2026-2027',
-          grade: 12,
-          homeroom_teacher_id: null,
-          is_active: true,
-        },
-      ],
-      pagination: { total: 1, limit: 100, offset: 0 },
-    })
-    api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent])
+  it.each([
+    { origin: 'http://localhost/', canUseLab: true },
+    { origin: 'https://presensi.example.test/', canUseLab: false },
+  ])(
+    'memberi panduan kamera sibuk yang dapat dijalankan di $origin',
+    async ({ origin, canUseLab }) => {
+      api.listClasses.mockResolvedValue({
+        items: [
+          {
+            id: 'class-1',
+            code: 'XII-RPL-1',
+            name: 'Kelas XII RPL 1',
+            academic_year: '2026-2027',
+            grade: 12,
+            homeroom_teacher_id: null,
+            is_active: true,
+          },
+        ],
+        pagination: { total: 1, limit: 100, offset: 0 },
+      })
+      api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent])
 
-    const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
-    const originalSecureContext = Object.getOwnPropertyDescriptor(window, 'isSecureContext')
-    const getUserMedia = vi.fn(async () => {
-      throw new DOMException('Camera is busy', 'NotReadableError')
-    })
-    Object.defineProperty(navigator, 'mediaDevices', {
-      configurable: true,
-      value: { getUserMedia },
-    })
-    Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
+      const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices')
+      const originalSecureContext = Object.getOwnPropertyDescriptor(window, 'isSecureContext')
+      const getUserMedia = vi.fn(async () => {
+        throw new DOMException('Camera is busy', 'NotReadableError')
+      })
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia },
+      })
+      Object.defineProperty(window, 'isSecureContext', { configurable: true, value: true })
 
-    const wrapper = mountView()
-    try {
-      await flushPromises()
-      await wrapper.find('[data-testid="enrollment-source-device"]').setValue('device')
-      await flushPromises()
+      const previousUrl = window.location.href
+      jsdom.reconfigure({ url: origin })
+      const wrapper = mountView()
+      try {
+        await flushPromises()
+        const device = wrapper.get<HTMLInputElement>('[data-testid="enrollment-source-device"]')
+        if (!device.element.checked) await device.setValue(true)
+        await flushPromises()
 
-      expect(getUserMedia).toHaveBeenCalledOnce()
-      expect(wrapper.get('[data-testid="enrollment-device-guidance"]').text()).toContain(
-        'Kamera sedang dipakai aplikasi lain',
-      )
-      expect(wrapper.get('[data-testid="enrollment-device-guidance"]').text()).toContain(
-        'Kamera lab via AI_EDGE',
-      )
-    } finally {
-      wrapper.unmount()
-      if (originalMediaDevices) {
-        Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices)
-      } else {
-        Reflect.deleteProperty(navigator, 'mediaDevices')
+        expect(getUserMedia).toHaveBeenCalledOnce()
+        expect(
+          wrapper.get<HTMLInputElement>('[data-testid="enrollment-source-lab"]').element.disabled,
+        ).toBe(!canUseLab)
+        const guidance = wrapper.get('[data-testid="enrollment-device-guidance"]').text()
+        expect(guidance).toContain(
+          'Tutup aplikasi atau tab yang memakai kamera, lalu muat ulang preview.',
+        )
+        if (canUseLab)
+          expect(guidance).toContain('Jika ini kamera lab, pilih Kamera lab via AI_EDGE.')
+        else expect(guidance).not.toContain('Kamera lab via AI_EDGE')
+
+        const retry = wrapper
+          .findAll('button')
+          .find((button) => button.text() === 'Muat ulang preview')
+        expect(retry).toBeDefined()
+        await retry?.trigger('click')
+        await flushPromises()
+        expect(getUserMedia).toHaveBeenCalledTimes(2)
+        expect(api.reviewEnrollmentCaptures).not.toHaveBeenCalled()
+        expect(api.confirmEnrollmentCaptures).not.toHaveBeenCalled()
+        if (!canUseLab) expect(fetch).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+        jsdom.reconfigure({ url: previousUrl })
+        vi.unstubAllGlobals()
+        if (originalMediaDevices) {
+          Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices)
+        } else {
+          Reflect.deleteProperty(navigator, 'mediaDevices')
+        }
+        if (originalSecureContext) {
+          Object.defineProperty(window, 'isSecureContext', originalSecureContext)
+        } else {
+          Reflect.deleteProperty(window, 'isSecureContext')
+        }
       }
-      if (originalSecureContext) {
-        Object.defineProperty(window, 'isSecureContext', originalSecureContext)
-      } else {
-        Reflect.deleteProperty(window, 'isSecureContext')
-      }
-    }
-  })
+    },
+  )
 })
 
 describe('enrollment capture progress', () => {

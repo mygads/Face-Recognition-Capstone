@@ -845,6 +845,78 @@ def test_device_heartbeat_persists_edge_queue_backlog(
         assert device.camera_status == "online"
 
 
+def test_device_queue_capacity_state_matches_health_filter_and_freshness(
+    runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from presensi_api.device_health import device_health_filter, queue_saturation_state
+
+    factory, _ = runtime_database
+    monkeypatch.setenv("PRESENSI_DEVICE_HEARTBEAT_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("PRESENSI_DEVICE_QUEUE_WARNING_DEPTH", "50")
+    path = f"/api/v1/devices/{DEVICE_ID}/device-heartbeat"
+    counts: dict[str, object] = {"pending_events": 2, "dead_letter_events": 0}
+
+    def heartbeat(queue: dict[str, object] | None = None) -> httpx.Response:
+        body: dict[str, object] = {"camera_status": "online"}
+        if queue is not None:
+            body["queue_status"] = queue
+        return _request("POST", path, json_body=body)
+
+    def assert_state(
+        expected: Literal["full", "available", "unknown", "stale"],
+        health: Literal["online", "warning"],
+    ) -> None:
+        with factory() as session:
+            device = session.get(Device, DEVICE_ID)
+            assert device is not None
+            now = datetime.now(UTC)
+            assert device_health_status(device, now=now) == health
+            assert queue_saturation_state(device, now=now) == expected
+            assert (
+                session.scalar(
+                    select(Device.id).where(
+                        Device.id == DEVICE_ID, device_health_filter(health, now=now)
+                    )
+                )
+                == DEVICE_ID
+            )
+            opposite: Literal["online", "warning"] = (
+                "warning" if health == "online" else "online"
+            )
+            assert (
+                session.scalar(
+                    select(Device.id).where(
+                        Device.id == DEVICE_ID, device_health_filter(opposite, now=now)
+                    )
+                )
+                is None
+            )
+
+    response = heartbeat(counts)
+    assert response.status_code == 200, response.text
+    assert response.json()["queue_saturation_supported"] is True
+    assert_state("unknown", "online")
+
+    for wrong in (1, "true", "false"):
+        assert heartbeat({**counts, "is_saturated": wrong}).status_code == 422
+    response = heartbeat({**counts, "is_saturated": True})
+    assert response.status_code == 200, response.text
+    assert_state("full", "warning")
+    with factory.begin() as session:
+        device = session.get(Device, DEVICE_ID)
+        assert device is not None
+        device.queue_updated_at = datetime.now(UTC) - timedelta(seconds=61)
+    assert heartbeat().status_code == 200
+    assert_state("stale", "online")
+
+    response = heartbeat({**counts, "pending_events": 1, "is_saturated": False})
+    assert response.status_code == 200, response.text
+    assert_state("available", "online")
+    assert heartbeat(counts).status_code == 200
+    assert_state("unknown", "online")
+
+
 def test_device_heartbeat_updates_and_clears_latency_summary(
     runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
 ) -> None:

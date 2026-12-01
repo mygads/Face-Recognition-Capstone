@@ -465,3 +465,165 @@ test('administrator creates, searches, edits, and links master data', async ({ p
   )
   await expect(page.getByRole('cell', { name: 'Imported Synthetic Student' })).toBeVisible()
 })
+
+test('phone preview validation recovers from a temporary validation failure by keyboard', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await stubMasterDataApi(page)
+  let previews = 0
+  let commits = 0
+  let downloads = 0
+  await page.route('**/api/v1/classes?**', (route) =>
+    route.fulfill({
+      json: {
+        items: [
+          {
+            id: 'class-fixture',
+            code: 'QA',
+            name: 'Kelas Sintetis',
+            is_active: true,
+            academic_year: '2026-2027',
+          },
+        ],
+        pagination: { total: 1, limit: 100, offset: 0 },
+      },
+    }),
+  )
+  await page.route('**/api/v1/students/import/preview', (route) => {
+    previews += 1
+    if (previews === 1)
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: 'fixture', message: 'Validasi sementara tidak tersedia' } },
+      })
+    return route.fulfill({
+      json: {
+        total_rows: 1,
+        valid_rows: 0,
+        invalid_rows: 1,
+        can_commit: false,
+        rows: [
+          {
+            row_number: 2,
+            student_number: 'QA-001',
+            full_name: '',
+            class_code: 'QA',
+            valid: false,
+            errors: ['Nama siswa wajib diisi.'],
+          },
+        ],
+      },
+    })
+  })
+  await page.route('**/api/v1/students/import/commit', (route) => {
+    commits += 1
+    return route.fulfill({ status: 500 })
+  })
+  await page.route('**/api/v1/students/import/template', (route) => {
+    downloads += 1
+    return route.fulfill({ status: 500 })
+  })
+  await loginAsAdmin(page)
+  await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+  await page.getByRole('link', { name: 'Siswa', exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Impor Siswa' }).press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'Impor Data Siswa' })
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: 'invalid.csv',
+    mimeType: 'text/csv',
+    buffer: Buffer.from('NIS;Nama;Kelas\nQA-001;;QA'),
+  })
+  const validate = dialog.getByRole('button', { name: 'Validasi Format' })
+  await validate.press('Enter')
+  await expect(dialog.getByRole('alert')).toContainText('Validasi sementara tidak tersedia')
+  await expect(validate).toBeFocused()
+  await page.keyboard.press('Enter')
+  const summary = dialog.getByTestId('import-preview-summary')
+  await expect(summary).toBeFocused()
+  await expect(summary).toContainText('1 baris perlu diperbaiki')
+  await expect(dialog.getByRole('button', { name: 'Konfirmasi Impor' })).toBeDisabled()
+  const table = dialog.getByRole('region', { name: 'Pratinjau impor siswa' })
+  await page.keyboard.press('Shift+Tab')
+  await expect(dialog.locator('input[type="file"]')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(summary).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(table).toBeFocused()
+  await expect(table).toContainText('Nama siswa wajib diisi.')
+
+  const close = dialog.getByRole('button', { name: 'Tutup', exact: true })
+  const cancel = dialog.getByRole('button', { name: 'Batal', exact: true })
+  await close.focus()
+  await page.keyboard.press('Shift+Tab')
+  await expect(cancel).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(close).toBeFocused()
+  expect(previews).toBe(2)
+  expect(commits).toBe(0)
+  expect(downloads).toBe(0)
+})
+
+test('phone lab mapping preserves a newer class choice during a previous save', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await stubMasterDataApi(page)
+  const lab = { id: 'lab-qa', name: 'Lab QA', code: 'LAB-QA', is_active: true }
+  const classes = [
+    { id: 'class-a', code: 'QA-A', name: 'Kelas A', academic_year: '2026-2027', is_active: true },
+    { id: 'class-b', code: 'QA-B', name: 'Kelas B', academic_year: '2026-2027', is_active: true },
+  ]
+  const assignments: { class_id: string; laboratory_id: string }[] = []
+  let release!: () => void
+  const hold = new Promise<void>((resolve) => (release = resolve))
+  await page.route('**/api/v1/classes?**', (route) =>
+    route.fulfill({ json: { items: classes, pagination: { total: 2, offset: 0, limit: 100 } } }),
+  )
+  await page.route('**/api/v1/laboratories?**', (route) =>
+    route.fulfill({ json: { items: [lab], pagination: { total: 1, offset: 0, limit: 10 } } }),
+  )
+  await page.route('**/api/v1/laboratories/lab-qa', (route) => route.fulfill({ json: lab }))
+  await page.route('**/api/v1/accounts/class-laboratories', async (route) => {
+    if (route.request().method() === 'POST') {
+      const mapping = route.request().postDataJSON()
+      assignments.push(mapping)
+      await hold
+      return route.fulfill({ status: 201, json: mapping })
+    }
+    return route.fulfill({ json: { items: assignments } })
+  })
+  try {
+    await loginAsAdmin(page)
+    await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).press('Enter')
+    await page.getByRole('link', { name: 'Siswa', exact: true }).press('Enter')
+    await page.getByRole('tab', { name: 'Laboratorium' }).click()
+    await page.getByRole('button', { name: /Lab QA/ }).click()
+    const chooser = page.getByLabel('Pilih kelas untuk dilayani lab ini')
+    await expect(chooser).toBeEnabled()
+    await chooser.selectOption('class-a')
+    await page.getByRole('button', { name: 'Tautkan', exact: true }).press('Enter')
+    await expect.poll(() => assignments).toEqual([{ class_id: 'class-a', laboratory_id: 'lab-qa' }])
+    await chooser.selectOption('class-b')
+    await expect(chooser).toHaveValue('class-b')
+    release()
+    await expect(page.getByText('Relasi kelas-lab diperbarui.')).toBeVisible()
+    await expect(chooser).toBeEnabled()
+    await expect(chooser).toHaveValue('class-b', { timeout: 1000 })
+    expect(assignments).toEqual([{ class_id: 'class-a', laboratory_id: 'lab-qa' }])
+
+    // The newer choice remains just a draft until the operator submits it.
+    await page.getByRole('button', { name: 'Tautkan', exact: true }).press('Enter')
+    await expect
+      .poll(() => assignments)
+      .toEqual([
+        { class_id: 'class-a', laboratory_id: 'lab-qa' },
+        { class_id: 'class-b', laboratory_id: 'lab-qa' },
+      ])
+    await expect(page.getByText('Relasi kelas-lab diperbarui.')).toBeVisible()
+    await expect(chooser).toBeEnabled()
+    await expect(chooser).toHaveValue('')
+  } finally {
+    release()
+  }
+})

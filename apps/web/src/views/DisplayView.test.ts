@@ -25,11 +25,13 @@ const api = vi.hoisted(() => ({
       _token: string,
       _signal: AbortSignal,
       _onEvent: (event: string, data: string, done: () => void) => void,
+      _onKeepalive?: () => void,
     ): Promise<void> => {
       void _path
       void _token
       void _signal
       void _onEvent
+      void _onKeepalive
       throw new Error('stream off')
     },
   ),
@@ -239,41 +241,63 @@ describe('DisplayView ala Stitch', () => {
       return raw
     }
 
-    it('menahan sesi saat GET gagal dan mencegah retry serta stream rangkap', async () => {
-      vi.clearAllMocks()
-      const persisted = saveSession()
-      let deliver!: (value: typeof snapshot) => void
-      api.getKioskDisplay
-        .mockRejectedValueOnce(new MockApiError(503, 'Server sedang tidak tersedia'))
-        .mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
-      api.streamDisplayUpdates.mockReturnValueOnce(new Promise(() => {}))
-      const w = mount(DisplayView)
-      try {
-        await flushPromises()
-        expect(w.get('[role="alert"]').text()).toContain('Koneksi layar belum pulih')
-        expect(w.find('[data-testid="display-pin-input"]').exists()).toBe(false)
-        expect(window.sessionStorage.getItem(sessionKey)).toBe(persisted)
-        const retry = w.get('[data-testid="retry-display-restore"]')
-        await retry.trigger('click')
-        await retry.trigger('click')
-        expect(api.getKioskDisplay.mock.calls).toEqual([
-          [token, true, expect.any(AbortSignal)],
-          [token, true, expect.any(AbortSignal)],
-        ])
-        expect(api.getPublicDisplay).not.toHaveBeenCalled()
-        expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
-        deliver(snapshot)
-        await flushPromises()
-        expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
-        expect(w.find('[data-testid="retry-display-restore"]').exists()).toBe(false)
-        expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(1)
-        expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
-        expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
-        expect(api.rotateKioskDisplaySession).not.toHaveBeenCalled()
-      } finally {
-        w.unmount()
-      }
-    })
+    it.each(['manual', 'moved', 'background'])(
+      'preserves restore safeguards and focus (%s)',
+      async (mode) => {
+        vi.useFakeTimers()
+        const elsewhere = document.createElement('button')
+        document.body.appendChild(elsewhere)
+        vi.clearAllMocks()
+        const persisted = saveSession()
+        let deliver!: (value: typeof snapshot) => void
+        api.getKioskDisplay
+          .mockRejectedValueOnce(new MockApiError(503, 'Server sedang tidak tersedia'))
+          .mockReturnValueOnce(new Promise((resolve) => (deliver = resolve)))
+        api.streamDisplayUpdates.mockReturnValueOnce(new Promise(() => {}))
+        const w = mount(DisplayView, { attachTo: document.body })
+        try {
+          await flushPromises()
+          expect(w.get('[role="alert"]').text()).toContain('Koneksi layar belum pulih')
+          expect(w.find('[data-testid="display-pin-input"]').exists()).toBe(false)
+          expect(window.sessionStorage.getItem(sessionKey)).toBe(persisted)
+          const retry = w.get<HTMLButtonElement>('[data-testid="retry-display-restore"]')
+          retry.element.focus()
+          expect(document.activeElement).toBe(retry.element)
+          if (mode === 'background') {
+            await vi.advanceTimersByTimeAsync(5000)
+          } else {
+            await retry.trigger('click')
+            await retry.trigger('click')
+          }
+          if (mode === 'moved') elsewhere.focus()
+          expect(api.getKioskDisplay.mock.calls).toEqual([
+            [token, true, expect.any(AbortSignal)],
+            [token, true, expect.any(AbortSignal)],
+          ])
+          expect(api.getPublicDisplay).not.toHaveBeenCalled()
+          expect(api.streamDisplayUpdates).not.toHaveBeenCalled()
+          deliver(snapshot)
+          await flushPromises()
+          expect(w.find('[data-testid="display-board"]').exists()).toBe(true)
+          expect(w.find('[data-testid="retry-display-restore"]').exists()).toBe(false)
+          expect(api.streamDisplayUpdates).toHaveBeenCalledTimes(1)
+          expect(api.openKioskDisplaySession).not.toHaveBeenCalled()
+          expect(api.openPublicDisplaySession).not.toHaveBeenCalled()
+          expect(api.rotateKioskDisplaySession).not.toHaveBeenCalled()
+          expect(document.activeElement).toBe(
+            mode === 'manual'
+              ? w.get('[data-testid="display-board"]').element
+              : mode === 'moved'
+                ? elsewhere
+                : document.body,
+          )
+        } finally {
+          w.unmount()
+          elsewhere.remove()
+          vi.useRealTimers()
+        }
+      },
+    )
 
     it('mencoba baca ulang otomatis untuk sesi lab tanpa membuka sesi baru', async () => {
       vi.clearAllMocks()
@@ -805,6 +829,37 @@ describe('DisplayView realtime (SSE + video lokal)', () => {
       expect(api.getPublicDisplay).toHaveBeenCalledTimes(1)
       expect(w.get('[data-testid="display-board"]').text()).toContain('Snapshot SSE kembali')
       expect(w.text()).not.toContain('Polling yang sudah basi')
+    } finally {
+      w.unmount()
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps established SSE alive on Core ping, then recovers from silence', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-stalled', snapshot })
+    api.streamDisplayUpdates.mockImplementationOnce(() => new Promise(() => undefined))
+    const w = mount(DisplayView)
+    try {
+      await flushPromises()
+      await w.get('[data-testid="display-pin-input"]').setValue('1234')
+      await w.get('form').trigger('submit.prevent')
+      await flushPromises()
+      const [, , signal, handler, ping] = api.streamDisplayUpdates.mock.calls[0]
+      pushTestSnapshot(handler, 'Snapshot pertama')
+      await vi.advanceTimersByTimeAsync(15_000)
+      if (!ping) throw new Error('Missing keepalive callback')
+      ping()
+      await vi.advanceTimersByTimeAsync(39_999)
+      expect(signal.aborted).toBe(false)
+      expect(api.getPublicDisplay).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(signal.aborted).toBe(true)
+      expect(w.text()).toContain('Pembaruan langsung terputus')
+      pushTestSnapshot(handler, 'Snapshot usang')
+      expect(w.text()).not.toContain('Snapshot usang')
     } finally {
       w.unmount()
       vi.unstubAllGlobals()

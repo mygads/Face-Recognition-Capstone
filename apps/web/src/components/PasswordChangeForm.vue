@@ -24,6 +24,7 @@ const errorMessage = ref<string | null>(null)
 const isSaving = ref(false)
 
 async function submit(): Promise<void> {
+  if (isSaving.value) return
   errorMessage.value = null
   if (newPassword.value !== confirmPassword.value) {
     errorMessage.value = 'Ulangi kata sandi baru dengan isian yang sama.'
@@ -92,7 +93,12 @@ async function submit(): Promise<void> {
     </UiField>
 
     <p v-if="errorMessage" class="auth-card__error" role="alert">{{ errorMessage }}</p>
-    <UiButton type="submit" :disabled="isSaving">
+    <UiButton
+      type="submit"
+      :aria-disabled="isSaving || undefined"
+      :aria-busy="isSaving || undefined"
+      :class="{ 'st-btn--disabled': isSaving }"
+    >
       {{ isSaving ? 'Menyimpan…' : 'Simpan kata sandi baru' }}
     </UiButton>
     <p class="profile-view__hint">Setelah menyimpan, masuk kembali dengan kata sandi baru.</p>

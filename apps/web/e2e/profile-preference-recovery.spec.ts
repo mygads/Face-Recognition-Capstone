@@ -8,6 +8,8 @@ test('teacher retries preference read without saving the default or reloading cl
   const empty = { items: [], pagination: { total: 0, offset: 0, limit: 100 } }
   const calls: string[] = []
   let profileClassReads = 0
+  let releaseRetry!: () => void
+  const heldRetry = new Promise<void>((resolve) => (releaseRetry = resolve))
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: empty }))
   await stubNoActiveBrowserSession(page)
   await page.route('**/api/v1/auth/login', (route) =>
@@ -40,13 +42,20 @@ test('teacher retries preference read without saving the default or reloading cl
       },
     })
   })
-  await page.route('**/api/v1/sessions/opening-preference', (route) => {
+  await page.route('**/api/v1/sessions/opening-preference', async (route) => {
     const request = route.request()
     calls.push(request.method())
     if (calls.length === 1) {
       return route.fulfill({
         status: 503,
         json: { error: { code: 'fixture_unavailable', message: 'Gangguan sementara' } },
+      })
+    }
+    if (calls.length === 2) {
+      await heldRetry
+      return route.fulfill({
+        status: 503,
+        json: { error: { code: 'fixture_unavailable', message: 'Gangguan percobaan ulang' } },
       })
     }
     if (request.method() === 'GET') return route.fulfill({ json: { opening_mode: 'automatic' } })
@@ -67,16 +76,31 @@ test('teacher retries preference read without saving the default or reloading cl
   const save = page.getByTestId('opening-save')
   await expect(manual).not.toBeChecked()
   await expect(save).toBeDisabled()
-  await page.getByTestId('retry-opening-preference').press('Enter')
+  const retry = page.getByTestId('retry-opening-preference')
+  try {
+    await retry.press('Enter')
+    await expect(retry).toBeFocused()
+    await expect(retry).toHaveAttribute('aria-busy', 'true')
+    await page.keyboard.press('Enter')
+    expect(calls).toEqual(['GET', 'GET'])
+  } finally {
+    releaseRetry()
+  }
+  await expect(page.getByTestId('opening-load-error')).toContainText('Gangguan percobaan ulang')
+  await expect(retry).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect(automatic).toBeChecked()
   await expect(save).toBeDisabled()
-  expect(calls).toEqual(['GET', 'GET'])
+  expect(calls).toEqual(['GET', 'GET', 'GET'])
   expect(profileClassReads).toBe(1)
+  await expect(automatic).toBeFocused()
 
-  await manual.press('Space')
+  await page.keyboard.press('ArrowLeft')
   await expect(manual).toBeChecked()
-  await save.press('Enter')
+  await page.keyboard.press('Tab')
+  await expect(save).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect(page.getByText('Preferensi tersimpan.', { exact: false })).toBeVisible()
-  expect(calls).toEqual(['GET', 'GET', 'PUT'])
+  expect(calls).toEqual(['GET', 'GET', 'GET', 'PUT'])
   await expect(save).toBeDisabled()
 })

@@ -42,6 +42,7 @@ from presensi_api.device_health import (
     device_health_filter,
     device_health_status,
     heartbeat_timeout_seconds,
+    queue_saturation_state,
 )
 from presensi_api.display_notify import (
     notify_display_changed,
@@ -100,6 +101,7 @@ def _device_response(
             else None
         ),
         pending_events=device.pending_events,
+        queue_saturation_state=queue_saturation_state(device, now=now),
         dead_letter_events=device.dead_letter_events,
         queue_updated_at=(
             _timestamp(device.queue_updated_at)

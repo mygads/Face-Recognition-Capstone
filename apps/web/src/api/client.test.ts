@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiTimeout, fetchWithTimeout, toTransportError } from './client'
+import {
+  ApiError,
+  apiTimeout,
+  fetchWithTimeout,
+  streamDisplayUpdates,
+  toTransportError,
+} from './client'
 
 describe('api client timeout', () => {
   afterEach(() => {
@@ -414,4 +420,43 @@ describe('bounded JSON response consumption', () => {
       await pending
     },
   )
+})
+
+it('only signals completed Core ping lines even across chunks and CRLF', async () => {
+  const encoder = new TextEncoder()
+  const onPing = vi.fn()
+  const onEvent = vi.fn()
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(stream) {
+              for (const chunk of [
+                ': noop\n: pin',
+                'g\r',
+                '\n\n: ping extra\n\nevent: snapshot\ndata: {}\n\n',
+              ]) {
+                stream.enqueue(encoder.encode(chunk))
+              }
+              stream.close()
+            },
+          }),
+        ),
+    ),
+  )
+  try {
+    await streamDisplayUpdates(
+      'http://localhost/api/x',
+      'synthetic',
+      new AbortController().signal,
+      onEvent,
+      onPing,
+    )
+    expect(onPing).toHaveBeenCalledTimes(1)
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith('snapshot', '{}', expect.any(Function))
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

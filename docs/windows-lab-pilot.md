@@ -34,6 +34,28 @@ adalah 15 detik secara default, bukan batas total instalasi. Jika gagal,
 periksa origin, jaringan dan status token. Untuk uji, opsi
 `-CoreProbeTimeoutSeconds` menerima 1–60 detik.
 
+### Verifikasi kepercayaan HTTPS Core
+
+Lulusnya pemeriksaan HTTPS PowerShell atau login Chrome tidak membuktikan
+bahwa agent Python/HTTPX mempercayai sertifikat origin Core yang sama.
+Lakukan pemeriksaan bootstrap dan jalankan agent dengan akun operator yang
+akan dipakai di lab. Jika sekolah memakai CA internal, gunakan browser dan
+PowerShell dengan kebijakan kepercayaan sekolah, dan gunakan bundel CA PEM
+yang disetujui untuk proses agent via
+[`SSL_CERT_FILE`](https://www.python-httpx.org/environment_variables/#ssl_cert_file).
+Atur variabel hanya pada proses peluncuran agent (atau lingkungan akun
+peluncur yang dibatasi pada proses itu), bukan secara global. Bundel tersebut
+**menggantikan**, bukan menambah, file CA bawaan HTTPX; sertakan seluruh root
+yang diperlukan untuk endpoint yang dihubungi agent. Pertahankan verifikasi
+TLS dan nama host. Jangan memakai opsi yang melewati validasi sertifikat
+atau mengganti HTTPS dengan HTTP untuk mengatasi kegagalan.
+
+Periksa heartbeat dari agent dengan hostname Core yang disetujui sebelum
+menilai kamera. Bila sambungan TLS gagal, periksa nama host, rantai
+sertifikat, dan sumber CA di proses agent. Ini masalah koneksi, bukan
+bukti kamera atau model rusak. Bukti aktual tetap memerlukan uji pada
+perangkat dan jaringan lab.
+
 ## 3. Verifikasi sebelum sesi
 
 | Pemeriksaan | Siap bila | Jika gagal |
@@ -44,6 +66,22 @@ periksa origin, jaringan dan status token. Untuk uji, opsi
 | Kiosk | Pilih lab/perangkat yang benar, masuk dengan PIN yang sah, buka layar penuh; fungsi manual terbukti | Tampilkan status benar (menyambung/polling/usang). Kiosk tidak boleh menyatakan hadir sebelum Core API mengonfirmasi. |
 | Kamera | Agent adalah satu-satunya pemilik kamera saat mode lab | Browser kiosk/preview membaca stream agent. Jangan membuka alat diagnosis native lain bersamaan. |
 | Presensi wajah | Hanya setelah kalibrasi representatif, cek keaslian dan uji kamera→API→kiosk lulus | Gunakan presensi manual yang dicatat operator. Galeri sesi butuh minimal dua identitas berbeda, bukan dua foto orang yang sama. |
+
+### Jika antrean lokal penuh
+
+Cek status kapasitas di **Perangkat**. `Usang` berarti laporan kapasitas
+terakhir telah melewati batas waktu heartbeat; `Tidak diketahui` berarti belum
+ada laporan kapasitas yang kompatibel, misalnya agent lama hanya melaporkan
+jumlah event. Jangan anggap kedua status itu berarti antrean tersedia.
+
+Jika kapasitas penuh, log agent menampilkan `event_queue_full`, atau kiosk belum
+mendapat konfirmasi dari Core, jangan menyatakan siswa sudah hadir. Event yang gagal
+masuk antrean belum tersimpan; percobaan ulang hanya mungkin jika masih ada
+frame yang cocok dan sesi masih memenuhi syarat. Catat waktu dan siswa lewat
+prosedur manual yang disetujui. Cek daftar siswa di **Sesi Presensi** sebelum
+memasukkan koreksi manual. Jika Core tidak dapat diakses, catat sementara dan
+cocokkan setelah koneksi pulih agar tidak mencatat dua kali. Jangan hapus
+antrean SQLite untuk mempercepat pemulihan.
 
 ## 4. Target dan uji lapangan
 
@@ -111,20 +149,49 @@ sumber paket yang disetujui (contoh di bawah memakai wheelhouse lokal).
 Jalankan semua perintah launcher, termasuk rollback, dengan Python alat
 ini; jangan pakai Python global atau Python dari direktori slot.
 
+Siapkan wheelhouse dengan wheel untuk versi/ABI Python dan arsitektur Windows
+target (misalnya x64), termasuk PyYAML, NumPy, OpenCV, semua dependensi transitif,
+serta dependensi build `pyproject.toml` seperti `setuptools>=69`. Dapatkan dari
+sumber dan versi yang disetujui; simpan daftar versi dan checksum untuk pilot.
+Gunakan clone Git lokal lengkap, bukan checkout parsial yang perlu mengambil objek.
+
 ```powershell
 $toolsVenv = 'C:\path\to\release-tools'
 $approvedWheelhouse = 'C:\path\to\approved-wheelhouse'
 py -3 -m venv $toolsVenv
 if ($LASTEXITCODE -ne 0) { throw 'Venv launcher tidak berhasil dibuat.' }
 $toolsPython = Join-Path $toolsVenv 'Scripts\python.exe'
-& $toolsPython -m pip install --no-index --find-links $approvedWheelhouse 'PyYAML>=6,<7'
-if ($LASTEXITCODE -ne 0) { throw 'Prasyarat launcher tidak berhasil dipasang.' }
+$wheelhousePath = (Resolve-Path -LiteralPath $approvedWheelhouse -ErrorAction Stop).ProviderPath
+if (-not (Test-Path -LiteralPath $wheelhousePath -PathType Container)) { throw 'Wheelhouse tidak ditemukan.' }
+$wheelhouseUri = ([Uri]::new($wheelhousePath)).AbsoluteUri
 
 $releaseRoot = 'C:\path\to\isolated-release-store'
 $sharedConfig = 'C:\path\to\pilot-config\edge-agent.yaml'
 $approvedCommit = '<40 karakter SHA commit yang disetujui>'
-& $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig stage $approvedCommit --source 'C:\path\to\approved-local-clone'
-if ($LASTEXITCODE -ne 0) { throw 'Stage gagal; jangan lanjut ke aktivasi.' }
+$pipSettings = @{
+  PIP_CONFIG_FILE = 'nul'
+  PIP_NO_INDEX = '1'
+  PIP_FIND_LINKS = $wheelhouseUri
+  PIP_NO_CACHE_DIR = '1'
+  PIP_DISABLE_PIP_VERSION_CHECK = '1'
+}
+$priorPip = @{}
+foreach ($key in $pipSettings.Keys) {
+  $priorPip[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+}
+try {
+  foreach ($key in $pipSettings.Keys) {
+    [Environment]::SetEnvironmentVariable($key, $pipSettings[$key], 'Process')
+  }
+  & $toolsPython -m pip install 'PyYAML>=6,<7'
+  if ($LASTEXITCODE -ne 0) { throw 'Prasyarat launcher tidak berhasil dipasang.' }
+  & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig stage $approvedCommit --source 'C:\path\to\approved-local-clone'
+  if ($LASTEXITCODE -ne 0) { throw 'Stage gagal; jangan lanjut ke aktivasi.' }
+} finally {
+  foreach ($key in $priorPip.Keys) {
+    [Environment]::SetEnvironmentVariable($key, $priorPip[$key], 'Process')
+  }
+}
 & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig activate $approvedCommit
 if ($LASTEXITCODE -ne 0) { throw 'Aktivasi gagal; jangan jalankan kandidat ini.' }
 & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig inspect
@@ -134,8 +201,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa.' }
 
 - Setiap slot menyimpan clone pada commit tepat dan venv sendiri, bukan
   instalasi editable. `stage` memasang dependensi Python di slot baru dan
-  membuat penanda siap hanya setelah pemeriksaan paket. Ini dapat perlu akses
-  sumber paket yang disetujui. Pertahankan daftar versi dependensi untuk pilot.
+  membuat penanda siap hanya setelah CLI dan impor native NumPy/OpenCV
+  dari venv slot baru lulus. Pemeriksaan ini tidak membuka kamera atau memuat
+  file model. Pengaturan pip untuk proses di atas diwarisi oleh pip di dalam
+  slot, termasuk build isolation, dan dipulihkan setelah `stage`. URI absolut
+  menjaga path wheelhouse dengan spasi tetap sebagai satu lokasi.
+  Jika wheel kurang, lengkapi dari sumber yang disetujui sebelum mencoba lagi.
+  `PIP_NO_INDEX` menonaktifkan pencarian indeks, bukan memblokir URL langsung
+  dalam metadata dependensi. Periksa metadata dan tutup akses jaringan keluar
+  saat membuktikan staging benar-benar offline di mesin uji, bukan pada host
+  aktif. Aktivasi berikutnya tetap memerlukan akses ke Core pilot.
+  Instalasi offline lengkap masih harus dibuktikan di Windows target.
   Launcher menolak slot dengan `pyvenv.cfg` yang diarahkan ke lokasi lain
   atau tanpa tepat satu `include-system-site-packages = false`; jangan
   gunakan `--system-site-packages` atau menyambungkan slot ke venv host.
@@ -154,7 +230,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa.' }
 
   ```powershell
   $expectedPreviousCommit = '<40 karakter SHA rilis sebelumnya yang disetujui>'
-  & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig rollback
+  $beforeJson = & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig inspect
+  if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa sebelum rollback.' }
+  $before = $beforeJson | ConvertFrom-Json -ErrorAction Stop
+  if ($before.previous -cne $expectedPreviousCommit) { throw 'SHA rilis sebelumnya tidak sesuai; jangan ubah pointer.' }
+  & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig rollback --expected-previous $expectedPreviousCommit
   if ($LASTEXITCODE -ne 0) { throw 'Rollback tidak berhasil; pertahankan presensi manual.' }
   $selectionJson = & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig inspect
   if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa.' }
@@ -164,8 +244,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa.' }
   if ($LASTEXITCODE -ne 0) { throw 'Agen berhenti dengan error; pertahankan presensi manual.' }
   ```
 
-  `rollback` memeriksa slot dan memilih pointer; `inspect` hanya membaca
-  pointer. Keduanya tidak menyalakan agent. Saat `run` masih berjalan,
+  `inspect` hanya membaca pilihan versi. `rollback --expected-previous`
+  memeriksa kembali SHA yang sama di bawah kunci sebelum memeriksa slot
+  atau mengubah pointer. Jalankan langkah ini dengan satu operator; jika
+  helper tidak mengenal opsi tersebut, hentikan dan gunakan helper yang
+  mendukungnya, jangan ulangi tanpa guard. Keduanya tidak menyalakan agent.
+  Saat `run` masih berjalan,
   verifikasi dari perangkat operator lain bahwa Core menerima heartbeat terbaru
   untuk perangkat yang benar, preview menunjukkan kamera yang dipilih, dan
   event sintetis yang sudah mengantre muncul tepat sekali di Core. Jangan lanjut
@@ -226,6 +310,27 @@ AI Edge. Jika menjalankan Vite di host alih-alih dalam Compose, hilangkan flag
 `API_PROXY_TARGET=http://127.0.0.1:18000`. Di PowerShell, gunakan `npm.cmd` untuk kedua perintah npm tersebut.
 Untuk Vite host, `WEB_PORT` di
 `.env` tidak mengubah port dan `start-local.py` tetap memakai port bawaan 5173.
+
+Jika batas tunggu Compose habis pada startup pertama, periksa proyek UAT yang
+sama. Ganti `presensi-uat` bila memulai dengan nama proyek lain:
+
+```powershell
+docker compose -p presensi-uat --profile web-container ps
+docker compose -p presensi-uat --profile web-container logs --tail 50 web
+```
+
+Bila database dan API sehat tetapi log web masih menunjukkan `npm ci`, web
+belum siap. Periksa kembali sampai status web sehat atau log menunjukkan
+kegagalan yang bisa ditangani. Bila memilih Vite host, hentikan hanya layanan web
+dengan `docker compose -p presensi-uat --profile web-container stop web`.
+Lanjutkan dengan perintah npm dan target proxy di atas tanpa mengulang
+`dev-up` atau menghapus volume. Jika database atau API tidak sehat, bereskan
+masalah itu sebelum berpindah ke Vite host.
+
+Setelah halaman login terbuka pada port web, cek `/api/v1/health` lewat port
+yang sama (HTTP 200, JSON `status: ok`) dan coba masuk dengan akun UAT
+sintetis. Status Vite siap saja belum membuktikan proxy atau login berfungsi.
+
 Verifikasi dari UI bahwa penanda data sintetis UAT terlihat dan penanda
 stack kontrol tidak terlihat sebelum uji migrasi lanjutan atau pemulihan data.
 

@@ -451,3 +451,180 @@ test('phone navigation discards a delayed opening policy and offers only the fre
     releaseOld()
   }
 })
+
+test('manual validation rejection retains keyboard focus', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const id = 'session-correction-fixture'
+  const studentId = 'student-correction-fixture'
+  const when = '2026-10-01T02:00:00Z'
+  const closed = {
+    id,
+    practicum_schedule_id: 'schedule-fixture',
+    status: 'closed',
+    opened_at: when,
+    closed_at: when,
+    student_count: 1,
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas QA',
+    laboratory_name: 'Lab QA',
+    teacher_name: 'Guru Praktikum',
+    weekday: 3,
+    start_time: '09:00:00',
+    end_time: '11:00:00',
+    timezone_name: 'Asia/Jakarta',
+    grace_period_minutes: 15,
+  }
+
+  let writes = 0
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/api/v1/**', (route) =>
+    route.fulfill({ json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } } }),
+  )
+  await page.route(`**/api/v1/sessions/${id}`, (route) => route.fulfill({ json: closed }))
+  await page.route(`**/api/v1/sessions/${id}/roster`, (route) =>
+    route.fulfill({
+      json: [
+        {
+          student_id: studentId,
+          student_number: 'QA-01',
+          full_name: 'Siswa Sintetis',
+          record_status: null,
+        },
+      ],
+    }),
+  )
+  await page.route(`**/api/v1/attendance/sessions/${id}/manual-marks`, async (route) => {
+    ++writes
+    if (writes === 1) {
+      await pending
+      return route.fulfill({
+        status: 422,
+        json: { error: { code: 'validation_error', message: 'Koreksi fixture ditolak' } },
+      })
+    }
+    if (writes === 2) {
+      return route.fulfill({
+        status: 422,
+        json: { error: { code: 'reason_required', message: 'Alasan koreksi diperlukan' } },
+      })
+    }
+    return route.fulfill({ json: { record: {} } })
+  })
+  await loginAsTeacher(page, '/app/sessions/' + id, ['attendance_correct_closed'])
+  await page.getByTestId('edit-attendance-' + studentId).press('Enter')
+  const drawer = page.getByTestId('attendance-edit-drawer')
+  const note = drawer.getByRole('textbox', { name: 'Alasan koreksi' })
+  await note.fill('Catatan sintetis yang valid')
+  const submit = drawer.getByTestId('submit-attendance-edit')
+  await submit.press('Enter')
+  await expect.poll(() => writes).toBe(1)
+  await expect(submit).toBeFocused()
+  await expect(submit).toHaveAttribute('aria-disabled', 'true')
+  await expect(submit).toHaveAttribute('aria-busy', 'true')
+  await page.keyboard.press('Enter')
+  await drawer.locator('form').evaluate((form: HTMLFormElement) => form.requestSubmit())
+  expect(writes).toBe(1)
+  release()
+  await expect(drawer.getByRole('alert')).toContainText('Koreksi fixture ditolak')
+  await expect(note).toHaveValue('Catatan sintetis yang valid')
+  await expect(submit).toBeFocused()
+  await expect(submit).not.toHaveAttribute('aria-disabled')
+  expect(writes).toBe(1)
+
+  await page.keyboard.press('Enter')
+  await expect(drawer.getByRole('alert')).toContainText('Alasan wajib diisi')
+  await expect(note).toBeFocused()
+  await expect(note).toHaveAttribute('aria-invalid', 'true')
+  expect(writes).toBe(2)
+
+  await page.keyboard.type(' tambahan')
+  await expect(note).not.toHaveAttribute('aria-invalid', 'true')
+  await page.keyboard.press('Tab')
+  await page.keyboard.press('Tab')
+  await expect(submit).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(drawer).toHaveCount(0)
+  expect(writes).toBe(3)
+})
+
+for (const canCorrect of [true, false]) {
+  test(`phone roster labels notes and hints based on correction access (${canCorrect})`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const id = 'session-roster-columns-fixture'
+    const studentId = 'student-roster-columns-fixture'
+    const when = '2026-10-01T02:00:00Z'
+    await page.route('**/api/v1/**', (route) =>
+      route.fulfill({ json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } } }),
+    )
+    await page.route(`**/api/v1/sessions/${id}`, (route) =>
+      route.fulfill({
+        json: {
+          id,
+          practicum_schedule_id: 'schedule-fixture',
+          status: 'closed',
+          opened_at: when,
+          closed_at: when,
+          student_count: 1,
+          subject: 'Praktikum Sintetis',
+          class_name: 'Kelas QA',
+          laboratory_name: 'Lab QA',
+          teacher_name: 'Guru Praktikum',
+          weekday: 3,
+          start_time: '09:00:00',
+          end_time: '11:00:00',
+          timezone_name: 'Asia/Jakarta',
+          grace_period_minutes: 15,
+        },
+      }),
+    )
+    await page.route(`**/api/v1/sessions/${id}/roster`, (route) =>
+      route.fulfill({
+        json: [
+          {
+            student_id: studentId,
+            student_number: 'QA-01',
+            full_name: 'Siswa Sintetis',
+            record_status: 'present',
+            record_note: 'Koreksi catatan sintetis',
+          },
+        ],
+      }),
+    )
+
+    await loginAsTeacher(
+      page,
+      '/app/sessions/' + id,
+      canCorrect ? ['attendance_correct_closed'] : [],
+    )
+    const region = page.getByRole('region', { name: 'Daftar presensi sesi' })
+    const table = region.getByTestId('roster-table')
+    const headers = table.getByRole('columnheader')
+    const noteIndex = (await headers.allTextContents()).indexOf('Catatan')
+    expect(noteIndex).toBeGreaterThanOrEqual(0)
+    await expect(table.getByRole('columnheader', { name: 'Verifikasi' })).toHaveCount(0)
+    await expect(table.getByTestId('roster-row').getByRole('cell').nth(noteIndex)).toHaveText(
+      'Koreksi catatan sintetis',
+    )
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollWidth))
+      .toBeLessThanOrEqual(390)
+    const hint = region.getByText(/Geser tabel ke samping/)
+    await expect(hint).toBeVisible()
+    const edit = table.getByTestId('edit-attendance-' + studentId)
+    if (canCorrect) {
+      await expect(hint).toContainText('aksi')
+      await expect(table.getByRole('columnheader', { name: 'Aksi' })).toHaveCount(1)
+      await edit.scrollIntoViewIfNeeded()
+      await expect(edit).toBeInViewport({ ratio: 1 })
+    } else {
+      await expect(hint).not.toContainText('aksi')
+      await expect(table.getByRole('columnheader', { name: 'Aksi' })).toHaveCount(0)
+      await expect(edit).toHaveCount(0)
+    }
+  })
+}

@@ -388,16 +388,18 @@ def test_engine_check_does_not_ignore_unsupported_alternative() -> None:
 
 
 @pytest.mark.parametrize(
-    ("install_failed", "message"),
+    ("failure_phase", "exit_code", "message"),
     [
-        (True, "Could not prepare web dependencies"),
-        (False, "Could not start Vite"),
+        ("install", 1, "Could not prepare web dependencies"),
+        ("vite", 1, "Could not start Vite"),
+        ("interrupt", 130, "Web dependency installation interrupted."),
     ],
 )
-def test_web_spawn_error_reports_stopping_same_compose_project(
+def test_web_setup_failure_reports_stopping_same_compose_project(
     monkeypatch: MonkeyPatch,
     capsys: CaptureFixture[str],
-    install_failed: bool,
+    failure_phase: str,
+    exit_code: int,
     message: str,
 ) -> None:
     monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
@@ -417,15 +419,17 @@ def test_web_spawn_error_reports_stopping_same_compose_project(
         raise PermissionError("synthetic process error")
 
     def dependencies() -> bool:
-        if install_failed:
+        if failure_phase == "interrupt":
+            raise KeyboardInterrupt
+        if failure_phase == "install":
             raise FileNotFoundError("synthetic unavailable npm")
         return True
 
     monkeypatch.setattr(start_local, "run", run)
     monkeypatch.setattr(start_local, "ensure_web_dependencies", dependencies)
 
-    assert start_local.main() == 1
-    assert len(calls) == (1 if install_failed else 2)
+    assert start_local.main() == exit_code
+    assert len(calls) == (2 if failure_phase == "vite" else 1)
     stderr = capsys.readouterr().err
     assert message in stderr
     assert "PostgreSQL and API may still be running" in stderr

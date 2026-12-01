@@ -983,7 +983,7 @@ async function addLabClassMapping(): Promise<void> {
   try {
     await addClassLaboratory(classId, labId)
     if (!isCurrent()) return
-    selectedLabClassId.value = ''
+    if (selectedLabClassId.value === classId) selectedLabClassId.value = ''
     labMappingMessage.value = 'Relasi kelas-lab diperbarui.'
     await refreshLabClassMapping(labId)
   } catch (error) {
@@ -2067,6 +2067,11 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         template bila belum punya format kolom yang benar. Template CSV memakai pemisah titik koma
         agar setiap data terbuka pada kolomnya di Excel.
       </p>
+      <p class="st-table__muted" data-testid="student-import-number-guidance">
+        Atur kolom NIS/NISN sebagai teks supaya nol di depan tidak hilang. Jika membuka CSV di
+        Excel, gunakan Data → Dari Teks/CSV dan pilih tipe data Teks untuk kolom nomor siswa.
+        Bandingkan nomor pada pratinjau dengan data asli sebelum Konfirmasi Impor.
+      </p>
       <div class="master-data__form-actions" style="justify-content: flex-start">
         <UiButton
           variant="secondary"
@@ -2100,7 +2105,7 @@ function labStatusTone(lab: Laboratory): 'present' | 'neutral' {
         v-if="importPreview"
         ref="importPreviewSummary"
         class="st-section"
-        tabindex="-1"
+        tabindex="0"
         data-testid="import-preview-summary"
       >
         Hasil validasi: {{ importPreview.valid_rows }} baris valid,

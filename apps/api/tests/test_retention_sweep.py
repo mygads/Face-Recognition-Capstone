@@ -51,6 +51,14 @@ def test_retention_interval_supports_fractions_and_disabling(
     assert api_main.retention_sweep_interval_seconds() == 24 * 3600.0
 
 
+@pytest.mark.parametrize("configured", ["nan", "inf", "-inf"])
+def test_retention_interval_rejects_nonfinite_configuration(
+    monkeypatch: pytest.MonkeyPatch, configured: str
+) -> None:
+    monkeypatch.setenv("PRESENSI_RETENTION_SWEEP_HOURS", configured)
+    assert api_main.retention_sweep_interval_seconds() == 24 * 3600.0
+
+
 def test_run_retention_sweep_deletes_expired_events(
     sweep_database: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
