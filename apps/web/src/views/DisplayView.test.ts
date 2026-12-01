@@ -424,27 +424,31 @@ describe('DisplayView ala Stitch', () => {
       },
     })
     const w = mount(DisplayView)
-    await flushPromises()
-    await w.find('[data-testid="display-pin-input"]').setValue('1234')
-    await w.find('form').trigger('submit.prevent')
-    await flushPromises()
-    const board = w.find('[data-testid="display-board"]')
-    expect(board.exists()).toBe(true)
-    // nama singkat ala Stitch, bukan NIS penuh
-    expect(board.text()).toContain('Raka P.')
-    expect(board.text()).not.toContain('S-001')
-    expect(w.get('[data-testid="display-session-state"]').text()).toContain(
-      'Sesi aktif · sudah dibuka',
-    )
-    expect(w.get('[data-testid="display-session-details"]').text()).toContain(
-      'Uji Larutan · Kelas XII MIPA 1 · Lab Kimia 1',
-    )
-    expect(w.get('[data-testid="display-session-opened"]').text()).toContain('Dibuka')
-    // sorotan hasil terakhir = Raka (terbaru) dengan badge TERLAMBAT
-    const spotlight = w.find('[data-testid="display-spotlight"]')
-    expect(spotlight.exists()).toBe(true)
-    expect(spotlight.text()).toContain('Raka P.')
-    expect(spotlight.text()).toContain('TERLAMBAT')
+    try {
+      await flushPromises()
+      await w.find('[data-testid="display-pin-input"]').setValue('1234')
+      await w.find('form').trigger('submit.prevent')
+      await flushPromises()
+      const board = w.find('[data-testid="display-board"]')
+      expect(board.exists()).toBe(true)
+      // nama singkat ala Stitch, bukan NIS penuh
+      expect(board.text()).toContain('Raka P.')
+      expect(board.text()).not.toContain('S-001')
+      expect(w.get('[data-testid="display-session-state"]').text()).toContain(
+        'Sesi aktif · sudah dibuka',
+      )
+      expect(w.get('[data-testid="display-session-details"]').text()).toContain(
+        'Uji Larutan · Kelas XII MIPA 1 · Lab Kimia 1',
+      )
+      expect(w.get('[data-testid="display-session-opened"]').text()).toContain('Dibuka')
+      // sorotan hasil terakhir = Raka (terbaru) dengan badge TERLAMBAT
+      const spotlight = w.find('[data-testid="display-spotlight"]')
+      expect(spotlight.exists()).toBe(true)
+      expect(spotlight.text()).toContain('Raka P.')
+      expect(spotlight.text()).toContain('TERLAMBAT')
+    } finally {
+      w.unmount()
+    }
   })
 
   it('menampilkan status belum dibuka ketika belum ada sesi aktif', async () => {
@@ -465,17 +469,23 @@ describe('DisplayView ala Stitch', () => {
       },
     })
     const w = mount(DisplayView)
-    await flushPromises()
-    await w.find('[data-testid="display-pin-input"]').setValue('1234')
-    await w.find('form').trigger('submit.prevent')
-    await flushPromises()
+    try {
+      await flushPromises()
+      await w.find('[data-testid="display-pin-input"]').setValue('1234')
+      await w.find('form').trigger('submit.prevent')
+      await flushPromises()
 
-    expect(w.get('[data-testid="display-session-state"]').text()).toContain('Belum ada sesi aktif')
-    expect(w.get('[data-testid="display-recognition-status"]').text()).toContain(
-      'Menunggu guru atau laboran membuka sesi presensi.',
-    )
-    expect(w.findAll('[data-testid="display-session-state"]')).toHaveLength(1)
-    expect(w.find('[data-testid="display-session-opened"]').exists()).toBe(false)
+      expect(w.get('[data-testid="display-session-state"]').text()).toContain(
+        'Belum ada sesi aktif',
+      )
+      expect(w.get('[data-testid="display-recognition-status"]').text()).toContain(
+        'Menunggu guru atau laboran membuka sesi presensi.',
+      )
+      expect(w.findAll('[data-testid="display-session-state"]')).toHaveLength(1)
+      expect(w.find('[data-testid="display-session-opened"]').exists()).toBe(false)
+    } finally {
+      w.unmount()
+    }
   })
 
   it('menunggu sesi tanpa menjalankan model visual di kiosk publik', async () => {

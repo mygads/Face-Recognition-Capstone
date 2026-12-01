@@ -154,7 +154,21 @@ XLSX expanded 25 MiB, 10.000 baris data. Preview melaporkan nomor baris,
 identifier kanonis, kode kelas, validasi; cek duplikat vs semua existing
 (termasuk nonaktif) + duplikat dalam file. Commit revalidasi lalu insert satu
 transaksi (gagal satu → rollback semua). Preview tidak disimpan server-side.
-Template contoh: `docs/templates/students-import-template.csv` (nilai sintetis).
+Template contoh: [students-import-template.csv](../templates/students-import-template.csv)
+(nilai sintetis). Template CSV memakai UTF-8 dan pemisah titik koma (`;`), dengan
+header sesuai unduhan di halaman **Siswa**: `NIS/NISN;Nama Lengkap;Kode Kelas`.
+Ganti `XI-IPA-1` dengan kode kelas yang terdaftar.
+
+- **CSV di Excel:** gunakan **Data → Dari Teks/CSV** (atau **From Text/CSV**).
+  Pilih UTF-8 dan pemisah titik koma, lalu atur tipe kolom **NIS/NISN** ke
+  **Teks** sebelum memuat atau menyimpan data. Jangan langsung membuka CSV
+  dengan klik ganda: Excel dapat menghapus nol di depan atau membulatkan
+  nomor yang panjang.
+- **XLSX:** atur kolom **NIS/NISN** sebagai **Teks** sebelum mengetik atau
+  menempel nomor. Mengubah format setelah nomor terpotong tidak memulihkan
+  angka aslinya; masukkan kembali dari sumber.
+- Cocokkan NIS/NISN, nama, dan kelas di **Pratinjau** sebelum memilih
+  **Konfirmasi Impor**.
 
 UI: `/app/master-data` (tab ADMIN: siswa, kelas, lab; search, paging,
 create/edit, panel detail, kontrol roster). Error validasi/konflik tampil di

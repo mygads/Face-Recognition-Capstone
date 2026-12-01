@@ -209,11 +209,20 @@ test('enrollment reconnects AI_EDGE stream after an expired preview token', asyn
   await stubLocalAgentPreview(page, baseURL, { failFirstStream: true })
   await stubEnrollmentRoster(page)
   await loginAsLaborant(page)
+  const expired = page.waitForResponse((response) => {
+    const url = new URL(response.url())
+    return (
+      url.origin === 'http://127.0.0.1:8765' &&
+      url.pathname === '/v1/stream' &&
+      response.status() === 401
+    )
+  })
   await page.getByTestId('enrollment-link').click()
+  await expired
 
   const stream = page.getByTestId('enrollment-lab-stream')
+  await expect(stream).toHaveAttribute('src', /synthetic-agent-token-2/, { timeout: 10000 })
   await expect(stream).toBeVisible()
-  await expect(stream).toHaveAttribute('src', /synthetic-agent-token-2/, { timeout: 8000 })
   await expect(stream).toHaveAttribute('crossorigin', 'anonymous')
   await expect
     .poll(() => stream.evaluate((image) => (image as HTMLImageElement).naturalWidth))
@@ -991,6 +1000,75 @@ test.describe('enrollment from a phone-sized browser', () => {
     await expect(guidance).toContainText('Akses kamera belum diizinkan')
     await expect(page.getByTestId('start-enrollment-capture')).toBeDisabled()
     expect(writes).toEqual([])
+  })
+
+  test('a busy phone camera can restart preview without writing enrollment', async ({
+    page,
+    baseURL,
+  }) => {
+    if (!baseURL) throw new Error('Missing local test app URL')
+    const origin = 'https://presensi-phone-busy.test'
+    await page.route(`${origin}/**`, async (route) => {
+      const url = new URL(route.request().url())
+      return route.fulfill({
+        response: await route.fetch({ url: new URL(url.pathname + url.search, baseURL).href }),
+      })
+    })
+    await page.addInitScript(() => {
+      let requests = 0
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+        configurable: true,
+        value: async () => {
+          if (++requests === 1) throw new DOMException('Synthetic busy camera', 'NotReadableError')
+          const canvas = document.createElement('canvas')
+          canvas.width = 320
+          canvas.height = 240
+          const context = canvas.getContext('2d')!
+          const stream = canvas.captureStream(8)
+          let tick = 0
+          const timer = setInterval(() => {
+            if (stream.getTracks().every((track) => track.readyState === 'ended')) {
+              clearInterval(timer)
+              return
+            }
+            context.fillStyle = `rgb(${(++tick * 13) % 255}, 80, 150)`
+            context.fillRect(0, 0, canvas.width, canvas.height)
+          }, 100)
+          return stream
+        },
+      })
+    })
+    await stubFallbackFirst(page)
+    await stubEnrollmentRoster(page)
+    const forbiddenRequests: string[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (
+        url.origin === 'http://127.0.0.1:8765' ||
+        (url.pathname.startsWith('/api/v1/enrollments/') &&
+          !['GET', 'HEAD', 'OPTIONS'].includes(request.method()))
+      ) {
+        forbiddenRequests.push(`${request.method()} ${url.pathname}`)
+      }
+    })
+    await loginAsLaborant(page, `${origin}/auth/login`)
+    await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
+    await page.getByTestId('enrollment-link').click()
+    const guidance = page.getByTestId('enrollment-device-guidance')
+    await expect(page.getByTestId('enrollment-source-lab')).toBeDisabled()
+    await expect(page.getByTestId('enrollment-source-device')).toBeChecked()
+    await expect(guidance).toContainText(
+      'Tutup aplikasi atau tab yang memakai kamera, lalu muat ulang preview.',
+    )
+    await expect(guidance).not.toContainText('Jika ini kamera lab')
+    await expect(page.getByTestId('start-enrollment-capture')).toBeDisabled()
+    const retry = page.getByRole('button', { name: 'Muat ulang preview', exact: true })
+    await retry.click()
+    await expect(retry).toHaveCount(0)
+    await expect(page.getByTestId('enrollment-camera')).toHaveJSProperty('videoWidth', 320)
+    await expect(guidance).not.toContainText('Kamera sedang dipakai')
+    await expect(page.getByTestId('enrollment-identity-confirmation')).not.toBeChecked()
+    expect(forbiddenRequests).toEqual([])
   })
 
   test('uses a device stream on an HTTPS origin with no loopback agent request', async ({

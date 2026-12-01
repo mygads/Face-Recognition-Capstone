@@ -17,6 +17,7 @@ import UiSearchInput from '../components/ui/UiSearchInput.vue'
 import UiSelect from '../components/ui/UiSelect.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { formatDateTime } from '../utils/dateFormat'
+import { attendanceStatusLabel } from '../utils/attendanceStatus'
 import { useAuthStore } from '../stores/auth'
 import {
   ApiError,
@@ -217,11 +218,11 @@ const rosterStatusFilter = ref<RosterStatusFilter>('all')
 
 const rosterStatusFilters: { value: RosterStatusFilter; label: string }[] = [
   { value: 'all', label: 'Semua' },
-  { value: 'unmarked', label: 'Belum tercatat' },
-  { value: 'present', label: 'Hadir' },
-  { value: 'late', label: 'Terlambat' },
-  { value: 'absent', label: 'Absen' },
-  { value: 'excused', label: 'Izin' },
+  { value: 'unmarked', label: attendanceStatusLabel('not_recorded') },
+  { value: 'present', label: attendanceStatusLabel('present') },
+  { value: 'late', label: attendanceStatusLabel('late') },
+  { value: 'absent', label: attendanceStatusLabel('absent') },
+  { value: 'excused', label: attendanceStatusLabel('excused') },
 ]
 
 const rosterStatusCounts = computed<Record<RosterStatusFilter, number>>(() => {
@@ -267,14 +268,6 @@ const filteredRoster = computed(() => {
     )
   })
 })
-
-function rosterStatusLabel(status: SessionRosterEntry['record_status']): string {
-  if (status === 'present') return 'Hadir'
-  if (status === 'late') return 'Terlambat'
-  if (status === 'absent') return 'Absen'
-  if (status === 'excused') return 'Izin'
-  return 'Belum tercatat'
-}
 
 const activeSessions = computed(() =>
   sessions.value.filter((item) => item.status === 'active' || item.status === 'manual_override'),
@@ -1549,7 +1542,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
                             : 'neutral'
                   "
                 >
-                  {{ rosterStatusLabel(effectiveRosterStatus(entry)) }}
+                  {{ attendanceStatusLabel(effectiveRosterStatus(entry)) }}
                 </UiBadge>
               </td>
               <td v-if="canManualMark" class="st-table__actions">
@@ -1601,7 +1594,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       >
         <p class="attendance-edit-form__summary">
           Status saat ini:
-          <strong>{{ rosterStatusLabel(effectiveRosterStatus(editingRosterEntry)) }}</strong>
+          <strong>{{ attendanceStatusLabel(effectiveRosterStatus(editingRosterEntry)) }}</strong>
         </p>
         <p v-if="isClosedSelected" class="st-alert" role="note">
           Sesi sudah ditutup. Perubahan adalah koreksi pascasesi dan alasan wajib diisi serta
@@ -1619,10 +1612,10 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
             :disabled="draftFor(editingRosterEntry.student_id).saving"
             aria-label="Status kehadiran"
           >
-            <option value="present">Hadir</option>
-            <option value="late">Terlambat</option>
-            <option value="absent">Absen</option>
-            <option value="excused">Izin</option>
+            <option value="present">{{ attendanceStatusLabel('present') }}</option>
+            <option value="late">{{ attendanceStatusLabel('late') }}</option>
+            <option value="absent">{{ attendanceStatusLabel('absent') }}</option>
+            <option value="excused">{{ attendanceStatusLabel('excused') }}</option>
           </UiSelect>
         </UiField>
         <UiField :label="attendanceReasonLabel" :required="attendanceReasonRequired">

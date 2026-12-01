@@ -163,7 +163,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Venv launcher tidak berhasil dibuat.' }
 $toolsPython = Join-Path $toolsVenv 'Scripts\python.exe'
 $wheelhousePath = (Resolve-Path -LiteralPath $approvedWheelhouse -ErrorAction Stop).ProviderPath
 if (-not (Test-Path -LiteralPath $wheelhousePath -PathType Container)) { throw 'Wheelhouse tidak ditemukan.' }
-$wheelhouseUri = ([Uri]::new($wheelhousePath)).AbsoluteUri
+$wheelhouseUri = ([Uri]::new($wheelhousePath, [UriKind]::Absolute)).AbsoluteUri
 
 $releaseRoot = 'C:\path\to\isolated-release-store'
 $sharedConfig = 'C:\path\to\pilot-config\edge-agent.yaml'
@@ -189,7 +189,11 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'Stage gagal; jangan lanjut ke aktivasi.' }
 } finally {
   foreach ($key in $priorPip.Keys) {
-    [Environment]::SetEnvironmentVariable($key, $priorPip[$key], 'Process')
+    if ($null -eq $priorPip[$key]) {
+      Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
+    } else {
+      [Environment]::SetEnvironmentVariable($key, $priorPip[$key], 'Process')
+    }
   }
 }
 & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig activate $approvedCommit
@@ -230,6 +234,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa.' }
 
   ```powershell
   $expectedPreviousCommit = '<40 karakter SHA rilis sebelumnya yang disetujui>'
+  if ($expectedPreviousCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw 'Isi SHA rilis sebelumnya dengan 40 karakter heksadesimal huruf kecil.' }
   $beforeJson = & $toolsPython scripts/manage_edge_release.py --root $releaseRoot --config $sharedConfig inspect
   if ($LASTEXITCODE -ne 0) { throw 'Pointer rilis tidak dapat diperiksa sebelum rollback.' }
   $before = $beforeJson | ConvertFrom-Json -ErrorAction Stop
@@ -385,5 +390,5 @@ kamera, atau kebijakan perangkat di HP sesungguhnya.
 - Jika acuan sudah diaktifkan operator lain, pendaftaran tidak ditimpa. Layar memeriksa status siswa yang sama tanpa memotret atau mengirim ulang. Bila status belum bisa dibaca, gunakan **Periksa status siswa**.
 - Jika database tidak dapat memastikan hasil transaksi konfirmasi, API mengembalikan status sementara; gunakan bukti review yang sama untuk memeriksa konfirmasi, bukan mengambil foto baru. Pengiriman ulang yang sah tidak membuat batch baru bila transaksi pertama sudah tercatat.
 - Batas waktu browser pada baca status, review, dan konfirmasi mencakup isi respons JSON sampai selesai, bukan hanya header. Jika konfirmasi sudah dikirim tetapi respons terputus atau habis waktu, UI tidak menyatakan sukses atau gagal, dan tidak mengirim ulang otomatis. Pilih **Coba lagi konfirmasi yang sama** selama bukti masih berlaku, atau **Periksa status tanpa kirim ulang** untuk membuang tangkapan sementara dan hanya membaca status siswa yang sama. Membaca status tidak membatalkan transaksi yang sudah dikirim. Jalur SSE kiosk tidak memakai batas waktu ini.
-- Pendaftaran dua tahap memakai beberapa permintaan per siswa. Batas standar 10 permintaan enrollment per operator per menit juga mencakup bacaan terkait. Bila menerima 429, berhenti dan tunggu sesuai `Retry-After`; jangan mengirim ulang bertubi-tubi. Ukur kapasitas antrean siswa di pilot sebelum mengubah batas bersama pengelola.
+- Pendaftaran dua tahap memakai beberapa permintaan per siswa. Batas standar 10 permintaan pendaftaran per operator dalam jendela 60 detik juga mencakup beberapa bacaan terkait (misalnya daftar status kelas dan template wajah). Jika muncul 429, beri jeda satu menit sebelum mencoba lagi; Core tidak menyediakan header `Retry-After` untuk batas pendaftaran ini. Jangan mengirim ulang bertubi-tubi. Ukur kapasitas antrean siswa di pilot sebelum mengubah batas bersama pengelola.
 - Jadwalkan upgrade Core API, frontend, dan agent secara terkoordinasi. Semua replika API harus memakai rahasia penandatangan yang sama sesuai konfigurasi deployment. Klien lama yang hanya melakukan POST sekali tidak boleh mengaktifkan acuan tanpa review dan konfirmasi. Pertahankan fallback manual selama upgrade, uji ulang pendaftaran, preview, kiosk, lalu deployment/rollback dengan antrean. Ini bukan klaim siap produksi.

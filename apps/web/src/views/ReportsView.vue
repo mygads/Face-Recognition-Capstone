@@ -32,6 +32,7 @@ import {
 } from '../api/client'
 import { triggerDownload } from '../utils/download'
 import { formatDateTime } from '../utils/dateFormat'
+import { attendanceStatusLabel } from '../utils/attendanceStatus'
 
 const reportTimezone = 'Asia/Jakarta'
 const reportCalendar = new Intl.DateTimeFormat('en-CA', {
@@ -291,7 +292,7 @@ function exportScopeLabel(query: AttendanceReportQuery): string {
     const session = sessions.value.find(({ id }) => id === query.session_id)
     labels.push(`Sesi: ${session ? sessionLabel(session) : query.session_id}`)
   }
-  if (query.status) labels.push(`Status: ${statusLabel(query.status)}`)
+  if (query.status) labels.push(`Status: ${attendanceStatusLabel(query.status)}`)
   return labels.join(' · ')
 }
 
@@ -316,15 +317,6 @@ async function exportReport(format: 'csv' | 'xlsx'): Promise<void> {
 function pct(part: number, whole: number): string {
   if (!whole) return '0%'
   return `${((part / whole) * 100).toFixed(1)}%`
-}
-function statusLabel(status: AttendanceReportRow['status']): string {
-  return {
-    present: 'Hadir',
-    late: 'Terlambat',
-    absent: 'Absen',
-    excused: 'Izin',
-    not_recorded: 'Belum tercatat',
-  }[status]
 }
 
 function formatDate(value: string | null): string {
@@ -518,11 +510,11 @@ onMounted(async () => {
             ><span>Status Kehadiran</span>
             <UiSelect v-model="filters.status">
               <option value="">Semua Status</option>
-              <option value="present">Hadir</option>
-              <option value="late">Terlambat</option>
-              <option value="absent">Absen</option>
-              <option value="excused">Izin</option>
-              <option value="not_recorded">Belum tercatat</option>
+              <option value="present">{{ attendanceStatusLabel('present') }}</option>
+              <option value="late">{{ attendanceStatusLabel('late') }}</option>
+              <option value="absent">{{ attendanceStatusLabel('absent') }}</option>
+              <option value="excused">{{ attendanceStatusLabel('excused') }}</option>
+              <option value="not_recorded">{{ attendanceStatusLabel('not_recorded') }}</option>
             </UiSelect>
           </label>
         </div>
@@ -727,7 +719,7 @@ onMounted(async () => {
                           ? 'excused'
                           : 'neutral'
                 "
-                >{{ statusLabel(row.status) }}</UiBadge
+                >{{ attendanceStatusLabel(row.status) }}</UiBadge
               >
             </td>
             <td v-if="colVisible('late')" data-label="Terlambat">

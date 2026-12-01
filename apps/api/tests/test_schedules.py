@@ -104,10 +104,15 @@ def request(
     method: str,
     path: str,
     body: dict[str, object] | None = None,
+    *,
+    raise_app_exceptions: bool = True,
 ) -> httpx.Response:
     async def send() -> httpx.Response:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            transport=httpx.ASGITransport(
+                app=app, raise_app_exceptions=raise_app_exceptions
+            ),
+            base_url="http://testserver",
         ) as client:
             return await client.request(method, path, json=body)
 
@@ -451,6 +456,68 @@ def test_duplicate_schedule_creates_numbered_one_meeting_per_week_and_splits_sou
         and item["end_time"] == result["source"]["end_time"]
         for item in result["duplicates"]
     )
+
+
+def test_duplicate_schedule_preserves_commit_if_response_refresh_fails(
+    api_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class_a, _, labs = setup_master_data()
+    today = datetime.now(ZoneInfo("Asia/Jakarta")).date()
+    first_duplicate_date = upcoming_weekday(1, today) + timedelta(days=7)
+    source = request(
+        "POST",
+        "/api/v1/schedules",
+        payload(
+            class_a["id"],
+            labs["a"]["id"],
+            str(UUID(int=43)),
+            effective_from=(today - timedelta(days=28)).isoformat(),
+            effective_through=None,
+        ),
+    )
+    assert source.status_code == 201, source.text
+    source_id = UUID(source.json()["id"])
+
+    def fail_source_refresh(_session: Session, instance: object) -> None:
+        assert isinstance(instance, PracticumSchedule)
+        assert instance.id == source_id
+        raise RuntimeError("simulated read failure after duplicate commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "refresh", fail_source_refresh)
+        result = request(
+            "POST",
+            f"/api/v1/schedules/{source_id}/duplicates",
+            {"start_date": first_duplicate_date.isoformat(), "additional_weeks": 2},
+            raise_app_exceptions=False,
+        )
+    assert result.status_code == 500, result.text
+    assert "simulated read failure" not in result.text
+
+    with api_database() as session:
+        persisted = session.get(PracticumSchedule, source_id)
+        assert persisted is not None
+        assert persisted.effective_through == first_duplicate_date - timedelta(days=1)
+        duplicates = session.scalars(
+            select(PracticumSchedule)
+            .where(PracticumSchedule.id != source_id)
+            .order_by(PracticumSchedule.effective_from)
+        ).all()
+        assert [
+            (row.subject, row.effective_from, row.effective_through)
+            for row in duplicates
+        ] == [
+            (
+                "Pertemuan 2 - Praktikum Sintetis",
+                first_duplicate_date,
+                first_duplicate_date,
+            ),
+            (
+                "Pertemuan 3 - Praktikum Sintetis",
+                first_duplicate_date + timedelta(days=7),
+                first_duplicate_date + timedelta(days=7),
+            ),
+        ]
 
 
 def test_duplicate_schedule_until_date_is_inclusive_and_conflicts_are_atomic(

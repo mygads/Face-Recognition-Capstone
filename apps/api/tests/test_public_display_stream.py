@@ -11,7 +11,8 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, Generator
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Self
+from types import SimpleNamespace
+from typing import Any, Literal, Self
 from uuid import UUID
 
 import httpx
@@ -651,6 +652,60 @@ def test_notify_wakes_generator_without_waiting_safety_tick(
     assert payload is not None and payload.get("code") == "laboratory_not_found"
     assert elapsed < 5, "generator tidak dibangunkan push"
     assert lab_id
+
+
+@pytest.mark.parametrize("kind", ["lab", "kiosk"])
+def test_idle_stream_emits_pings_without_duplicate_snapshot(
+    kind: Literal["lab", "kiosk"],
+    stream_database: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import presensi_api.display_notify as notify_module
+
+    lab_text, device_text = _ids(stream_database)
+    laboratory_id = UUID(lab_text)
+    subject_id = laboratory_id if kind == "lab" else UUID(device_text)
+    elapsed = 0.0
+    initial_clock = 120.0
+    built = 0
+    build = display_module._build_live_update
+
+    async def wait_idle(version: int, timeout: float, selected_lab: UUID) -> int:
+        nonlocal elapsed
+        assert timeout == 1.0
+        assert selected_lab == laboratory_id
+        elapsed += timeout
+        assert elapsed <= 30.0, "stream tidak mengirim ping saat idle"
+        return version
+
+    def count_builds(
+        lab: Laboratory, db: Session, *, device_id: UUID | None = None
+    ) -> Any:
+        nonlocal built
+        built += 1
+        return build(lab, db, device_id=device_id)
+
+    monkeypatch.setattr(notify_module, "wait_for_display_version_async", wait_idle)
+    monkeypatch.setattr(
+        display_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: initial_clock + elapsed),
+    )
+    monkeypatch.setattr(display_module, "_build_live_update", count_builds)
+
+    async def scenario() -> None:
+        stream = display_module._live_event_generator(kind, subject_id, laboratory_id)
+        try:
+            assert (await anext(stream)).startswith("event: snapshot\n")
+            assert await anext(stream) == ": ping\n\n"
+            assert elapsed == 14.0
+            assert await anext(stream) == ": ping\n\n"
+            assert elapsed == 29.0
+        finally:
+            await stream.aclose()
+
+    asyncio.run(scenario())
+    assert built == 3  # Initial query and the two safety refreshes at 10 and 20 s.
 
 
 def test_two_lab_streams_are_isolated(
