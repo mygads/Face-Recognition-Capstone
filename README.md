@@ -46,12 +46,18 @@ komputer/Docker Engine ini. Lihat [cara memisahkan proyek dan
 data UAT](docs/windows-lab-pilot.md#pisahkan-stack-server-uat).
 
 ```powershell
-# Windows
+# Windows: development AI Edge + wizard kamera lokal
 git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
 git rev-parse HEAD
-py -3 scripts/start-local.py --edge --compose-project presensi-local-dev
+py -3 scripts/start-local.py --edge --compose-project presensi-local-dev --windows-edge-setup
 ```
+
+Untuk cara development lama tanpa wizard dan tanpa password acak otomatis,
+jalankan perintah yang sama tanpa `--windows-edge-setup`. Jangan gunakan kedua
+perintah bersamaan pada port/proyek yang sama. Pada jalur opt-in, bila
+`--compose-project` tidak diberikan, nama proyek dihitung dari lokasi clone;
+pakai perintah berhenti bernama proyek yang dicetak launcher.
 
 ```bash
 # Ubuntu
@@ -77,20 +83,148 @@ maksimal 10 detik. CI menjalankan build produksi; build tetap memerlukan
 aset checksum-terverifikasi. Berkas model yang sudah ada tetapi
 rusak tidak dipakai saat unduh penggantinya gagal.
 
-Buka `http://127.0.0.1:5173` (API `http://127.0.0.1:8000`). Login awal:
-`admin@local.test` / `1234abcd`, wajib ganti password (min 12 karakter).
-Panduan membuat akun guru/laboran dan mengatur akses awal ada di
-[docs/first-run-access.md](docs/first-run-access.md).
+Buka URL loopback yang ditampilkan Vite (default
+`http://127.0.0.1:5173`, API default `http://127.0.0.1:8000`). Stack ini
+hanya untuk development; jangan diteruskan ke LAN, tunnel atau Internet.
 
-Login gagal — cek tiga hal ini dulu:
+### Verifikasi instalasi bersih AI Edge di Windows
 
-1. **Password salah.** Pakai `1234abcd` (bukan `123456789abcd` versi lama),
-   atau nilai `PRESENSI_BOOTSTRAP_PASSWORD` di `.env` bila dioverride.
-2. **Database sudah berisi akun.** Bootstrap tidak mereset akun yang ada.
-   Gunakan kredensial yang berlaku atau ikuti alur pemulihan akun. Jangan
-   menghapus volume Docker untuk mengatasi login.
-3. **Belum ganti password pertama.** Ikuti redirect buat password baru, lalu
-   masuk kembali. Jangan expose stack dev sebelum password diganti.
+Gunakan clone khusus uji dan Docker Desktop Linux containers/WSL2. Dari folder
+induk yang belum memiliki direktori di bawah, ganti pin dengan SHA **40
+karakter** dari rilis/branch yang sudah disetujui. Jika port default terpakai atau Docker
+tidak terhubung, jangan hentikan stack lain; ikuti panduan [isolasi UAT](docs/windows-lab-pilot.md#pisahkan-stack-server-uat).
+
+```powershell
+$approvedSha = '<SHA-40-karakter-yang-disetujui>'
+$approvedRef = 'main' # Ganti dengan nama branch rilis yang disetujui jika belum di main.
+$project = 'presensi-edge-clean-uat'
+if ($approvedSha -cnotmatch '^[0-9a-f]{40}$') { throw 'Isi SHA rilis yang disetujui.' }
+if ($env:DOCKER_HOST) { throw 'Jangan pakai DOCKER_HOST untuk UAT lokal.' }
+$dockerContext = docker context show
+if ($LASTEXITCODE -ne 0) { throw 'Konteks Docker tidak terbaca.' }
+$dockerEndpoint = docker context inspect --format '{{.Endpoints.docker.Host}}' $dockerContext
+if ($LASTEXITCODE -ne 0 -or $dockerEndpoint -notlike 'npipe:////./pipe/*') { throw 'Pilih konteks Docker Desktop lokal.' }
+$dockerOS = docker info --format '{{.OSType}}'
+if ($LASTEXITCODE -ne 0 -or $dockerOS -ne 'linux') { throw 'Docker Desktop Linux containers belum siap.' }
+if (Get-NetTCPConnection -State Listen -ErrorAction Stop |
+    Where-Object { $_.LocalPort -in @(5432, 8000, 5173) }) {
+  throw 'Port default sedang dipakai. Jangan timpa stack lain.'
+}
+$containers = docker ps -a -q --filter "label=com.docker.compose.project=$project"
+if ($LASTEXITCODE -ne 0) { throw 'Inventaris container gagal.' }
+$volumes = docker volume ls -q --filter "label=com.docker.compose.project=$project"
+if ($LASTEXITCODE -ne 0) { throw 'Inventaris volume gagal.' }
+if ($containers -or $volumes) { throw 'Gunakan nama proyek UAT yang belum dipakai.' }
+if (Test-Path -LiteralPath 'Face-Recognition-Capstone-uat') { throw 'Gunakan folder baru.' }
+git clone --branch $approvedRef --single-branch https://github.com/mygads/Face-Recognition-Capstone.git Face-Recognition-Capstone-uat
+if ($LASTEXITCODE -ne 0) { throw 'Clone gagal.' }
+Set-Location -LiteralPath 'Face-Recognition-Capstone-uat'
+$head = git rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $head -cne $approvedSha) { throw 'SHA clone tidak sesuai.' }
+py -3 scripts/start-local.py --edge --skip-model-download --compose-project $project --windows-edge-setup
+```
+
+Untuk smoke DB/UI saja, tutup jendela wizard kamera saat meminta path bundle.
+`--skip-model-download` tidak mengunduh YuNet/SFace. Docker/npm/overlay browser
+masih dapat mengakses sumber dependensi; ini **bukan** instalasi offline. Launcher
+menginisialisasi PostgreSQL, menjalankan `alembic upgrade head`, seed role,
+bootstrap ADMIN development, dan menunggu stack sehat sebelum Vite.
+Dari terminal lain di root clone uji, pakai **nama proyek yang sama**:
+
+```powershell
+$project = 'presensi-edge-clean-uat'
+docker compose --project-name $project ps
+if ($LASTEXITCODE -ne 0) { throw 'Status Compose tidak terbaca.' }
+docker compose --project-name $project exec -T api alembic current
+if ($LASTEXITCODE -ne 0) { throw 'Revisi database tidak terbaca.' }
+docker compose --project-name $project exec -T api alembic heads
+if ($LASTEXITCODE -ne 0) { throw 'Revisi target tidak terbaca.' }
+(Invoke-RestMethod 'http://127.0.0.1:8000/api/v1/health' -TimeoutSec 5).status
+```
+
+Revisi `current` harus cocok dengan `heads`; health harus `ok`. Health hanya
+membuktikan proses API, bukan autentikasi, sehingga verifikasi login di bawah
+juga wajib. Setelah selesai, hentikan agent di jendela kamera jika sempat
+dijalankan, tekan Ctrl+C pada Vite, lalu jalankan
+`py -3 scripts/dev.py dev-down --compose-project $project`; jangan hapus volume.
+Saat menguji restart, gunakan ulang proyek UAT yang sama dan pastikan password
+baru masih berlaku.
+
+Port alternatif, hanya pada clone/proyek lokal khusus: set `API_PORT=58000`
+dan `POSTGRES_PORT=55432` di `.env` lokal (salin `.env.example` bila belum ada),
+lalu untuk web gunakan `--web-port 55173`:
+
+```powershell
+py -3 scripts/start-local.py --edge --compose-project presensi-edge-clean-uat --windows-edge-setup --web-port 55173
+```
+
+Cek port aktual bebas terlebih dahulu. UI di `http://127.0.0.1:55173` memakai
+Core `http://127.0.0.1:58000`; sesuaikan health dan Core URL yang ditulis ke
+bundle. Gunakan konteks Docker Desktop lokal, tanpa `DOCKER_HOST`, pengalihan
+Compose, atau override `PRESENSI_BOOTSTRAP_PASSWORD` dari shell.
+
+### Akun awal dan penggantian kata sandi
+
+Untuk database development kosong, email awalnya `admin@local.test`.
+Dengan `--windows-edge-setup`, startup membuat password sementara acak jika
+`PRESENSI_BOOTSTRAP_PASSWORD` kosong. Nilainya disimpan di `.env` yang diabaikan
+Git, **bukan** dicetak ke log startup. Bila nilai sudah diatur di `.env`,
+jalur ini memakainya, bukan menggantinya. Untuk menampilkan **hanya** nilai
+password acak tadi, jalankan sendiri dari root clone di terminal privat
+(tanpa rekam layar/transcript), jangan salin ke chat:
+
+```powershell
+(Get-Content -LiteralPath .env -Encoding UTF8 | Where-Object { $_ -cmatch '^PRESENSI_BOOTSTRAP_PASSWORD=' } | Select-Object -Last 1) -creplace '^PRESENSI_BOOTSTRAP_PASSWORD=', ''
+```
+
+Jangan tampilkan seluruh `.env`. Jalur development **tanpa** flag itu masih
+memakai `1234abcd` bila override kosong/tidak diatur, atau nilai
+`PRESENSI_BOOTSTRAP_PASSWORD` yang dipasang operator sebelum bootstrap.
+Pada database lama, isi `.env` bukan bukti password akun saat ini: proses
+startup tidak mereset akun. Setelah mengganti password, simpan password baru
+di pengelola kata sandi. Jangan simpan password baru di konfigurasi bootstrap;
+bila startup opt-in membuat ulang nilai sementara yang kosong, nilai itu tidak
+dapat mereset database berisi akun.
+
+1. Masuk dengan akun awal dari browser lokal. Ganti password saat diminta
+   (12–128 karakter, harus berbeda dari yang lama).
+2. Masuk kembali dengan password baru; pastikan menu **Akun Staf** bisa
+   dibuka sebagai ADMIN, lalu cek bahwa password lama ditolak sekali.
+3. Untuk database yang sudah punya akun, bootstrap dilewati; startup tidak
+   membuat ADMIN tambahan, menampilkan password, atau mengatur ulang akun.
+   Gunakan kredensial yang berlaku atau prosedur pemulihan; **jangan hapus
+   volume**. Tidak ada akun bawaan guru/laboran.
+4. Production tidak memakai akun atau password bootstrap tersebut. Admin
+   dibuat sesudah migrasi dan seed role melalui CLI `presensi_api.auth.create_user`
+   pada Core production, dengan email yang ditentukan operator dan password
+   minimal 12 karakter yang dimasukkan dua kali lewat prompt tersembunyi.
+   CLI itu tidak mengeluarkan password sementara dan tidak memaksa rotasi awal.
+   Lihat [runbook produksi](docs/deployment.md#3-runbook-ai_edge-server--pc-lab)
+   dan [panduan akun staf](docs/first-run-access.md).
+
+### Wizard kamera lokal vs PC lab dengan Core sekolah
+
+- **Lokal**: tunggu Vite, ganti password, buat lab/perangkat **AI Edge uji**,
+  lalu unduh bundle dengan Core URL persis `http://127.0.0.1:8000` (atau port
+  API pilihan). Masukkan path bundle ke wizard di jendela lain. Jangan pakai
+  bundle sekolah; jalur lokal memakai loopback dan menyimpan config/token/outbox
+  per checkout di `%LOCALAPPDATA%\PresensiLocalDev`. Untuk setup lokal baru,
+  default kamera adalah DirectShow, indeks 0, 640?480 dengan permintaan 30 fps.
+  Ukur FPS aktual dan pilih indeks yang benar; wizard tidak menetapkan ambang
+  biometrik. Perangkat, preview, dan pengenalan belum lulus hanya karena
+  wizard terbuka.
+- **PC kamera lab dengan Core sekolah yang sudah disetujui**: jangan jalankan
+  stack development. Dari checkout rilis terpin dan setelah preflight HTTPS,
+  jalankan satu baris di bawah dengan bundle **AI Edge milik PC dan lab itu**.
+  Ini menyiapkan agent Windows foreground, bukan layanan produksi atau izin
+  mengaktifkan presensi otomatis.
+
+```powershell
+& .\scripts\bootstrap-camera-device.ps1 -UseWorkingCopy -BundlePath $bundlePath
+```
+
+`$bundlePath` adalah path lokal ke berkas rahasia yang dikeluarkan Core sekolah.
+Ikuti [pilot Windows](docs/windows-lab-pilot.md) untuk TLS, akses dan rollback.
 
 Untuk berhenti, tekan Ctrl+C pada startup Vite, lalu jalankan
 `py -3 scripts/dev.py dev-down --compose-project presensi-local-dev`

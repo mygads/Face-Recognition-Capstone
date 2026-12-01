@@ -20,3 +20,5 @@ models/weights
 *.sqlite3
 *.embedding
 *.embeddings
+
+.venv-edge-local-dev/

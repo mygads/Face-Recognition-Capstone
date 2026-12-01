@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -26,9 +28,106 @@ CENTRAL_MODEL_SETTINGS = {
 }
 
 
-def run(command: list[str], *, cwd: Path = ROOT) -> int:
+def run(
+    command: list[str], *, cwd: Path = ROOT, env: dict[str, str] | None = None
+) -> int:
     print("+ " + " ".join(command), flush=True)
-    return subprocess.run(command, cwd=cwd, check=False).returncode
+    return subprocess.run(command, cwd=cwd, env=env, check=False).returncode
+
+
+def local_port(name: str, default: int, override: int | None = None) -> int:
+    raw = os.environ.get(name) or read_local_env_setting(name)
+    value = override if override is not None else int(raw) if raw else default
+    if not 1024 <= value <= 65535:
+        raise ValueError(f"{name} must be an unprivileged port (1024 to 65535).")
+    return value
+
+
+def local_edge_project_name() -> str:
+    namespace = hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:16]
+    return f"presensi-edge-{namespace}"
+
+
+def prepare_windows_edge(api_port: int) -> dict[str, str]:
+    env = os.environ.copy()
+    forbidden = (
+        "DOCKER_HOST",
+        "COMPOSE_FILE",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+    )
+    if any(env.get(key) or read_local_env_setting(key) for key in forbidden):
+        raise ValueError(
+            "Remove custom Docker host and Compose overrides for this run."
+        )
+    if env.get("PRESENSI_BOOTSTRAP_PASSWORD"):
+        raise ValueError("Use the local .env, not a shell bootstrap password override.")
+    env["API_PORT"] = str(api_port)
+    env["API_PROXY_TARGET"] = f"http://127.0.0.1:{api_port}"
+    env["PRESENSI_LOCAL_AI_PROFILE"] = "edge"
+    return env
+
+
+def require_local_windows_docker(env: dict[str, str]) -> None:
+    def docker_value(*args: str) -> str:
+        result = subprocess.run(
+            ["docker", *args],
+            cwd=ROOT,
+            env=env,
+            timeout=15,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    context = docker_value("context", "show")
+    endpoint = docker_value(
+        "context", "inspect", "--format", "{{.Endpoints.docker.Host}}", context
+    )
+    if not endpoint.lower().startswith("npipe:////./pipe/"):
+        raise ValueError(
+            "The active Docker context must use a local Windows named pipe."
+        )
+    if docker_value("info", "--format", "{{.OSType}}") != "linux":
+        raise ValueError("Switch Docker Desktop to Linux containers.")
+
+
+def ensure_windows_bootstrap_password() -> None:
+    if not read_local_env_setting("PRESENSI_BOOTSTRAP_PASSWORD"):
+        save_local_env_setting("PRESENSI_BOOTSTRAP_PASSWORD", secrets.token_urlsafe(24))
+    print(
+        "Initial admin password (empty DB only) is in .env: "
+        "PRESENSI_BOOTSTRAP_PASSWORD."
+    )
+
+
+def open_windows_edge_setup(api_port: int, web_port: int) -> None:
+    script = ROOT / "scripts" / "install-camera-device.ps1"
+    # Prevent inherited device credentials/modes from replacing this checkout's
+    # loopback-only bundle settings. Never print environment or device tokens.
+    agent_env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("PRESENSI_EDGE_")
+    }
+    subprocess.Popen(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NoExit",
+            "-File",
+            str(script),
+            "-LocalDevelopment",
+            "-LocalApiPort",
+            str(api_port),
+            "-LocalWebPort",
+            str(web_port),
+        ],
+        cwd=ROOT,
+        env=agent_env,
+        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010),
+    )
 
 
 def npm_command(*arguments: str) -> list[str]:
@@ -315,7 +414,34 @@ def main() -> int:
         metavar="NAME",
         help="use an explicit Docker Compose project (does not change host ports)",
     )
+    parser.add_argument(
+        "--windows-edge-setup",
+        action="store_true",
+        help="start isolated Windows AI_EDGE development and camera commissioning",
+    )
+    parser.add_argument(
+        "--web-port", type=int, help="Vite loopback port for --windows-edge-setup"
+    )
     args = parser.parse_args()
+    local_env: dict[str, str] | None = None
+    api_port = 8000
+    web_port = 5173
+    if args.web_port is not None and not args.windows_edge_setup:
+        parser.error("--web-port requires --windows-edge-setup")
+    if args.windows_edge_setup:
+        if os.name != "nt" or args.profile == "central":
+            parser.error("--windows-edge-setup requires Windows and AI_EDGE")
+        args.profile = "edge"
+        if args.compose_project is None:
+            args.compose_project = local_edge_project_name()
+        try:
+            api_port = local_port("API_PORT", 8000)
+            web_port = local_port("WEB_PORT", 5173, args.web_port)
+            if api_port == web_port:
+                raise ValueError("API_PORT and WEB_PORT must be different.")
+            local_env = prepare_windows_edge(api_port)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.compose_project is not None and not re.fullmatch(
         r"[a-z0-9][a-z0-9_-]*", args.compose_project
     ):
@@ -337,8 +463,18 @@ def main() -> int:
 
     try:
         validate_web_tools()
+        if local_env is not None:
+            require_local_windows_docker(local_env)
         local_profile = choose_local_ai_profile(args.profile)
+        if local_env is not None:
+            ensure_windows_bootstrap_password()
         models_ready = setup_local_models(local_profile, args.model_setup)
+    except subprocess.SubprocessError:
+        print(
+            "Docker Desktop could not be verified. Is the local Linux engine running?",
+            file=sys.stderr,
+        )
+        return 2
     except (OSError, ValueError) as error:
         print(f"Local setup could not complete: {error}", file=sys.stderr)
         return 2
@@ -378,7 +514,10 @@ def main() -> int:
             "AI_CENTRAL is disabled; AI_EDGE devices use local inference after "
             "their model files and thresholds are configured."
         )
-    if run(dev_command) != 0:
+    dev_result = (
+        run(dev_command) if local_env is None else run(dev_command, env=local_env)
+    )
+    if dev_result != 0:
         if args.compose_project is not None:
             print(f"Stop the named project if it partially started: {stop_command}")
         return 1
@@ -405,7 +544,24 @@ def main() -> int:
     print("Press Ctrl+C to stop Vite.")
     print(f"Stop the API and database later with: {stop_command}")
     try:
-        result = run(npm_command("--prefix", "apps/web", "run", "dev"))
+        if local_env is None:
+            result = run(npm_command("--prefix", "apps/web", "run", "dev"))
+        else:
+            print(f"Local web: http://127.0.0.1:{web_port}")
+            print(
+                f"Set Core API URL in the device bundle to http://127.0.0.1:{api_port}."
+            )
+            print(
+                "The camera console needs a test device setup bundle from this local "
+                "web app. Stop the agent in its own console. Ctrl+C here stops Vite."
+            )
+            open_windows_edge_setup(api_port, web_port)
+            result = run(
+                npm_command(
+                    "--prefix", "apps/web", "run", "dev", "--", "--port", str(web_port)
+                ),
+                env=local_env,
+            )
     except KeyboardInterrupt:
         print("Vite stopped. PostgreSQL and API remain running.")
         return 0

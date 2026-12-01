@@ -1,11 +1,29 @@
 param(
     [Parameter(Position = 0)]
-    [string]$BundlePath
+    [string]$BundlePath,
+    [switch]$LocalDevelopment,
+    [ValidateRange(1024, 65535)]
+    [int]$LocalApiPort = 8000,
+    [ValidateRange(1024, 65535)]
+    [int]$LocalWebPort = 5173,
+    [switch]$UseCameraDefaults
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
+if ($UseCameraDefaults -and (-not $LocalDevelopment -or -not $BundlePath)) {
+    throw 'UseCameraDefaults requires LocalDevelopment and an explicit BundlePath.'
+}
+
+if ($LocalDevelopment) {
+    if (Get-ChildItem Env:PRESENSI_EDGE_* -ErrorAction SilentlyContinue) {
+        throw 'Do not pass agent environment overrides to the local development installer.'
+    }
+    Write-Host "Use the local dev dashboard only: http://127.0.0.1:$LocalWebPort"
+    Write-Host 'Wait for Vite, replace the initial password, then create a test lab/device.'
+    Write-Host "Set the bundle Core API URL to http://127.0.0.1:$LocalApiPort before downloading it."
+}
 if (-not $BundlePath) {
     $BundlePath = Read-Host 'Path to presensi-device-setup.json'
 }
@@ -16,6 +34,13 @@ if ($bundle.schema_version -ne 1) {
 }
 if ($bundle.deployment_profile -ne 'AI_EDGE') {
     throw 'This Windows installer supports AI_EDGE only. STB_GATEWAY must be installed on its supported Linux gateway.'
+}
+
+if ($LocalDevelopment) {
+    $allowedOrigin = "http://127.0.0.1:$LocalApiPort"
+    if ([string]$bundle.core_api_url -cne $allowedOrigin) {
+        throw "This local development installer requires the local Core origin $allowedOrigin."
+    }
 }
 
 $pythonVersion = & py -3 -c 'import sys; print(sys.version_info[0], sys.version_info[1])'
@@ -31,9 +56,10 @@ if ($version -lt [version]'3.11') {
     throw "Python 3.11 or newer is required. The selected runtime is $pythonVersion."
 }
 
-$venv = Join-Path $repoRoot '.venv-edge-agent'
+$venvName = if ($LocalDevelopment) { '.venv-edge-local-dev' } else { '.venv-edge-agent' }
+$venv = Join-Path $repoRoot $venvName
 $venvPython = Join-Path $venv 'Scripts/python.exe'
-$venvRecovery = 'The .venv-edge-agent environment is missing a working Python 3.11+ interpreter. Stop the agent, move only .venv-edge-agent aside, then rerun setup. Leave device config, token, and queue in place.'
+$venvRecovery = "The $venvName environment is missing a working Python 3.11+ interpreter. Stop the agent, move only $venvName aside, then rerun setup. Leave device config, token, and queue in place."
 if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
     if (Test-Path -LiteralPath $venv) { throw $venvRecovery }
     & py -3 -m venv $venv
@@ -48,19 +74,44 @@ if ($LASTEXITCODE -ne 0) { throw $venvRecovery }
 & $venvPython -m pip install -e (Join-Path $repoRoot 'apps/edge-agent[camera]') -e (Join-Path $repoRoot 'libs/recognition-core[opencv]')
 if ($LASTEXITCODE -ne 0) { throw 'Could not install edge-agent packages.' }
 
-$dataDirectory = Join-Path $env:LOCALAPPDATA 'Presensi'
+if ($LocalDevelopment) {
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($repoRoot.ToLowerInvariant()))).Replace('-', '').Substring(0, 16)
+    } finally {
+        $hash.Dispose()
+    }
+    $localDevRoot = Join-Path $env:LOCALAPPDATA 'PresensiLocalDev'
+    New-Item -ItemType Directory -Path $localDevRoot -Force | Out-Null
+    if ((Get-Item -LiteralPath $localDevRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'The local development data root must not be a link.'
+    }
+    $dataDirectory = Join-Path $localDevRoot $key
+} else {
+    $dataDirectory = Join-Path $env:LOCALAPPDATA 'Presensi'
+}
 New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
+if ($LocalDevelopment -and ((Get-Item -LiteralPath $dataDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'The local development data directory must not be a link.'
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 & icacls.exe $dataDirectory '/inheritance:r' '/grant:r' "${identity}:(OI)(CI)F" 'SYSTEM:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Could not protect the local Presensi data directory.' }
 
 $tokenPath = Join-Path $dataDirectory 'device.token'
-$configPath = Join-Path $repoRoot 'apps/edge-agent/config/edge-agent.yaml'
+$configPath = if ($LocalDevelopment) {
+    Join-Path $dataDirectory 'edge-agent.yaml'
+} else {
+    Join-Path $repoRoot 'apps/edge-agent/config/edge-agent.yaml'
+}
 $setupHelper = Join-Path $repoRoot 'scripts/apply_device_setup.py'
 & $venvPython $setupHelper --config $configPath --token-file $tokenPath --recover-only
 if ($LASTEXITCODE -ne 0) { throw 'Recovery from a previous device setup could not be completed.' }
 $replaceToken = $false
 if (Test-Path -LiteralPath $tokenPath) {
+    if ($UseCameraDefaults) {
+        throw 'A token already exists. Unattended setup will not replace it; use the interactive installer.'
+    }
     $replace = Read-Host 'A token file exists. Replace it with the token in this setup bundle? [y/N]'
     if ($replace -notin @('y', 'Y', 'yes', 'YES')) {
         throw 'Setup cancelled. The existing token file was left unchanged.'
@@ -77,6 +128,7 @@ $helperArgs = @(
     '--state-dir', $statePath
 )
 if ($replaceToken) { $helperArgs += '--replace-token' }
+if ($LocalDevelopment) { $helperArgs += @('--local-preview-web-port', [string]$LocalWebPort) }
 & $venvPython @helperArgs
 if ($LASTEXITCODE -ne 0) { throw 'Could not apply the device setup bundle.' }
 if (Test-Path -LiteralPath $tokenPath) {
@@ -92,24 +144,32 @@ if ($bundle.deployment_profile -eq 'AI_EDGE') {
 }
 
 $agent = Join-Path $venv 'Scripts/presensi-edge-agent.exe'
-Write-Host ''
-Write-Host 'Camera setup: select a detected index, capture resolution, and requested FPS.'
-$configureCamera = Read-Host 'Run the interactive camera setup now? [Y/n]'
-if ($configureCamera -notin @('n', 'N', 'no', 'NO')) {
-    & $agent --config $configPath configure-camera
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning 'Camera setup did not complete. Check OS camera permission and close other apps using the camera.'
-        Write-Host "Run later: `"$agent`" --config `"$configPath`" configure-camera"
-    }
-} else {
-    Write-Host "Camera setup skipped. Run later: `"$agent`" --config `"$configPath`" configure-camera"
+if ($LocalDevelopment) {
+    Write-Host 'New UAT defaults: index 0, DirectShow, 640x480 requested at 30 fps. Existing camera settings are retained.'
+    Write-Host 'Camera wizard can select another index; actual negotiated settings must be measured.'
 }
+if ($UseCameraDefaults) {
+    Write-Host 'Skipping camera wizard and discovery; checking only the selected configuration.'
+} else {
+    Write-Host ''
+    Write-Host 'Camera setup: select a detected index, capture resolution, and requested FPS.'
+    $configureCamera = Read-Host 'Run the interactive camera setup now? [Y/n]'
+    if ($configureCamera -notin @('n', 'N', 'no', 'NO')) {
+        & $agent --config $configPath configure-camera
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning 'Camera setup did not complete. Check OS camera permission and close other apps using the camera.'
+            Write-Host "Run later: `"$agent`" --config `"$configPath`" configure-camera"
+        }
+    } else {
+        Write-Host "Camera setup skipped. Run later: `"$agent`" --config `"$configPath`" configure-camera"
+    }
 
-Write-Host ''
-Write-Host 'Checking camera indexes. Close browser enrollment and camera calibration first.'
-& $agent --config $configPath cameras
-if ($LASTEXITCODE -ne 0) {
-    Write-Warning 'Camera discovery did not complete. Check Windows camera permissions and close other camera apps.'
+    Write-Host ''
+    Write-Host 'Checking camera indexes. Close browser enrollment and camera calibration first.'
+    & $agent --config $configPath cameras
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning 'Camera discovery did not complete. Check Windows camera permissions and close other camera apps.'
+    }
 }
 
 Write-Host ''
@@ -122,6 +182,11 @@ Write-Host 'Without calibrated thresholds, AI_EDGE can still run camera, heartbe
 & $agent --config $configPath status
 $runtimeStatus = $LASTEXITCODE
 if ($runtimeStatus -eq 0) {
+    if ($UseCameraDefaults) {
+        Write-Host 'Readiness check passed. Agent not started.'
+        Write-Host "Run later: `"$agent`" --config `"$configPath`" run"
+        return
+    }
     $startNow = Read-Host 'Start camera and heartbeat now? Recognition remains paused until thresholds are calibrated. [Y/n]'
     if ($startNow -notin @('n', 'N', 'no', 'NO')) {
         Write-Host 'Starting agent. Press Ctrl+C to stop this commissioning run.'

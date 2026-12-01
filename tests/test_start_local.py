@@ -435,3 +435,87 @@ def test_web_setup_failure_reports_stopping_same_compose_project(
     assert "PostgreSQL and API may still be running" in stderr
     assert "dev-down --compose-project synthetic-qa" in stderr
     assert "synthetic" not in stderr.replace("synthetic-qa", "")
+
+
+@pytest.mark.parametrize("existing", [None, "already-set-local-value"])
+def test_windows_opt_in_bootstrap_password_is_saved_without_echo(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+    capsys: CaptureFixture[str],
+    existing: str | None,
+) -> None:
+    env_file = tmp_path / ".env"
+    example = tmp_path / ".env.example"
+    example.write_text("KEEP=value\n", encoding="utf-8")
+    if existing:
+        env_file.write_text(
+            f"PRESENSI_BOOTSTRAP_PASSWORD={existing}\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(start_local, "ENV_FILE", env_file)
+    monkeypatch.setattr(start_local, "ENV_EXAMPLE", example)
+    generated = "synthetic-distinct-generated-password"
+    monkeypatch.setattr(start_local.secrets, "token_urlsafe", lambda _length: generated)
+
+    start_local.ensure_windows_bootstrap_password()
+
+    expected = existing or generated
+    assert f"PRESENSI_BOOTSTRAP_PASSWORD={expected}" in env_file.read_text()
+    output = capsys.readouterr().out
+    assert "PRESENSI_BOOTSTRAP_PASSWORD" in output
+    assert expected not in output
+
+
+def test_windows_opt_in_applies_same_custom_ports_to_vite_and_installer(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        start_local,
+        "os",
+        SimpleNamespace(name="nt", environ={"API_PORT": "55181"}),
+    )
+    monkeypatch.setattr(start_local, "read_local_env_setting", lambda _: None)
+    monkeypatch.setattr(
+        start_local, "local_edge_project_name", lambda: "isolated-local"
+    )
+    monkeypatch.setattr(start_local.shutil, "which", lambda name: name)
+    monkeypatch.setattr(start_local, "validate_web_tools", lambda: None)
+    monkeypatch.setattr(start_local, "require_local_windows_docker", lambda _: None)
+    monkeypatch.setattr(start_local, "choose_local_ai_profile", lambda profile: profile)
+    monkeypatch.setattr(start_local, "ensure_windows_bootstrap_password", lambda: None)
+    monkeypatch.setattr(start_local, "setup_local_models", lambda *_args: False)
+    monkeypatch.setattr(start_local, "ensure_web_dependencies", lambda: True)
+    monkeypatch.setattr(
+        start_local,
+        "run",
+        lambda command, *, env=None: calls.append((command, env)) or 0,
+    )
+    monkeypatch.setattr(
+        start_local,
+        "open_windows_edge_setup",
+        lambda api, web: calls.append(("installer", api, web)),
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        ["scripts/start-local.py", "--windows-edge-setup", "--web-port", "55182"],
+    )
+
+    assert start_local.main() == 0
+    assert calls[0] == (
+        [
+            start_local.sys.executable,
+            "scripts/dev.py",
+            "dev-up",
+            "--compose-project",
+            "isolated-local",
+        ],
+        {
+            "API_PORT": "55181",
+            "API_PROXY_TARGET": "http://127.0.0.1:55181",
+            "PRESENSI_LOCAL_AI_PROFILE": "edge",
+        },
+    )
+    assert calls[1] == ("installer", 55181, 55182)
+    assert calls[2][0] == start_local.npm_command(
+        "--prefix", "apps/web", "run", "dev", "--", "--port", "55182"
+    )

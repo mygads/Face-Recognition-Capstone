@@ -6,6 +6,7 @@ import os
 import sys
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -279,3 +280,38 @@ def test_concurrent_installer_cannot_activate(
     assert b"Another device setup or recovery is in progress." in result.stderr
     assert not config.exists()
     assert not token.exists()
+
+
+@pytest.mark.parametrize(
+    ("platform", "local_web_port", "same_binding", "expected_backend"),
+    [
+        ("nt", 55173, False, "dshow"),
+        ("nt", 55173, True, "msmf"),
+        ("nt", None, False, "auto"),
+        ("posix", 55173, False, "v4l2"),
+    ],
+)
+def test_camera_dshow_default_for_new_windows_local_dev_binding_only(
+    setup_files: tuple[Path, Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    platform: str,
+    local_web_port: int | None,
+    same_binding: bool,
+    expected_backend: str,
+) -> None:
+    bundle, _, token, state = setup_files
+    current = {"camera": {"backend": "msmf", "index": 2, "fps": 25}}
+    monkeypatch.setattr(device_setup, "os", SimpleNamespace(name=platform))
+    config = yaml.safe_load(
+        device_setup._build_config(
+            json.loads(bundle.read_text(encoding="utf-8")),
+            current,
+            same_binding,
+            token,
+            state / "edge-events.sqlite3",
+            local_preview_web_port=local_web_port,
+        )
+    )
+    assert config["camera"]["backend"] == expected_backend
+    assert config["camera"]["index"] == (2 if same_binding else 0)
+    assert config["camera"]["fps"] == (25 if same_binding else 30)

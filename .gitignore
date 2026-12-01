@@ -56,3 +56,5 @@ camera-calibration*.json
 .DS_Store
 Thumbs.db
 *.log
+
+.venv-edge-local-dev/

@@ -449,6 +449,8 @@ def _build_config(
     same_binding: bool,
     token_path: Path,
     outbox_path: Path,
+    *,
+    local_preview_web_port: int | None = None,
 ) -> bytes:
     profile = bundle["deployment_profile"]
     template_path = CONFIG_TEMPLATES[profile]
@@ -471,6 +473,9 @@ def _build_config(
 
     camera = config.setdefault("camera", {})
     camera["backend"] = "auto" if os.name == "nt" else "v4l2"
+    if os.name == "nt" and local_preview_web_port is not None and not same_binding:
+        # DirectShow worked in the Windows local-device commissioning check.
+        camera["backend"] = "dshow"
     if same_binding:
         current_camera = current.get("camera", {})
         if not isinstance(current_camera, dict):
@@ -502,6 +507,13 @@ def _build_config(
         central_ai["base_url"] = bundle["central_ai_url"]
         central_ai["token_file"] = str(token_path.resolve())
 
+    if local_preview_web_port is not None:
+        preview = config.setdefault("preview", {})
+        preview["allowed_origins"] = [
+            f"http://127.0.0.1:{local_preview_web_port}",
+            f"http://localhost:{local_preview_web_port}",
+        ]
+
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
@@ -515,6 +527,7 @@ def main() -> int:
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--recover-only", action="store_true")
     parser.add_argument("--replace-token", action="store_true")
+    parser.add_argument("--local-preview-web-port", type=int)
     args = parser.parse_args()
 
     if not args.recover_only and (args.bundle is None or args.state_dir is None):
@@ -536,6 +549,14 @@ def main() -> int:
                 return 0
             bundle = _read_bundle(args.bundle.expanduser().resolve())
             profile = bundle["deployment_profile"]
+            if args.local_preview_web_port is not None and (
+                profile != "AI_EDGE"
+                or not 1024 <= args.local_preview_web_port <= 65535
+                or not bundle["core_api_url"].startswith("http://127.0.0.1:")
+            ):
+                raise ValueError(
+                    "Local preview port requires a loopback AI_EDGE setup."
+                )
             expected_config_name = (
                 "edge-agent.yaml" if profile == "AI_EDGE" else "stb-gateway.yaml"
             )
@@ -550,7 +571,12 @@ def main() -> int:
                 bundle, current, config_path, state_dir
             )
             config_bytes = _build_config(
-                bundle, current, same_binding, token_path, outbox_path
+                bundle,
+                current,
+                same_binding,
+                token_path,
+                outbox_path,
+                local_preview_web_port=args.local_preview_web_port,
             )
             token_bytes = _token_update(
                 token_path, bundle["token"], replace=args.replace_token
