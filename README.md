@@ -50,7 +50,7 @@ data UAT](docs/windows-lab-pilot.md#pisahkan-stack-server-uat).
 git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
 git rev-parse HEAD
-py -3 scripts/start-local.py --edge --compose-project presensi-local-dev --windows-edge-setup
+py -3 scripts/start-local.py --edge --windows-edge-setup
 ```
 
 Untuk cara development lama tanpa wizard dan tanpa password acak otomatis,
@@ -238,6 +238,45 @@ dijeda `waiting_for_calibration`); webcam lolos `presensi-camera-calibration`;
 liveness contoh nonaktif — pakai kontrol sesi/fisik yang disetujui. Jangan
 pakai data siswa nyata/minor untuk development; gunakan data sintetis atau
 relawan dewasa yang menyetujui.
+
+### Nyalakan ulang AI Edge di Windows setelah PC mati
+
+Tidak perlu instal ulang, mengganti bundle perangkat, atau membuat database baru.
+Login memakai akun Windows yang sama saat instalasi. Biarkan jendela launcher terbuka selama dipakai.
+
+- **Semua komponen lokal pada satu PC (development/UAT):** klik dua kali
+  **Mulai-Presensi-Lokal.cmd** di folder repo. Launcher memulai Docker Desktop bila
+  perlu, memakai volume PostgreSQL lama, menunggu Core, menguji proxy web, lalu
+  menyalakan agen kamera yang sudah dipasangkan. Buka URL yang tercetak di jendela.
+- **PC kamera lab dengan Core sekolah di server terpisah:** klik dua kali
+  **Mulai-Kamera-Lab.cmd**. Ini menyalakan agen dengan konfigurasi lama; web, Core,
+  dan DB sekolah tetap dijalankan di servernya. Kalau server itu ikut mati,
+  petugas server harus memulihkannya dulu. Jangan jalankan stack development
+  sebagai pengganti Core sekolah.
+
+Kalau instalasi lokal pertama memakai `--compose-project`, gunakan **nama yang sama**.
+Contoh kalau sebelumnya memilih nama `presensi-local-dev`:
+
+```powershell
+py -3 scripts/restart-windows-edge.py --local --compose-project presensi-local-dev
+```
+
+Kalau port PostgreSQL instalasi lama hanya disetel dari PowerShell (bukan di `.env`),
+tambahkan `--postgres-port` dengan port yang sama.
+
+Untuk membuat shortcut desktop untuk nama proyek khusus, arahkan ke `py.exe`
+dengan argumen perintah di atas (mulai dari `-3`) dan isi **Start in** dengan
+folder repo. Tidak perlu **Run as administrator** jika akun operator sudah diberi
+akses yang diperlukan, dan tidak perlu membuat service saat menjalankan pilot.
+
+Setelah start, buka **Perangkat** dan pastikan perangkat yang benar **Online** dan
+preview kamera menampilkan gambar baru. DB/Core siap **bukan** bukti kamera atau
+pengenalan wajah siap. Bila kamera tetap offline, cek koneksi Core, aplikasi lain
+yang memakai kamera, dan pesan agen. Jangan buka launcher kedua. `Ctrl+C`
+menghentikan proses web/agen milik launcher; DB/Core lokal tetap aktif.
+Launcher ini tidak menginstal dependensi, tidak menjalankan migrasi/seed, dan tidak
+memulai otomatis saat Windows boot. Bila baru upgrade kode, ikuti prosedur rilis
+dan migrasi terdokumentasi dulu.
 
 ## 4. Cara pakai harian
 
