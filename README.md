@@ -32,6 +32,16 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
 ## 3. Mulai dari clone GitHub
 
+### Pilih cara menjalankan AI Edge di Windows
+
+| Lokasi | Cara menjalankan |
+| --- | --- |
+| Satu PC Windows, tanpa Docker | PostgreSQL 16, Core API, web dan agent kamera berjalan langsung di Windows. Ikuti [setup, restart dan autostart tanpa Docker](docs/windows-native-edge.md). |
+| Satu PC Windows, dengan Docker | PostgreSQL dan Core API di Docker Desktop; web dan agent di Windows. Ikuti langkah Docker di bawah. |
+| PC kamera lab dengan server sekolah terpisah | Tidak perlu Docker atau database di PC kamera. Ikuti [panduan Windows lab](docs/windows-lab-pilot.md). |
+
+### Instalasi lokal dengan Docker
+
 Prasyarat: Git, Python 3.11+, Node.js/npm sesuai
 [`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2
 yang mendukung `docker compose up --wait --wait-timeout`.
@@ -201,6 +211,12 @@ dapat mereset database berisi akun.
    CLI itu tidak mengeluarkan password sementara dan tidak memaksa rotasi awal.
    Lihat [runbook produksi](docs/deployment.md#3-runbook-ai_edge-server--pc-lab)
    dan [panduan akun staf](docs/first-run-access.md).
+
+### Nyalakan ulang AI Edge di Windows setelah PC mati
+
+- **Lokal tanpa Docker:** setelah login, klik dua kali **Mulai-Presensi-Tanpa-Docker.cmd**. Klik **Cek-Presensi-Tanpa-Docker.cmd** untuk status. Lihat [langkah dan autostart opsional](docs/windows-native-edge.md#nyalakan-lagi-setelah-pc-mati).
+- **Lokal dengan Docker:** klik dua kali **Mulai-Presensi-Lokal.cmd** pada checkout instalasi. Jika container lama sudah dihapus, berikan nama proyek awal, misalnya `.\Mulai-Presensi-Lokal.cmd --compose-project presensi-local-dev`. Jangan hapus volume.
+- **PC kamera lab:** setelah pairing dan login Windows, klik dua kali **Mulai-Kamera-Lab.cmd** dari folder instalasi. Web dan DB tetap dikelola di server sekolah jika server terpisah. Pastikan perangkat **Online** dan preview bergerak sebelum presensi.
 
 ### Wizard kamera lokal vs PC lab dengan Core sekolah
 
