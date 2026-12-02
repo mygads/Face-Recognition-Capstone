@@ -6,7 +6,9 @@ param(
     [int]$LocalApiPort = 8000,
     [ValidateRange(1024, 65535)]
     [int]$LocalWebPort = 5173,
-    [switch]$UseCameraDefaults
+    [switch]$UseCameraDefaults,
+    [switch]$ReplaceRevokedDevice,
+    [string]$ExpectedOldCoreOrigin
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +18,15 @@ if ($UseCameraDefaults -and (-not $LocalDevelopment -or -not $BundlePath)) {
     throw 'UseCameraDefaults requires LocalDevelopment and an explicit BundlePath.'
 }
 
+if ([bool]$ExpectedOldCoreOrigin -ne [bool]$ReplaceRevokedDevice) {
+    throw 'ReplaceRevokedDevice and ExpectedOldCoreOrigin must be used together.'
+}
+if ($ReplaceRevokedDevice -and ($LocalDevelopment -or $UseCameraDefaults -or -not $BundlePath)) {
+    throw 'Replacement requires an explicit school AI Edge bundle; no development or unattended mode.'
+}
+if ($ReplaceRevokedDevice -and (Get-ChildItem Env:PRESENSI_EDGE_* -ErrorAction SilentlyContinue)) {
+    throw 'Clear the PRESENSI_EDGE_* environment before replacing the device.'
+}
 if ($LocalDevelopment) {
     if (Get-ChildItem Env:PRESENSI_EDGE_* -ErrorAction SilentlyContinue) {
         throw 'Do not pass agent environment overrides to the local development installer.'
@@ -43,6 +54,56 @@ if ($LocalDevelopment) {
     }
 }
 
+$typedOldDevice = $null
+if ($ReplaceRevokedDevice) {
+    $expectedUri = $null
+    $newUri = $null
+    if (
+        -not [Uri]::TryCreate($ExpectedOldCoreOrigin, [UriKind]::Absolute, [ref]$expectedUri) -or
+        -not [Uri]::TryCreate([string]$bundle.core_api_url, [UriKind]::Absolute, [ref]$newUri)
+    ) {
+        throw 'Replacement requires valid school Core HTTPS origins.'
+    }
+    foreach ($origin in @($expectedUri, $newUri)) {
+        if ($origin.Scheme -ne 'https' -or $origin.UserInfo -or $origin.Query -or
+            $origin.Fragment -or $origin.AbsolutePath -ne '/') {
+            throw 'ExpectedOldCoreOrigin and bundle API must be HTTPS origins without credentials or paths.'
+        }
+    }
+    if ($expectedUri.GetLeftPart([UriPartial]::Authority) -cne
+        $newUri.GetLeftPart([UriPartial]::Authority)) {
+        throw 'The replacement bundle is not for the approved school Core.'
+    }
+    $newId = ([Guid]$bundle.device_id).ToString()
+    if ([string]$bundle.token -cnotmatch '^[A-Za-z0-9_-]{40,}$') {
+        throw 'The replacement bundle credential is invalid.'
+    }
+    Write-Warning 'Use only after revoking the old dashboard device. To deliver old pending events, stop here and reconcile first.'
+    Write-Warning 'Stop the old agent and disable its scheduled task, service or other auto-restart before continuing.'
+    Write-Warning 'Continuing archives the old SQLite queue. Pending old events will not upload with the new device.'
+    $typedOldDevice = Read-Host 'Type the full old revoked device UUID (leave blank to cancel)'
+    if ($typedOldDevice -cnotmatch '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$' -or
+        $typedOldDevice -eq $newId) {
+        throw 'Cancelled: the old device UUID must be explicit and different from the new device.'
+    }
+    $headers = @{ Authorization = "Bearer $($bundle.token)"; 'X-Device-ID' = $newId }
+    try {
+        $core = $newUri.GetLeftPart([UriPartial]::Authority)
+        $params = @{ TimeoutSec = 15; MaximumRedirection = 0 }
+        if ((Get-Command Invoke-RestMethod).Parameters.ContainsKey('OperationTimeoutSeconds')) {
+            $params.OperationTimeoutSeconds = 15
+        }
+        $replacementStatus = Invoke-RestMethod -Method Get -Uri "$core/api/v1/devices/$newId/device-status" -Headers $headers @params
+        if ($replacementStatus.device_id -ne $newId -or $replacementStatus.deployment_profile -ne 'AI_EDGE') {
+            throw 'Unexpected device status.'
+        }
+    } catch {
+        throw 'New credential was not verified with the approved school Core. Old state was not archived.'
+    } finally {
+        $headers = $null
+    }
+}
+
 $pythonVersion = & py -3 -c 'import sys; print(sys.version_info[0], sys.version_info[1])'
 if ($LASTEXITCODE -ne 0) {
     throw 'Python 3.11 or newer is required. Install Python and the Windows py launcher, then retry.'
@@ -61,7 +122,7 @@ $venv = Join-Path $repoRoot $venvName
 $venvPython = Join-Path $venv 'Scripts/python.exe'
 $venvRecovery = "The $venvName environment is missing a working Python 3.11+ interpreter. Stop the agent, move only $venvName aside, then rerun setup. Leave device config, token, and queue in place."
 if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {
-    if (Test-Path -LiteralPath $venv) { throw $venvRecovery }
+    if ($ReplaceRevokedDevice -or (Test-Path -LiteralPath $venv)) { throw $venvRecovery }
     & py -3 -m venv $venv
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the edge-agent Python environment.' }
 }
@@ -71,8 +132,10 @@ try {
     throw $venvRecovery
 }
 if ($LASTEXITCODE -ne 0) { throw $venvRecovery }
-& $venvPython -m pip install -e (Join-Path $repoRoot 'apps/edge-agent[camera]') -e (Join-Path $repoRoot 'libs/recognition-core[opencv]')
-if ($LASTEXITCODE -ne 0) { throw 'Could not install edge-agent packages.' }
+if (-not $ReplaceRevokedDevice) {
+    & $venvPython -m pip install -e (Join-Path $repoRoot 'apps/edge-agent[camera]') -e (Join-Path $repoRoot 'libs/recognition-core[opencv]')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install edge-agent packages.' }
+}
 
 if ($LocalDevelopment) {
     $hash = [Security.Cryptography.SHA256]::Create()
@@ -90,13 +153,21 @@ if ($LocalDevelopment) {
 } else {
     $dataDirectory = Join-Path $env:LOCALAPPDATA 'Presensi'
 }
+if ($ReplaceRevokedDevice) {
+    $installed = Get-Item -LiteralPath $dataDirectory -Force
+    if (-not $installed.PSIsContainer -or ($installed.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Replacement only supports the standard non-linked Windows data directory.'
+    }
+}
 New-Item -ItemType Directory -Path $dataDirectory -Force | Out-Null
 if ($LocalDevelopment -and ((Get-Item -LiteralPath $dataDirectory -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'The local development data directory must not be a link.'
 }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-& icacls.exe $dataDirectory '/inheritance:r' '/grant:r' "${identity}:(OI)(CI)F" 'SYSTEM:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Could not protect the local Presensi data directory.' }
+if (-not $ReplaceRevokedDevice) {
+    & icacls.exe $dataDirectory '/inheritance:r' '/grant:r' "${identity}:(OI)(CI)F" 'SYSTEM:(OI)(CI)F' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not protect the local Presensi data directory.' }
+}
 
 $tokenPath = Join-Path $dataDirectory 'device.token'
 $configPath = if ($LocalDevelopment) {
@@ -105,10 +176,12 @@ $configPath = if ($LocalDevelopment) {
     Join-Path $repoRoot 'apps/edge-agent/config/edge-agent.yaml'
 }
 $setupHelper = Join-Path $repoRoot 'scripts/apply_device_setup.py'
-& $venvPython $setupHelper --config $configPath --token-file $tokenPath --recover-only
-if ($LASTEXITCODE -ne 0) { throw 'Recovery from a previous device setup could not be completed.' }
-$replaceToken = $false
-if (Test-Path -LiteralPath $tokenPath) {
+if (-not $ReplaceRevokedDevice) {
+    & $venvPython $setupHelper --config $configPath --token-file $tokenPath --recover-only
+    if ($LASTEXITCODE -ne 0) { throw 'Recovery from a previous device setup could not be completed.' }
+}
+$replaceToken = [bool]$ReplaceRevokedDevice
+if (-not $ReplaceRevokedDevice -and (Test-Path -LiteralPath $tokenPath)) {
     if ($UseCameraDefaults) {
         throw 'A token already exists. Unattended setup will not replace it; use the interactive installer.'
     }
@@ -128,6 +201,13 @@ $helperArgs = @(
     '--state-dir', $statePath
 )
 if ($replaceToken) { $helperArgs += '--replace-token' }
+if ($ReplaceRevokedDevice) {
+    $helperArgs += @(
+        '--replace-revoked-device', $typedOldDevice,
+        '--expected-old-core-origin', $ExpectedOldCoreOrigin,
+        '--review-replacement-queue'
+    )
+}
 if ($LocalDevelopment) { $helperArgs += @('--local-preview-web-port', [string]$LocalWebPort) }
 & $venvPython @helperArgs
 if ($LASTEXITCODE -ne 0) { throw 'Could not apply the device setup bundle.' }
@@ -136,7 +216,7 @@ if (Test-Path -LiteralPath $tokenPath) {
     if ($LASTEXITCODE -ne 0) { throw 'Could not protect the device token file.' }
 }
 
-if ($bundle.deployment_profile -eq 'AI_EDGE') {
+if ($bundle.deployment_profile -eq 'AI_EDGE' -and -not $ReplaceRevokedDevice) {
     Write-Host 'Provisioning checksum-verified YuNet/SFace models for AI_EDGE...'
     Write-Warning 'SFace is provisioned for evaluation; obtain school/institutional license clearance before operational use.'
     & $venvPython (Join-Path $repoRoot 'scripts/download_face_models.py')

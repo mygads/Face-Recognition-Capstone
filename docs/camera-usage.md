@@ -17,12 +17,14 @@ membaca preview MJPEG dari `GET /v1/kiosk-stream` di PC yang sama agar kamera
 fisik tidak dibuka oleh dua proses sekaligus. Perangkat operator yang berbeda
 bisa memilih kamera browsernya sendiri saat enrollment.
 
-- **Kiosk siswa:** hanya menampilkan kotak panduan wajah dari observasi agent.
-  Opsi **Tampilkan titik panduan** tersedia pada kiosk berpasangan dengan
-  kamera lokal aktif. Saat aktif, browser memproses frame yang sudah tampil
-  maksimal 4 FPS dan hanya menggambar lima titik untuk satu wajah yang cocok
-  dengan kotak agent. Opsi tidak menyimpan atau mengirim titik, dan mati saat
-  sesi berganti. Jika model tidak tersedia, kotak tetap bisa dipakai.
+- **Kiosk siswa:** kotak panduan berasal dari observasi agent. Pada layar
+  yang dipasangkan ke kamera lokal dengan sesi aktif, lima titik panduan aktif
+  otomatis bila video serta observasi agent segar dan satu wajah cocok dengan
+  kotak agent. Browser hanya memakai frame yang sudah tampil, maksimal 4 FPS,
+  tanpa menyimpan atau mengirim titik. Operator bisa mematikannya untuk sesi
+  itu dengan tombol **Titik panduan wajah**. Kalau syarat belum terpenuhi atau
+  model tidak tersedia, ikuti pesan di layar. Kotak tetap tersedia bila
+  observasi agent memenuhi syarat.
   Nama singkat pada pemindaian ulang hanya tampil sebentar setelah Core
   mengonfirmasi presensi wajah yang sudah tercatat pada sesi dan kamera yang
   sama. Status **Sudah absen** tidak menambah catatan atau mengubah jam hadir.
@@ -189,17 +191,17 @@ Jika dashboard development berjalan pada origin/port lain, tambahkan origin
 localhost yang persis pada `preview.allowed_origins`; jangan gunakan wildcard
 atau bind address `0.0.0.0`.
 
-Preview menampilkan kamera, bounding oval kualitas frame, status sesi, dan
-status pengenalan. Panel kamera menampilkan resolusi hasil capture, FPS capture
-terukur, FPS preview browser, dan ukuran/ketajaman/pencahayaan wajah. Nilai mutu
-wajah hanya tampil lokal pada preview; heartbeat perangkat hanya menyimpan
-resolusi, FPS, dan status kualitas umum tanpa gambar, nama, skor identitas, atau
-ukuran wajah. Halaman **Perangkat** menampilkan laporan heartbeat terakhir dan
-tautan untuk menguji ulang kamera. Saat konfigurasi
-threshold belum diterapkan, halaman menyatakan bahwa pengenalan dijeda dan
-presensi tidak dicatat. Setelah threshold dikalibrasi dan diterapkan, nama siswa
-hanya ditampilkan pada layar operator saat cocok dan pada layar depan setelah
-Core API mengonfirmasi presensi.
+**Preview kamera** adalah mode tes, bukan kiosk presensi. Mode tes aktif hanya
+setelah agent mengonfirmasi bahwa kamera yang sama tidak akan membuat
+presensi baru selama preview terbuka. Perbarui dashboard dan agent bersama;
+agent versi lama tidak dapat menjamin mode ini. Tutup preview sebelum
+melanjutkan presensi di perangkat tersebut. Catatan lama atau antrean yang
+sudah terbentuk sebelum tes tetap diproses seperti biasa.
+
+Panel menampilkan video, kotak dan titik panduan, resolusi, FPS, serta
+ukuran, ketajaman, dan pencahayaan wajah. Halaman tidak menampilkan nama
+siswa, skor kecocokan identitas, atau hasil absensi. **Perangkat** tetap
+menampilkan heartbeat terakhir dan tautan untuk menguji ulang kamera.
 
 Kualitas frame dan sampling pengenalan dapat diatur dari **AI & kamera**. Resolusi,
 index webcam, dan FPS target tetap diatur di komputer kamera menggunakan wizard
@@ -267,12 +269,45 @@ mencakup cosine matching pada vector sintetis; tidak mencakup kamera, model
 inference, jaringan, atau akurasi wajah nyata. Identifikasi operasional tetap
 perlu diuji dengan roster aktif dan kondisi kamera sebenarnya.
 
-Preview tetap menampilkan kamera ketika recognition belum siap. Dalam status
-`waiting_for_calibration`, belum ada nama yang ditampilkan atau recognition
-event yang dibuat. Setelah sesi aktif, template model/version cocok, dan admin
-menerbitkan threshold Top-1 serta margin dari laporan kalibrasi, preview dapat
-menampilkan nama hanya untuk keputusan `accepted`. API tetap memvalidasi dan
-menetapkan attendance final.
+Preview staf tetap dapat dipakai untuk memeriksa posisi dan pencahayaan
+meskipun pengenalan belum dikalibrasi. Untuk presensi di kiosk, API tetap
+memvalidasi hasil pengenalan yang memakai template dan ambang yang sesuai,
+lalu menetapkan status presensi final.
+
+### Ganti webcam atau ganti perangkat
+
+- **Webcam berbeda, PC dan perangkat di dashboard tetap sama.** Hentikan agent,
+  pasang webcam, jalankan `configure-camera` dengan konfigurasi yang sama, lalu
+  nyalakan agent dan cek preview. Jangan hapus perangkat, ganti token, atau
+  reset antrean.
+- **Perangkat baru pada PC yang sama.** Jika absensi lama perlu dikirim,
+  selesaikan sinkronisasi lewat perangkat lama **sebelum** mencabut aksesnya.
+  Bila sudah dicabut, koordinasikan rekonsiliasi dengan admin; jangan salin
+  SQLite lama ke perangkat baru.
+- **Ganti perangkat tanpa mengirim antrean lama.** Setelah admin mencabut
+  perangkat lama, unduh paket perangkat pengganti. Hentikan agent lama dan
+  nonaktifkan jadwal/service yang bisa menyalakannya lagi. Jalankan dari
+  checkout instalasi yang lama dengan PowerShell:
+
+  ```powershell
+  & .\scripts\install-camera-device.ps1 `
+    -BundlePath 'C:\path\presensi-device-setup.json' `
+    -ReplaceRevokedDevice `
+    -ExpectedOldCoreOrigin 'https://presensi.example.sch.id'
+  ```
+
+  Ketik UUID perangkat lama saat diminta. Skrip memverifikasi perangkat baru
+  ke Core HTTPS yang sama, lalu menampilkan jumlah antrean tertunda dan gagal
+  dari salinan sementara bila dapat diverifikasi. Tekan Enter untuk batal
+  dan rekonsiliasi dulu. Ketik `ARCHIVE` untuk melanjutkan, atau
+  `ARCHIVE ANYWAY` jika hitungan tidak tersedia dan admin memutuskan tetap
+  mengarsipkan. Skrip memindahkan SQLite, sidecar, dan cache pengaturan
+  perangkat lama. Absensi yang sudah tersimpan di Core tidak
+  diubah. Antrean yang diarsipkan **tidak terkirim** lewat perangkat baru.
+  Simpan arsip sebagai data sensitif sesuai kebijakan sekolah, jangan
+  menyalin isinya ke antrean baru. Untuk instalasi dengan lokasi data yang
+  tidak standar atau jika skrip berhenti karena file lain ditemukan, jangan
+  paksa reset; minta admin memeriksa dulu.
 
 Installer camera-device kini menawarkan wizard index kamera, resolusi, dan FPS
 requested sebelum pemeriksaan status. Jika dilewati, jalankan wizard lagi dari
