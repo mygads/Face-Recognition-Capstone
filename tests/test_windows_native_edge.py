@@ -179,3 +179,39 @@ def test_pg_down_refuses_to_signal_without_authenticated_cluster_identity(
     monkeypatch.setattr(launcher, "checked", forbidden)
     with pytest.raises(launcher.LaunchError, match="not from this checkout"):
         launcher.pg_down(tmp_path, {"pg": 55432, "bin": str(tmp_path)})
+
+
+def test_initdb_password_file_grants_exact_user_and_system_then_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sid = "S-1-5-21-100-200-300-400"
+    commands: list[list[str]] = []
+
+    def checked(command: list[str]) -> subprocess.CompletedProcess[str]:
+        if command[0] == "whoami.exe":
+            return subprocess.CompletedProcess(command, 0, f'"runner","{sid}"', "")
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(launcher, "checked", checked)
+    with launcher.initdb_password_file(tmp_path, "synthetic-secret") as password_file:
+        assert password_file.read_text(encoding="ascii") == "synthetic-secret\n"
+        assert commands == [
+            [
+                "icacls.exe",
+                str(password_file.parent),
+                "/inheritance:r",
+                "/grant:r",
+                f"*{sid}:(OI)(CI)F",
+                "*S-1-5-18:(OI)(CI)F",
+            ],
+            [
+                "icacls.exe",
+                str(password_file),
+                "/inheritance:r",
+                "/grant:r",
+                f"*{sid}:F",
+                "*S-1-5-18:F",
+            ],
+        ]
+    assert not password_file.exists()

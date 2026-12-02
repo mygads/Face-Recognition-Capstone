@@ -67,6 +67,24 @@ def safe_path(path: Path, *, directory: bool = False) -> bool:
     return True
 
 
+def lock_acl(path: Path, *, directory: bool) -> None:
+    raw = checked(["whoami.exe", "/user", "/fo", "csv", "/nh"]).stdout
+    sid = next(csv.reader(raw.strip().splitlines()))[-1]
+    if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid):
+        raise LaunchError("Could not determine the current Windows account.")
+    flags = "(OI)(CI)" if directory else ""
+    checked(
+        [
+            "icacls.exe",
+            str(path),
+            "/inheritance:r",
+            "/grant:r",
+            f"*{sid}:{flags}F",
+            f"*S-1-5-18:{flags}F",
+        ]
+    )
+
+
 def private_home(path: Path, *, create: bool) -> None:
     for directory in (path.parent, path):
         if safe_path(directory, directory=True):
@@ -74,20 +92,21 @@ def private_home(path: Path, *, create: bool) -> None:
         if not create:
             raise LaunchError("Native setup is not installed for this checkout.")
         directory.mkdir()
-        raw = checked(["whoami.exe", "/user", "/fo", "csv", "/nh"]).stdout
-        sid = next(csv.reader(raw.strip().splitlines()))[-1]
-        if not re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid):
-            raise LaunchError("Could not determine the current Windows account.")
-        checked(
-            [
-                "icacls.exe",
-                str(directory),
-                "/inheritance:r",
-                "/grant:r",
-                f"*{sid}:(OI)(CI)F",
-                "*S-1-5-18:(OI)(CI)F",
-            ]
-        )
+        lock_acl(directory, directory=True)
+
+
+@contextlib.contextmanager
+def initdb_password_file(directory: Path, password: str) -> Iterator[Path]:
+    with tempfile.TemporaryDirectory(dir=directory) as secret_dir:
+        location = Path(secret_dir)
+        # A Windows tempfile's private DACL need not propagate to new files.
+        # initdb drops Administrators: grant the exact user and SYSTEM only.
+        lock_acl(location, directory=True)
+        path = location / "pw.txt"
+        with path.open("x", encoding="ascii") as handle:
+            handle.write(password + "\n")
+        lock_acl(path, directory=False)
+        yield path
 
 
 def json_write(path: Path, value: Any) -> None:
@@ -578,9 +597,7 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
         setup_stage("postgres-init")
         if not safe_path(cluster(directory) / "PG_VERSION"):
             # initdb refuses a non-empty or partially initialized directory.
-            with tempfile.TemporaryDirectory(dir=directory) as secret_dir:
-                pwfile = Path(secret_dir) / "pw.txt"
-                pwfile.write_text(cfg["db_password"] + "\n", encoding="ascii")
+            with initdb_password_file(directory, cfg["db_password"]) as pwfile:
                 checked(
                     [
                         pg_cmd(cfg, "initdb"),
