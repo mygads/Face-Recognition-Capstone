@@ -32,6 +32,16 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
 ## 3. Mulai dari clone GitHub
 
+### Pilih cara menjalankan AI Edge di Windows
+
+| Lokasi | Cara menjalankan |
+| --- | --- |
+| Satu PC Windows, tanpa Docker | PostgreSQL 16, Core API, web dan agent kamera berjalan langsung di Windows. Ikuti [setup, restart dan autostart tanpa Docker](docs/windows-native-edge.md). |
+| Satu PC Windows, dengan Docker | PostgreSQL dan Core API di Docker Desktop; web dan agent di Windows. Ikuti langkah Docker di bawah. |
+| PC kamera lab dengan server sekolah terpisah | Tidak perlu Docker atau database di PC kamera. Ikuti [panduan Windows lab](docs/windows-lab-pilot.md). |
+
+### Instalasi lokal dengan Docker
+
 Prasyarat: Git, Python 3.11+, Node.js/npm sesuai
 [`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2
 yang mendukung `docker compose up --wait --wait-timeout`.
@@ -201,6 +211,22 @@ dapat mereset database berisi akun.
    CLI itu tidak mengeluarkan password sementara dan tidak memaksa rotasi awal.
    Lihat [runbook produksi](docs/deployment.md#3-runbook-ai_edge-server--pc-lab)
    dan [panduan akun staf](docs/first-run-access.md).
+
+### Nyalakan ulang AI Edge di Windows setelah PC mati
+
+Gunakan folder yang sama dengan instalasi awal. Jangan jalankan ulang setup,
+seed admin, atau hapus volume hanya untuk menyalakan aplikasi.
+
+| Instalasi awal | Setelah login Windows | Cara cek |
+| --- | --- | --- |
+| Lokal tanpa Docker | Klik dua kali **Mulai-Presensi-Tanpa-Docker.cmd**. Launcher menyalakan PostgreSQL, Core API dan web, serta agent jika sudah dipasangkan. | Klik **Cek-Presensi-Tanpa-Docker.cmd**. Ikuti [panduan setup dan autostart opsional setelah login](docs/windows-native-edge.md). |
+| Lokal dengan Docker | Klik dua kali **Mulai-Presensi-Lokal.cmd**. Launcher menunggu Docker Desktop Linux, lalu menyalakan PostgreSQL, Core API, web, dan agent yang telah dipasangkan. Jika Docker Desktop belum siap, buka aplikasinya lalu ulangi. | Jalankan `docker compose --project-name presensi-local-dev ps` dari checkout dan buka alamat web yang dicetak launcher. Ganti nama proyek dengan yang dipakai saat setup. |
+| PC yang hanya menjalankan kamera lab | Setelah pairing, klik dua kali **Mulai-Kamera-Lab.cmd**. PostgreSQL, Core API, dan web tetap berjalan di server sekolah, bukan di PC kamera. | Di panel perangkat, pastikan status **Online** dan preview bergerak sebelum presensi. |
+
+Jika container Docker lama sudah dihapus, jalankan
+`.\Mulai-Presensi-Lokal.cmd --compose-project presensi-local-dev` dengan nama
+proyek yang sama seperti saat instalasi awal, agar volume yang masih ada
+bisa dipakai kembali. Restart tidak mengembalikan volume yang sudah dihapus.
 
 ### Wizard kamera lokal vs PC lab dengan Core sekolah
 
