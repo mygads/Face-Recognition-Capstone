@@ -412,7 +412,13 @@ def model_setup(download: bool) -> None:
         )
 
 
+def setup_stage(stage: str) -> None:
+    # The smoke harness accepts only static IDs from its own allowlist.
+    print(f"Native setup stage: {stage}", flush=True)
+
+
 def setup(directory: Path, args: argparse.Namespace) -> int:
+    setup_stage("checkout-state")
     with lock(directory / "runtime.lock"), lock(directory / "commission.lock"):
         file = directory / "settings.json"
         exists = safe_path(file)
@@ -441,6 +447,7 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
                 raise LaunchError(
                     "Existing data without settings; restore settings first."
                 )
+            setup_stage("postgres-binary-check")
             pg_bin = resolve_pg(args.pg_bin)
             cfg = {
                 "version": 1,
@@ -455,12 +462,15 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
                 "bootstrap": secrets.token_urlsafe(24),
             }
             json_write(file, cfg)
+        setup_stage("postgres-binary-check")
         resolve_pg(cfg["bin"])
+        setup_stage("python-venv")
         exe = python_exe(directory)
         if not exe.is_file():
             checked(
                 [sys.executable, "-m", "venv", str(directory / "venv")], timeout=180
             )
+        setup_stage("python-dependencies")
         checked(
             [
                 str(exe),
@@ -479,12 +489,14 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
             show=True,
             label="Python dependencies",
         )
+        setup_stage("web-dependencies")
         checked(
             ["cmd.exe", "/d", "/s", "/c", "npm --prefix apps/web ci"],
             timeout=900,
             show=True,
             label="Web dependencies",
         )
+        setup_stage("web-camera-model")
         checked(
             [
                 "node.exe",
@@ -495,7 +507,9 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
             show=True,
             label="Web camera model",
         )
+        setup_stage("evaluation-models")
         model_setup(not args.skip_model_download)
+        setup_stage("postgres-init")
         if not safe_path(cluster(directory) / "PG_VERSION"):
             # initdb refuses a non-empty or partially initialized directory.
             with tempfile.TemporaryDirectory(dir=directory) as secret_dir:
@@ -516,12 +530,15 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
                     timeout=120,
                     label="Initialize the dedicated native PostgreSQL cluster",
                 )
+        setup_stage("postgres-preflight")
         if pg_running(directory, cfg):
             # Both locks are held. An interrupted setup may be resumed only
             # against this same authenticated private cluster.
             pg_identity(directory, cfg, "postgres")
         try:
+            setup_stage("postgres-start")
             pg_up(directory, cfg)
+            setup_stage("postgres-auth")
             pg_identity(directory, cfg, "postgres")
             present = psql(
                 cfg, "postgres", f"SELECT 1 FROM pg_database WHERE datname = '{NAME}'"
@@ -532,16 +549,24 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
             env = api_env(cfg, bootstrap=True)
             commands = (
                 (
+                    "migrations",
                     "Database migrations",
                     ["-m", "alembic", "-c", "apps/api/alembic.ini", "upgrade", "head"],
                 ),
-                ("Role seeds", ["-m", "presensi_api.db.seed_roles"]),
-                ("Initial admin", ["-m", "presensi_api.auth.bootstrap_admin"]),
+                ("role-seeds", "Role seeds", ["-m", "presensi_api.db.seed_roles"]),
+                (
+                    "admin-bootstrap",
+                    "Initial admin",
+                    ["-m", "presensi_api.auth.bootstrap_admin"],
+                ),
             )
-            for label, tail in commands:
+            for stage, label, tail in commands:
+                setup_stage(stage)
                 checked([str(exe), "-I", *tail], env=env, timeout=120, label=label)
+            setup_stage("postgres-stop")
         finally:
             pg_down(directory, cfg)
+        setup_stage("setup-marker")
         json_write(directory / "setup-ready.json", {"version": 1})
         print("Native setup complete. Existing accounts were not reset.")
         print(f"First admin: admin@local.test; password field (bootstrap): {file}")
@@ -1051,6 +1076,8 @@ def main() -> int:
     if sigbreak is not None and args.action == "start":
         signal.signal(sigbreak, signal.default_int_handler)
     try:
+        if args.action == "setup":
+            setup_stage("state-directory")
         directory = home()
         private_home(directory, create=args.action == "setup")
         if args.action == "setup":

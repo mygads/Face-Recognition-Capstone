@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -56,6 +57,169 @@ class NoRedirect(HTTPRedirectHandler):
 def require(condition: bool, label: str) -> None:
     if not condition:
         raise SmokeError(label)
+
+
+# Report fixed categories only: raw output can contain paths, URLs or secrets.
+DIAGNOSTIC_TAIL_BYTES = 24 * 1024
+SETUP_STAGES = frozenset(
+    {
+        "state-directory",
+        "checkout-state",
+        "postgres-binary-check",
+        "python-venv",
+        "python-dependencies",
+        "web-dependencies",
+        "web-camera-model",
+        "evaluation-models",
+        "postgres-init",
+        "postgres-preflight",
+        "postgres-start",
+        "postgres-auth",
+        "migrations",
+        "role-seeds",
+        "admin-bootstrap",
+        "postgres-stop",
+        "setup-marker",
+    }
+)
+CHECKED_LABELS = frozenset(
+    {
+        "whoami.exe",
+        "icacls.exe",
+        "python.exe",
+        "postgres.exe",
+        "pg_ctl.exe",
+        "initdb.exe",
+        "psql.exe",
+        "Python dependencies",
+        "Web dependencies",
+        "Web camera model",
+        "Checksum-pinned evaluation models",
+        "Initialize the dedicated native PostgreSQL cluster",
+        "Local authenticated PostgreSQL query",
+        "PostgreSQL startup",
+        "PostgreSQL shutdown",
+        "Database migrations",
+        "Role seeds",
+        "Initial admin",
+    }
+)
+EXCEPTION_NAMES = frozenset(
+    {
+        "TimeoutExpired",
+        "CalledProcessError",
+        "OSError",
+        "FileNotFoundError",
+        "PermissionError",
+        "ValueError",
+        "KeyError",
+        "TypeError",
+        "UnicodeDecodeError",
+        "NotADirectoryError",
+        "FileExistsError",
+    }
+)
+GUARD_MESSAGES = {
+    "Could not determine the current Windows account.": "windows-account",
+    "Use PostgreSQL 16 binaries from one distribution.": "postgres-version",
+    "Could not verify this checkout's PostgreSQL process.": "postgres-status",
+    "Database is not from this checkout; no further action taken.": "postgres-identity",
+    "PostgreSQL, API and web must use different ports.": "port-conflict",
+}
+POSTGRES_ISSUES = (
+    (("permission denied", "access is denied"), "permission-denied"),
+    (("sharing violation", "already being used by another process"), "sharing"),
+    (("address already in use", "could not bind"), "bind-failed"),
+    (("authentication failed", "no pg_hba.conf entry"), "authentication-failed"),
+    (("incompatible with server", "incompatible database files"), "incompatible-data"),
+    (("not a database cluster directory", "is not a database cluster"), "invalid-data"),
+    (("not shut down", "abnormal database system shutdown"), "unclean-shutdown"),
+    (("could not start server", "could not launch"), "start-failed"),
+    (("does not shut down", "could not stop server"), "stop-failed"),
+    (("timed out", "timeout expired"), "timeout"),
+    (("fatal:", "panic:"), "fatal"),
+)
+POSTGRES_PROGRESS = (
+    (("database system is shut down", "server stopped"), "stopped"),
+    (("ready to accept connections", "server started"), "ready"),
+    (("waiting for server to start", "starting postgresql"), "starting"),
+)
+
+
+def diagnostic_tail(path: Path) -> str:
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & 0x400
+        ):
+            return ""
+        with path.open("rb") as source:
+            end = source.seek(0, os.SEEK_END)
+            offset = max(0, end - DIAGNOSTIC_TAIL_BYTES)
+            source.seek(offset)
+            data = source.read(DIAGNOSTIC_TAIL_BYTES)
+    except OSError:
+        return ""
+    if offset:
+        _, _, data = data.partition(b"\n")
+    return data.decode("utf-8", errors="replace")
+
+
+def launcher_diagnostics(log: str) -> tuple[str, str]:
+    stage, issue = "unknown", "unclassified"
+    for raw in reversed(log.splitlines()):
+        line = raw.strip()
+        if stage == "unknown" and line.startswith("Native setup stage: "):
+            candidate = line.removeprefix("Native setup stage: ")
+            if candidate in SETUP_STAGES:
+                stage = candidate
+        if issue == "unclassified":
+            if line.startswith("Native AI Edge: "):
+                guard = GUARD_MESSAGES.get(line.removeprefix("Native AI Edge: "))
+                if guard is not None:
+                    issue = guard
+            match = re.match(
+                r"^Native AI Edge: ([\w .-]{1,64}) failed \(exit (-?\d{1,10})\)\."
+                r"(?:$| See )",
+                line,
+                flags=re.ASCII,
+            )
+            if match and match[1] in CHECKED_LABELS:
+                issue = f"{match[1]} exit {int(match[2])}"
+            failure = re.fullmatch(
+                r"Native AI Edge failed \(([A-Za-z]+)\)\. Check local logs\.", line
+            )
+            if failure and failure[1] in EXCEPTION_NAMES:
+                issue = failure[1]
+        if stage != "unknown" and issue != "unclassified":
+            break
+    return stage, issue
+
+
+def postgres_diagnostics(log: str) -> str:
+    progress = "unavailable"
+    for raw in reversed(log.splitlines()):
+        line = raw.lower()
+        for phrases, issue in POSTGRES_ISSUES:
+            if any(phrase in line for phrase in phrases):
+                return issue
+        if progress == "unavailable":
+            for phrases, candidate in POSTGRES_PROGRESS:
+                if any(phrase in line for phrase in phrases):
+                    progress = candidate
+                    break
+    return progress
+
+
+def report_setup_diagnostics(log: Path, state: Path, code: int) -> None:
+    stage, issue = launcher_diagnostics(diagnostic_tail(log))
+    control = postgres_diagnostics(diagnostic_tail(state / "postgres-control.log"))
+    server = postgres_diagnostics(diagnostic_tail(state / "postgres.log"))
+    print(
+        f"Native setup diagnostics: exit={code}; stage={stage}; launcher={issue}; "
+        f"pg_ctl={control}; postgres={server}",
+        file=sys.stderr,
+    )
 
 
 def extract(archive: Path, target: Path) -> None:
@@ -231,7 +395,8 @@ class Harness:
             (self.checkout / LAUNCHER).is_file(),
             "Native launcher is not in the committed candidate HEAD.",
         )
-        with (self.temp / "setup.log").open("wb") as log:
+        setup_log = self.temp / "setup.log"
+        with setup_log.open("wb") as log:
             setup = subprocess.run(
                 self.command(
                     "setup",
@@ -253,10 +418,9 @@ class Harness:
                 timeout=2200,
                 check=False,
             )
-        require(
-            setup.returncode == 0,
-            "Native setup failed; inspect setup.log locally.",
-        )
+        if setup.returncode != 0:
+            report_setup_diagnostics(setup_log, self.state, setup.returncode)
+            raise SmokeError("Native setup failed; inspect setup.log locally.")
         require((self.state / "setup-ready.json").is_file(), "Setup marker missing.")
         self.ensure_stopped(binary)
         cfg = json.loads((self.state / "settings.json").read_bytes())
