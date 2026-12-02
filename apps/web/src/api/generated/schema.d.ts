@@ -4285,6 +4285,52 @@ export interface components {
              */
             password_change_required: boolean;
         };
+        /**
+         * KioskDisplaySnapshot
+         * @description Paired kiosk polling may include a recent confirmed repeat scan.
+         */
+        KioskDisplaySnapshot: {
+            /**
+             * Laboratory Id
+             * Format: uuid
+             */
+            laboratory_id: string;
+            /** Laboratory Name */
+            laboratory_name: string;
+            /** Session Id */
+            session_id?: string | null;
+            /** Subject */
+            subject?: string | null;
+            /** Class Name */
+            class_name?: string | null;
+            /** Status */
+            status?: string | null;
+            /** Opened At */
+            opened_at?: string | null;
+            /**
+             * Present Count
+             * @default 0
+             */
+            present_count: number;
+            /**
+             * Late Count
+             * @default 0
+             */
+            late_count: number;
+            /**
+             * Total Roster
+             * @default 0
+             */
+            total_roster: number;
+            /**
+             * Students
+             * @default []
+             */
+            students: components["schemas"]["PublicDisplayStudent"][];
+            spotlight?: components["schemas"]["KioskSpotlight"] | null;
+            /** Server Time */
+            server_time: string;
+        };
         /** KioskSpotlight */
         KioskSpotlight: {
             /** Full Name */
@@ -4306,6 +4352,13 @@ export interface components {
              * @default null
              */
             source: string | null;
+            /**
+             * Already Recorded
+             * @default false
+             */
+            already_recorded: boolean;
+            /** Observed At */
+            observed_at?: string | null;
         };
         /**
          * KioskLiveUpdate
@@ -17819,7 +17872,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PublicDisplayResponse"];
+                    "application/json": components["schemas"]["KioskDisplaySnapshot"];
                 };
             };
             /** @description The request could not be processed. */
