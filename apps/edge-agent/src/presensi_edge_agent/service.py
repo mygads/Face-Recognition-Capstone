@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Literal, Protocol
@@ -121,6 +122,8 @@ class EdgeService:
         self._latest_frame: object | None = None
         self._latest_frame_at = 0.0
         self._latest_frame_at_utc: datetime | None = None
+        self._latest_frame_attendance_epoch = 0
+        self._processed_attendance_epoch = 0
         self._frame_sequence = 0
         self._camera_generation = 0
         self._decision_policy_epoch = 0
@@ -290,7 +293,14 @@ class EdgeService:
                 captured = self._next_camera_frame(last_sequence)
                 if captured is None:
                     continue
-                last_sequence, frame, _, captured_at_utc, generation = captured
+                (
+                    last_sequence,
+                    frame,
+                    _,
+                    captured_at_utc,
+                    generation,
+                    attendance_epoch,
+                ) = captured
                 if frame is None or not self._camera_generation_is_current(generation):
                     continue
                 if (
@@ -316,6 +326,7 @@ class EdgeService:
                         frame,
                         captured_at=captured_at_utc,
                         camera_generation=generation,
+                        attendance_epoch=attendance_epoch,
                     )
                 except Exception as exc:
                     self.recognizer.reset()
@@ -406,6 +417,7 @@ class EdgeService:
                         )
                     if not self._camera_generation_is_current(generation):
                         continue
+                    attendance_epoch, _ = self._attendance_state()
                     ok, frame, read_duration_ms = read_camera_frame(self.camera)
                     captured_at = time.monotonic()
                     # Use the time the camera read completed for attendance.
@@ -431,6 +443,7 @@ class EdgeService:
                             captured_at=captured_at,
                             captured_at_utc=captured_at_utc,
                             camera_generation=generation,
+                            attendance_epoch=attendance_epoch,
                         )
                     if self.performance is not None:
                         self.performance.maybe_log()
@@ -474,7 +487,7 @@ class EdgeService:
             captured = self._next_camera_frame(last_sequence)
             if captured is None:
                 continue
-            last_sequence, frame, captured_at, _, generation = captured
+            last_sequence, frame, captured_at, _, generation, _ = captured
             if frame is None or not self._camera_generation_is_current(generation):
                 preview.clear_frame()
                 continue
@@ -498,6 +511,7 @@ class EdgeService:
         captured_at: float | None = None,
         captured_at_utc: datetime | None = None,
         camera_generation: int | None = None,
+        attendance_epoch: int = 0,
     ) -> None:
         with self._frame_condition:
             if frame is None:
@@ -513,12 +527,13 @@ class EdgeService:
             self._latest_frame_at_utc = (
                 None if frame is None else captured_at_utc or datetime.now(UTC)
             )
+            self._latest_frame_attendance_epoch = attendance_epoch
             self._frame_sequence += 1
             self._frame_condition.notify_all()
 
     def _next_camera_frame(
         self, last_sequence: int
-    ) -> tuple[int, object | None, float, datetime | None, int] | None:
+    ) -> tuple[int, object | None, float, datetime | None, int, int] | None:
         with self._frame_condition:
             self._frame_condition.wait_for(
                 lambda: (
@@ -534,6 +549,7 @@ class EdgeService:
                 self._latest_frame_at,
                 self._latest_frame_at_utc,
                 self._camera_generation,
+                self._latest_frame_attendance_epoch,
             )
 
     def _camera_generation_is_current(self, generation: int | None) -> bool:
@@ -680,13 +696,33 @@ class EdgeService:
         self._last_camera_metrics_publish = now
         preview.update_camera_metrics(self.camera_metrics.snapshot())
 
+    def _attendance_state(self) -> tuple[int, bool]:
+        if self.preview is not None:
+            with self.preview.attendance_gate() as state:
+                return state
+        return 0, False
+
     def _process_frame(
         self,
         frame: object,
         *,
         captured_at: datetime | None = None,
         camera_generation: int | None = None,
+        attendance_epoch: int | None = None,
     ) -> None:
+        current_epoch, camera_test = self._attendance_state()
+        if current_epoch != self._processed_attendance_epoch:
+            # No temporal recognition evidence carries across test mode.
+            self.recognizer.reset()
+            if self._calibration_recognizer is not None:
+                self._calibration_recognizer.reset()
+            self._last_decision = None
+            self._queue_full_retry = None
+            self._processed_attendance_epoch = current_epoch
+        if camera_test or (
+            attendance_epoch is not None and attendance_epoch != current_epoch
+        ):
+            return
         bundle = self.cache.current()
         if bundle is None:
             session_ended = self._active_session_id is not None
@@ -850,7 +886,8 @@ class EdgeService:
             return
         decision = self.recognizer.process(frame, self._gallery, captured_at)
         if (
-            policy_epoch != self._decision_policy_epoch
+            self._attendance_state() != (current_epoch, False)
+            or policy_epoch != self._decision_policy_epoch
             or not self._camera_generation_is_current(camera_generation)
         ):
             return
@@ -921,9 +958,19 @@ class EdgeService:
             # Publish "pending" before the sync worker may publish a terminal
             # reply, and only after this generation durably queues the event.
             # Neither lock protects model work or network I/O.
-            with self._preview_attendance_lock, self._frame_condition:
+            gate = (
+                self.preview.attendance_gate()
+                if self.preview is not None
+                else nullcontext((0, False))
+            )
+            with (
+                self._preview_attendance_lock,
+                self._frame_condition,
+                gate as admission,
+            ):
                 if (
-                    policy_epoch != self._decision_policy_epoch
+                    admission != (current_epoch, False)
+                    or policy_epoch != self._decision_policy_epoch
                     or not self._camera_generation_is_current(camera_generation)
                 ):
                     return

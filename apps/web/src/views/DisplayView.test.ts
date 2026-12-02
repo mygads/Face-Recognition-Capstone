@@ -1367,7 +1367,7 @@ describe('DisplayView sinyal agent lokal', () => {
     const w = await mountLiveBoard(hint)
     try {
       expect(w.text()).toContain('1 wajah')
-      expect(w.get('[data-testid="display-face-guide"]').text()).toBe(
+      expect(w.get('[data-testid="display-face-guide"]').text()).toContain(
         'Bingkai dan titik panduan bukan hasil presensi.',
       )
       expect(w.findAll('[data-testid^="face-mark-"]')).toHaveLength(1)
@@ -1393,7 +1393,7 @@ describe('DisplayView sinyal agent lokal', () => {
     }
   })
 
-  it('shows five optional points only over the matching live face on a paired kiosk', async () => {
+  it('starts five guide points by default only over a matching live face', async () => {
     vi.useFakeTimers()
     const box = { x: 0.2, y: 0.1, width: 0.6, height: 0.75, acceptable: true, role: 'primary' }
     const hint = {
@@ -1411,13 +1411,12 @@ describe('DisplayView sinyal agent lokal', () => {
     const video = '[data-testid="display-agent-video"]'
     const visualFace = { ...box, landmarks: Array.from({ length: 478 }, () => [0.5, 0.5]) }
     try {
-      expect(w.find(toggle).exists()).toBe(false)
-      await w.get(video).trigger('load')
-      expect(w.get(toggle).attributes('aria-pressed')).toBe('false')
+      expect(w.get('[data-testid="display-guide-status"]').text()).toContain('Menunggu video')
       expect(createVisualWorker).not.toHaveBeenCalled()
-
-      await w.get(toggle).trigger('click')
+      await w.get(video).trigger('load')
+      expect(w.get(toggle).attributes('aria-pressed')).toBe('true')
       expect(createVisualWorker).toHaveBeenCalledExactlyOnceWith({ frameIntervalMs: 250 })
+      expect(w.get('[data-testid="display-guide-status"]').text()).toContain('tengah bingkai')
       publishVisualFaces([visualFace])
       await flushPromises()
       expect(w.get(dots).findAll('circle')).toHaveLength(5)
@@ -1439,6 +1438,7 @@ describe('DisplayView sinyal agent lokal', () => {
       expect(stopVisualWorker).toHaveBeenCalledTimes(1)
       expect(w.find(dots).exists()).toBe(false)
       expect(w.find('[data-testid="face-overlay"]').exists()).toBe(false)
+      expect(w.get('[data-testid="display-guide-status"]').text()).toContain('Berdiri sendiri')
 
       hint.face_count = 1
       hint.faces = [box]
@@ -1455,7 +1455,17 @@ describe('DisplayView sinyal agent lokal', () => {
       expect(w.find(dots).exists()).toBe(false)
       await w.get(toggle).trigger('click')
       expect(stopVisualWorker).toHaveBeenCalledTimes(2)
+      expect(w.get(toggle).attributes('aria-pressed')).toBe('false')
+      expect(w.get('[data-testid="display-guide-status"]').text()).toContain('dimatikan')
       expect(w.find(dots).exists()).toBe(false)
+
+      FakeEventSource.instances[0].emit('snapshot', {
+        ...snapshot,
+        session_id: 'next-session',
+      })
+      await flushPromises()
+      expect(w.get(toggle).attributes('aria-pressed')).toBe('true')
+      expect(createVisualWorker).toHaveBeenCalledTimes(3)
     } finally {
       w.unmount()
       vi.useRealTimers()

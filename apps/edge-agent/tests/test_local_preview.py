@@ -68,10 +68,17 @@ def _request(
 
 
 def _start_preview(
-    monkeypatch: pytest.MonkeyPatch, roles: list[str] | None = None
+    monkeypatch: pytest.MonkeyPatch,
+    roles: list[str] | None = None,
+    *,
+    device_id: UUID | None = None,
 ) -> tuple[LocalCameraPreview, int, str]:
     config = load_config(EXAMPLE_CONFIG)
-    config = replace(config, preview=replace(config.preview, port=_free_port()))
+    config = replace(
+        config,
+        device_id=device_id if device_id is not None else config.device_id,
+        preview=replace(config.preview, port=_free_port()),
+    )
     monkeypatch.setattr(
         httpx,
         "get",
@@ -1358,3 +1365,113 @@ def test_calibration_refresh_keeps_only_samples_of_current_gallery(
         )
     finally:
         preview.stop()
+
+
+def test_explicit_camera_test_lease_suppresses_attendance_only_until_last_viewer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = UUID(int=1234)
+    preview, port, legacy = _start_preview(monkeypatch, ["ADMIN"], device_id=device)
+    path = "/v1/session?purpose=camera-preview"
+
+    def test_request(expected_device: str | None) -> HTTPResponse:
+        headers = {
+            "Origin": ORIGIN,
+            "Authorization": "Bearer synthetic-operator-token",
+        }
+        if expected_device is not None:
+            headers["X-Presensi-Preview-Device-ID"] = expected_device
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            headers=headers,
+            method="POST",
+        )
+        return cast(HTTPResponse, urllib.request.urlopen(req, timeout=2))
+
+    def open_test() -> str:
+        with test_request(str(device)) as response:
+            assert response.status == 201
+            assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
+            result = json.load(response)
+            assert result["attendance_suppressed"] is True
+            return str(result["preview_token"])
+
+    try:
+        with _request(port, path, method="OPTIONS") as response:
+            assert response.status == 204
+            assert response.headers["Access-Control-Allow-Origin"] == ORIGIN
+            assert (
+                "X-Presensi-Preview-Device-ID"
+                in response.headers["Access-Control-Allow-Headers"]
+            )
+        for expected, status, reason in (
+            (None, 400, "preview_device_required"),
+            ("not-a-uuid", 400, "invalid_preview_device_id"),
+            (str(UUID(int=5678)), 409, "preview_device_mismatch"),
+        ):
+            with pytest.raises(urllib.error.HTTPError) as rejected:
+                test_request(expected)
+            assert rejected.value.code == status
+            assert json.load(rejected.value)["error"] == reason
+            assert preview.status()["attendance_suppressed"] is False
+        with pytest.raises(urllib.error.HTTPError) as unauthorized:
+            _request(port, path, method="POST")
+        assert unauthorized.value.code == 401
+        assert preview.status()["attendance_suppressed"] is False
+        preview.update_status(
+            camera_open=True, session_active=True, display_name="Synthetic Student"
+        )
+        preview.update_attendance_result("pending")
+        first = open_test()
+        second = open_test()
+        status = json.loads(_request(port, "/v1/status", token=first).read())
+        assert status["attendance_suppressed"] is True
+        assert status["recognition_state"] == "diagnostic_only"
+        assert status["display_name"] is None
+        assert status["attendance_result"] is None
+        assert "calibration" not in status
+        assert preview.kiosk_hint()["attendance_result"] is None
+        _request(port, "/v1/session", method="DELETE", token=first).close()
+        assert preview.status()["attendance_suppressed"] is True
+        with preview._lock:
+            preview._sessions[second] = time.monotonic() - 1
+        status = json.loads(_request(port, "/v1/status", token=legacy).read())
+        assert status["attendance_suppressed"] is False
+        assert preview.has_active_viewer() is True
+    finally:
+        preview.stop()
+
+
+@pytest.mark.parametrize("end", ["revoke", "expire"])
+def test_late_stream_renewal_never_revives_camera_test_token(end: str) -> None:
+    preview = LocalCameraPreview(load_config(EXAMPLE_CONFIG))
+    token = "synthetic-test-lease"
+    preview._open_session(token, camera_test=True)
+    assert preview._renew_session(token)
+    assert preview.status()["attendance_suppressed"] is True
+
+    # The stream was authorized and is now writing a frame outside the lock.
+    if end == "revoke":
+        preview._close_session(token)
+    else:
+        with preview._lock:
+            preview._sessions[token] = time.monotonic() - 1
+    # This is the same renewal invoked after the socket write completes.
+    assert not preview._renew_session(token)
+    assert token not in preview._sessions
+    assert preview.status()["attendance_suppressed"] is False
+    assert not preview.has_active_viewer()
+
+
+def test_renewal_at_expiry_boundary_keeps_test_purpose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preview = LocalCameraPreview(load_config(EXAMPLE_CONFIG))
+    token = "synthetic-test-lease"
+    preview._open_session(token, camera_test=True)
+    boundary = preview._sessions[token]
+    clock = iter([boundary - 0.001, boundary + 0.001])
+    with monkeypatch.context() as controls:
+        controls.setattr(time, "monotonic", lambda: next(clock, boundary + 0.001))
+        assert preview._renew_session(token)
+        assert preview.status()["attendance_suppressed"] is True

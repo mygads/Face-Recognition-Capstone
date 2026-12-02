@@ -75,7 +75,7 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
       json: {
         items: [
           {
-            device_id: 'synthetic-camera-device',
+            device_id: '00000000-0000-4000-8000-000000000001',
             name: 'Synthetic camera',
             laboratory_id: 'synthetic-lab',
             deployment_profile: 'AI_EDGE',
@@ -100,17 +100,24 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
     )
     const headers = {
       'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Presensi-Preview-Token',
+      'Access-Control-Allow-Headers':
+        'Authorization, Content-Type, X-Presensi-Preview-Token, X-Presensi-Preview-Device-ID',
       'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
       'Cache-Control': 'no-store',
     }
     if (request.method() === 'OPTIONS') {
       await route.fulfill({ status: 204, headers })
-    } else if (request.url().endsWith('/v1/session') && request.method() === 'POST') {
+    } else if (
+      request.url().endsWith('/v1/session?purpose=camera-preview') &&
+      request.method() === 'POST'
+    ) {
+      expect(request.headers()['x-presensi-preview-device-id']).toBe(
+        '00000000-0000-4000-8000-000000000001',
+      )
       await route.fulfill({
         status: 201,
         headers,
-        json: { preview_token: 'synthetic-local-preview-token' },
+        json: { preview_token: 'synthetic-local-preview-token', attendance_suppressed: true },
       })
     } else if (request.url().includes('/v1/stream?')) {
       await route.fulfill({
@@ -129,15 +136,15 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
         status: 200,
         headers,
         json: {
-          device_id: 'synthetic-camera-device',
+          device_id: '00000000-0000-4000-8000-000000000001',
           camera_open: true,
           session_active: true,
           recognition_state: recognitionState,
-          display_name: 'Yoga',
+          display_name: 'Siswa Sintetis',
           diagnostic_candidate:
             recognitionState === 'waiting_for_calibration'
               ? {
-                  display_name: 'Yoga',
+                  display_name: 'Siswa Sintetis',
                   class_name: 'MIPA 1',
                   similarity: 0.902,
                   updated_at: Date.now() / 1000,
@@ -170,7 +177,7 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
             ? {
                 decision: 'recorded',
                 attendance_status: 'present',
-                display_name: 'Yoga',
+                display_name: 'Siswa Sintetis',
                 updated_at: Date.now() / 1000,
               }
             : null,
@@ -199,43 +206,36 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
   }
 }
 
-test('AI_EDGE dashboard shows its single preview and accepted student identity', async ({
+test('AI_EDGE camera test displays quality but no classroom identity or attendance', async ({
   page,
   baseURL,
 }) => {
   const preview = await openSyntheticPreview(page, baseURL)
+  const section = page.getByTestId('camera-preview-page')
+  const stream = page.getByTestId('preview-stream-img')
   await expect(page.getByRole('heading', { name: 'Preview Kamera Presensi' })).toBeVisible()
-  await expect(page.getByRole('img', { name: 'Preview langsung kamera presensi' })).toBeVisible()
-  // Fixture frame berukuran 1×1 px, jadi mesh wajah lokal memang tidak dapat dibuat.
+  await expect(stream).toBeVisible()
+  // The 1×1 px synthetic image does not produce a mesh.
   await expect(page.getByTestId('face-overlay')).toHaveCount(0)
   await expect(page.getByText('Wajah terlihat jelas', { exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Yoga' })).toBeVisible()
-  await expect(page.getByRole('link', { name: 'Atur kualitas & pengenalan' })).toBeVisible()
-  const candidatePanel = page.locator('.camera-preview-view__candidate')
-  await expect(candidatePanel).toContainText('Nama kandidat · menunggu konfirmasi')
-  await expect(candidatePanel).toContainText('Yoga')
-  await expect(candidatePanel).toContainText('MIPA 1')
-  await expect(candidatePanel).not.toContainText(/90\.2|similarity/i)
-  await expect(page.getByRole('heading', { name: 'Uji kecocokan kamera' })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Atur kualitas kamera' })).toBeVisible()
+  await expect(section).not.toContainText('Siswa Sintetis')
+  await expect(section).not.toContainText('MIPA 1')
+  await expect(page.getByRole('link', { name: 'Buka sesi presensi' })).toHaveCount(0)
   await expect(page.getByRole('button', { name: /Ambil sampel/ })).toHaveCount(0)
 
   await page.getByRole('button', { name: 'Layar penuh' }).click()
-  await expect(candidatePanel).toContainText('Yoga')
+  await expect(stream).toBeVisible()
+  await expect(section).not.toContainText('Siswa Sintetis')
   await page.getByRole('button', { name: 'Keluar layar penuh' }).click()
-  await expect(candidatePanel).toContainText('Yoga')
 
+  const nextStatus = page.waitForResponse((response) => response.url().endsWith('/v1/status'))
   preview.accept()
-  await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
-  await expect(page.getByTestId('preview-stream-img')).toHaveCount(1)
-
-  await page.getByRole('button', { name: 'Layar penuh' }).click()
-  await expect(page.locator('.camera-preview-view__layout')).toBeVisible()
-  await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
   preview.record()
-  await expect(page.getByRole('heading', { name: 'Yoga' })).toBeVisible({
-    timeout: 5000,
-  })
-  await expect(page.getByText('Presensi sudah tercatat sebagai hadir.')).toBeVisible()
+  await nextStatus
+  await expect(stream).toHaveCount(1)
+  await expect(section).not.toContainText('Siswa Sintetis')
+  await expect(section).not.toContainText('Presensi sudah tercatat')
 })
 
 test('AI_EDGE preview keeps video live if its mesh worker fails and retries only the overlay', async ({
@@ -255,19 +255,17 @@ test('AI_EDGE preview keeps video live if its mesh worker fails and retries only
       }
     }
   })
-  const preview = await openSyntheticPreview(page, baseURL)
+  await openSyntheticPreview(page, baseURL)
 
   const stream = page.getByTestId('preview-stream-img')
   const before = await stream.getAttribute('src')
   const warning = page.getByTestId('preview-mesh-unavailable')
-  await expect(warning).toContainText('Status presensi tidak berubah.')
+  await expect(warning).toContainText('Video tetap bisa dipakai untuk mengecek kamera.')
   await expect(stream).toBeVisible()
   await expect(page.getByTestId('face-overlay')).toHaveCount(0)
   await page.getByRole('button', { name: 'Coba ulang garis bantu' }).click()
   await expect(warning).toHaveCount(0)
   expect(await stream.getAttribute('src')).toBe(before)
-  preview.accept()
-  await expect(page.getByText('Identitas cocok · menunggu konfirmasi server')).toBeVisible()
 })
 
 test('lab preview opens when static AbortSignal composition helpers are unavailable', async ({

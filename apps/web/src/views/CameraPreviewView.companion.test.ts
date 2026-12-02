@@ -38,7 +38,7 @@ vi.mock('../api/client', () => ({
   listDevices: vi.fn(async () => ({
     items: [
       {
-        device_id: 'dev-1',
+        device_id: '00000000-0000-4000-8000-000000000001',
         name: 'Kamera Lab 1',
         laboratory_id: 'lab-1',
         laboratory_name: 'LAB-1',
@@ -46,7 +46,7 @@ vi.mock('../api/client', () => ({
         health_status: 'healthy',
       },
       {
-        device_id: 'dev-2',
+        device_id: '00000000-0000-4000-8000-000000000002',
         name: 'Kamera Lab 2',
         laboratory_id: 'lab-1',
         laboratory_name: 'LAB-1',
@@ -84,9 +84,9 @@ describe('camera preview confidence companion', () => {
   })
 
   it('selects the camera explicitly requested by the setup link even beyond the first page', async () => {
-    mockRouteQuery.value = { device: 'dev-101', lab: 'lab-last' }
+    mockRouteQuery.value = { device: '00000000-0000-4000-8000-000000000101', lab: 'lab-last' }
     const all = Array.from({ length: 101 }, (_, n) => ({
-      device_id: 'dev-' + (n + 1),
+      device_id: `00000000-0000-4000-8000-${String(n + 1).padStart(12, '0')}`,
       name: 'Kamera QA ' + (n + 1),
       laboratory_id: n === 100 ? 'lab-last' : 'lab-first',
     }))
@@ -108,9 +108,9 @@ describe('camera preview confidence companion', () => {
       await flushPromises()
       expect(
         wrapper.get<HTMLSelectElement>('[data-testid="preview-device-select"]').element.value,
-      ).toBe('dev-101')
+      ).toBe('00000000-0000-4000-8000-000000000101')
       expect(replaceRoute).toHaveBeenCalledExactlyOnceWith({
-        query: { device: 'dev-101', lab: 'lab-last' },
+        query: { device: '00000000-0000-4000-8000-000000000101', lab: 'lab-last' },
       })
       expect(vi.mocked(listDevices).mock.calls.map(([query]) => query)).toEqual([
         { limit: 100, offset: 0, is_active: true, deployment_profile: 'AI_EDGE' },
@@ -123,25 +123,29 @@ describe('camera preview confidence companion', () => {
 
   it('never silently substitutes an available device for an unavailable deep link', async () => {
     mockRouteQuery.value = { device: 'dev-unavailable', lab: 'lab-missing' }
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => ({ ok: false, status: 503 })),
-    )
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', fetchMock)
     const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
     try {
       await flushPromises()
+      expect(fetchMock).not.toHaveBeenCalled()
       expect(wrapper.get('[data-testid="preview-requested-device-unavailable"]').text()).toContain(
         'tidak tersedia',
       )
       const picker = wrapper.get<HTMLSelectElement>('[data-testid="preview-device-select"]')
       expect(picker.element.value).toBe('')
       expect(replaceRoute).not.toHaveBeenCalled()
-      await picker.setValue('dev-2')
+      await picker.setValue('00000000-0000-4000-8000-000000000002')
+      await flushPromises()
+      const post = fetchMock.mock.calls.find(([, init]) => init?.method === 'POST')
+      expect(new Headers(post?.[1]?.headers).get('X-Presensi-Preview-Device-ID')).toBe(
+        '00000000-0000-4000-8000-000000000002',
+      )
       expect(wrapper.find('[data-testid="preview-requested-device-unavailable"]').exists()).toBe(
         false,
       )
       expect(replaceRoute).toHaveBeenCalledExactlyOnceWith({
-        query: { device: 'dev-2', lab: 'lab-1' },
+        query: { device: '00000000-0000-4000-8000-000000000002', lab: 'lab-1' },
       })
     } finally {
       wrapper.unmount()
@@ -154,30 +158,50 @@ describe('camera preview confidence companion', () => {
       history: createMemoryHistory(),
       routes: [{ path: '/preview', component: CameraPreviewView }],
     })
-    await router.push('/preview?device=dev-1&lab=lab-1')
+    await router.push('/preview?device=00000000-0000-4000-8000-000000000001&lab=lab-1')
     await router.isReady()
+    const requests: string[] = []
+    let leaseNumber = 0
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string, init?: RequestInit) => {
-        if (init?.method === 'POST')
-          return new Response(JSON.stringify({ preview_token: 'synthetic' }))
-        return new Response(JSON.stringify({ device_id: 'dev-1', camera_open: true }))
+        if (init?.method === 'POST') {
+          const id = new Headers(init.headers).get('X-Presensi-Preview-Device-ID')
+          requests.push('POST ' + id)
+          if (id === '00000000-0000-4000-8000-000000000002')
+            return new Response(null, { status: 409 })
+          return new Response(
+            JSON.stringify({
+              preview_token: 'synthetic-' + ++leaseNumber,
+              attendance_suppressed: true,
+            }),
+          )
+        }
+        if (init?.method === 'DELETE') {
+          requests.push('DELETE ' + new Headers(init.headers).get('X-Presensi-Preview-Token'))
+          return new Response(null, { status: 204 })
+        }
+        return new Response(
+          JSON.stringify({ device_id: '00000000-0000-4000-8000-000000000001', camera_open: true }),
+        )
       }),
     )
     const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia(), router] } })
     try {
       await flushPromises()
       const selection = wrapper.get('select').element as HTMLSelectElement
-      expect(selection.value).toBe('dev-1')
+      expect(selection.value).toBe('00000000-0000-4000-8000-000000000001')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(true)
-      await router.push('/preview?device=dev-2&lab=lab-1')
+      await router.push('/preview?device=00000000-0000-4000-8000-000000000002&lab=lab-1')
       await flushPromises()
-      expect(selection.value).toBe('dev-2')
+      expect(selection.value).toBe('00000000-0000-4000-8000-000000000002')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
-      expect(wrapper.text()).toContain('Agent pada komputer ini milik Kamera Lab 1')
+      expect(wrapper.text()).toContain(
+        'Agent pada komputer ini tidak terpasang untuk perangkat yang dipilih',
+      )
       router.back()
       await flushPromises()
-      expect(selection.value).toBe('dev-1')
+      expect(selection.value).toBe('00000000-0000-4000-8000-000000000001')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(true)
       await router.push('/preview?device=dev-unknown&lab=missing-lab')
       await flushPromises()
@@ -185,14 +209,90 @@ describe('camera preview confidence companion', () => {
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
       expect(router.currentRoute.value.query).toEqual({ device: 'dev-unknown', lab: 'missing-lab' })
       expect(listDevices).toHaveBeenCalledOnce()
+      expect(requests).toEqual([
+        'POST 00000000-0000-4000-8000-000000000001',
+        'DELETE synthetic-1',
+        'POST 00000000-0000-4000-8000-000000000002',
+        'POST 00000000-0000-4000-8000-000000000001',
+        'DELETE synthetic-2',
+      ])
     } finally {
       wrapper.unmount()
       realRouter.enabled = false
     }
   })
 
+  it.each([
+    ['127.0.0.1', 'not-a-device-uuid'],
+    ['192.168.5.28', '00000000-0000-4000-8000-000000000001'],
+  ])('never calls loopback for %s with catalog entry %s', async (hostname, deviceId) => {
+    const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
+    Object.defineProperty(window, 'location', { value: { hostname }, configurable: true })
+    vi.mocked(listDevices).mockResolvedValueOnce({
+      items: [{ device_id: deviceId, name: 'Synthetic camera' }],
+      pagination: { limit: 100, offset: 0, total: 1 },
+    } as Awaited<ReturnType<typeof listDevices>>)
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    try {
+      await flushPromises()
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
+    }
+  })
+
+  it('closes an old device lease returned after changing to a mismatched device', async () => {
+    let finishOldLease!: (response: Response) => void
+    const oldLease = new Promise<Response>((resolve) => (finishOldLease = resolve))
+    const closed: (string | null)[] = []
+    const fetchMock = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      const headers = new Headers(init?.headers)
+      if (init?.method === 'DELETE') {
+        closed.push(headers.get('X-Presensi-Preview-Token'))
+        return new Response(null, { status: 204 })
+      }
+      if (
+        init?.method === 'POST' &&
+        headers.get('X-Presensi-Preview-Device-ID') === '00000000-0000-4000-8000-000000000001'
+      )
+        return oldLease
+      return new Response(null, { status: 409 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    try {
+      await flushPromises()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      await wrapper
+        .get('[data-testid="preview-device-select"]')
+        .setValue('00000000-0000-4000-8000-000000000002')
+      await flushPromises()
+      expect(wrapper.text()).toContain('Perangkat kamera berbeda')
+      finishOldLease(
+        new Response(
+          JSON.stringify({
+            preview_token: 'late-lease',
+            attendance_suppressed: true,
+          }),
+          { status: 201 },
+        ),
+      )
+      await flushPromises()
+      expect(closed).toEqual(['late-lease'])
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('Perangkat kamera berbeda')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('retries a failed catalog read without discarding the requested camera', async () => {
-    mockRouteQuery.value = { device: 'dev-2', lab: 'lab-1' }
+    mockRouteQuery.value = { device: '00000000-0000-4000-8000-000000000002', lab: 'lab-1' }
     vi.mocked(listDevices).mockRejectedValueOnce(new Error('Temporary'))
     vi.stubGlobal(
       'fetch',
@@ -206,7 +306,7 @@ describe('camera preview confidence companion', () => {
       await flushPromises()
       expect(
         wrapper.get<HTMLSelectElement>('[data-testid="preview-device-select"]').element.value,
-      ).toBe('dev-2')
+      ).toBe('00000000-0000-4000-8000-000000000002')
     } finally {
       wrapper.unmount()
     }
@@ -220,11 +320,137 @@ describe('camera preview confidence companion', () => {
     const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
     try {
       await flushPromises()
-      const summary = wrapper.get('[aria-label="Status pengenalan siswa"]')
+      const summary = wrapper.get('[aria-label="Status uji kamera"]')
       expect(summary.text()).toContain('Status belum tersedia')
       expect(summary.text()).not.toContain('Tidak terhubung')
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it.each([undefined, false, 'true'])(
+    'closes unprotected initial leases and never reads camera data (guarantee %s)',
+    async (guarantee) => {
+      vi.useFakeTimers()
+      const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
+      Object.defineProperty(window, 'location', {
+        value: { hostname: '127.0.0.1' },
+        configurable: true,
+        writable: true,
+      })
+      const calls: string[] = []
+      const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = new URL(String(input))
+        calls.push(`${init?.method ?? 'GET'} ${url.pathname}${url.search}`)
+        if (init?.method === 'POST') {
+          expect(new Headers(init.headers).get('X-Presensi-Preview-Device-ID')).toBe(
+            '00000000-0000-4000-8000-000000000001',
+          )
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({
+              preview_token: 'legacy-token',
+              attendance_suppressed: guarantee,
+            }),
+          }
+        }
+        const token = new Headers(init?.headers).get('X-Presensi-Preview-Token')
+        expect(token).toBe('legacy-token')
+        return { ok: true, status: 204 }
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+      try {
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(10_000)
+        expect(calls).toEqual(['POST /v1/session?purpose=camera-preview', 'DELETE /v1/session'])
+        expect(wrapper.find('[data-testid="camera-frame"] img').exists()).toBe(false)
+        expect(wrapper.find('[data-testid="face-overlay"]').exists()).toBe(false)
+        expect(wrapper.text()).toContain('Perbarui agent AI_EDGE')
+        expect(wrapper.find('[data-testid="preview-initial-retry"]').exists()).toBe(true)
+      } finally {
+        wrapper.unmount()
+        vi.useRealTimers()
+        if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
+      }
+    },
+  )
+
+  it('removes the stream before a rejected lease is renewed and closes unsafe renewal leases', async () => {
+    vi.useFakeTimers()
+    const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
+    Object.defineProperty(window, 'location', {
+      value: { hostname: '127.0.0.1' },
+      configurable: true,
+      writable: true,
+    })
+    const unsafeResponse = {
+      ok: true,
+      status: 201,
+      json: async () => ({ preview_token: 'unsafe-renewal', attendance_suppressed: false }),
+    }
+    let finishRenewal!: (response: typeof unsafeResponse) => void
+    const pendingRenewal = new Promise<typeof unsafeResponse>((resolve) => {
+      finishRenewal = resolve
+    })
+    let opens = 0
+    let statusReads = 0
+    const closed: (string | null)[] = []
+    const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (init?.method === 'POST') {
+        expect(url.search).toBe('?purpose=camera-preview')
+        expect(new Headers(init.headers).get('X-Presensi-Preview-Device-ID')).toBe(
+          '00000000-0000-4000-8000-000000000001',
+        )
+        opens += 1
+        return opens === 1
+          ? {
+              ok: true,
+              status: 201,
+              json: async () => ({ preview_token: 'first', attendance_suppressed: true }),
+            }
+          : pendingRenewal
+      }
+      if (init?.method === 'DELETE') {
+        expect(url.search).toBe('')
+        closed.push(new Headers(init.headers).get('X-Presensi-Preview-Token'))
+        return { ok: true, status: 204 }
+      }
+      statusReads += 1
+      if (statusReads > 1) return { ok: false, status: 401 }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          device_id: '00000000-0000-4000-8000-000000000001',
+          camera_open: true,
+          frame_fresh: true,
+        }),
+      }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+    const stream = () => wrapper.find('[data-testid="preview-stream-img"]')
+    try {
+      await flushPromises()
+      expect(stream().exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(501)
+      expect(opens).toBe(2)
+      expect(stream().exists()).toBe(false)
+
+      finishRenewal(unsafeResponse)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(stream().exists()).toBe(false)
+      expect(closed).toEqual(['unsafe-renewal', 'first'])
+      expect(statusReads).toBe(2)
+      expect(wrapper.text()).toContain('Perbarui agent AI_EDGE')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
     }
   })
 
@@ -239,18 +465,22 @@ describe('camera preview confidence companion', () => {
     let opens = 0
     const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith('/v1/session') && init?.method === 'POST') {
+      if (url.endsWith('/v1/session?purpose=camera-preview') && init?.method === 'POST') {
         opens += 1
         return opens === 1
           ? { ok: false, status: 503 }
-          : { ok: true, status: 201, json: async () => ({ preview_token: 'ready-token' }) }
+          : {
+              ok: true,
+              status: 201,
+              json: async () => ({ preview_token: 'ready-token', attendance_suppressed: true }),
+            }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             session_active: false,
             recognition_state: 'waiting_for_session',
@@ -292,7 +522,7 @@ describe('camera preview confidence companion', () => {
       ok: true,
       status: 200,
       json: async () => ({
-        device_id: 'dev-1',
+        device_id: '00000000-0000-4000-8000-000000000001',
         camera_open: true,
         session_active: false,
         recognition_state: 'waiting_for_session',
@@ -305,9 +535,13 @@ describe('camera preview confidence companion', () => {
       'fetch',
       vi.fn(async (input: unknown, init?: RequestInit) => {
         const url = String(input)
-        if (url.endsWith('/v1/session') && init?.method === 'POST') {
+        if (url.endsWith('/v1/session?purpose=camera-preview') && init?.method === 'POST') {
           opens += 1
-          return { ok: true, status: 201, json: async () => ({ preview_token: 'preview-token' }) }
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ preview_token: 'preview-token', attendance_suppressed: true }),
+          }
         }
         if (url.endsWith('/v1/status')) {
           return hangStatus
@@ -361,71 +595,25 @@ describe('camera preview confidence companion', () => {
     }
   })
 
-  it('asks the operator to verify attendance when Core did not confirm it', async () => {
-    const originalLocation = Object.getOwnPropertyDescriptor(window, 'location')
-    Object.defineProperty(window, 'location', {
-      value: { hostname: '127.0.0.1' },
-      configurable: true,
-      writable: true,
-    })
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: unknown, init?: RequestInit) => {
-        const url = String(input)
-        if (url.endsWith('/v1/session') && init?.method === 'POST') {
-          return { ok: true, status: 201, json: async () => ({ preview_token: 'preview-1' }) }
-        }
-        if (url.endsWith('/v1/status')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              device_id: 'dev-1',
-              camera_open: true,
-              session_active: true,
-              recognition_state: 'collecting',
-              attendance_result: {
-                decision: 'confirmation_unavailable',
-                attendance_status: null,
-                display_name: 'Siswa Sintetis',
-                updated_at: Date.now() / 1000,
-              },
-            }),
-          }
-        }
-        return { ok: true, status: 204 }
-      }),
-    )
-    const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
-    try {
-      await flushPromises()
-      const panel = wrapper.get('[aria-label="Status pengenalan siswa"]')
-      expect(panel.text()).toContain('Konfirmasi presensi belum tersedia')
-      expect(panel.text()).toContain('Periksa daftar presensi pada sesi ini sebelum memindai ulang')
-      expect(panel.text()).not.toContain('server menolak')
-      expect(panel.text()).not.toContain('presensi belum tercatat')
-      expect(panel.classes()).toContain('is-pending')
-    } finally {
-      wrapper.unmount()
-      if (originalLocation) Object.defineProperty(window, 'location', originalLocation)
-    }
-  })
-
-  it('does not expose identity candidates before a session and never creates attendance', async () => {
+  it('ignores unexpected legacy identity results and only requests a protected camera test', async () => {
     const fetchCalls: string[] = []
     const nowSeconds = Date.now() / 1000
     const stubFetch = vi.fn(async (input: unknown) => {
       const url = String(input)
       fetchCalls.push(url)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 200, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             session_active: false,
             recognition_state: 'preview_only',
@@ -440,7 +628,7 @@ describe('camera preview confidence companion', () => {
             updated_at: nowSeconds,
             camera_observation: {
               state: 'ready',
-              message: 'ok',
+              message: 'Private candidate name must not appear',
               frame_width: 640,
               frame_height: 480,
               face_count: 1,
@@ -475,9 +663,12 @@ describe('camera preview confidence companion', () => {
     await new Promise((resolve) => setTimeout(resolve, 50))
     await flushPromises()
 
-    expect(wrapper.get('[data-testid="preview-session-required"]').text()).toContain(
-      'Buka sesi untuk memeriksa identitas',
+    expect(wrapper.get('[aria-label="Status uji kamera"]').text()).toContain(
+      'Hanya mendeteksi wajah dan kualitas gambar',
     )
+    expect(wrapper.find('[data-testid="preview-session-required"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Private candidate name must not appear')
+    expect(fetchCalls).toContain('http://127.0.0.1:8765/v1/session?purpose=camera-preview')
     expect(wrapper.text()).not.toContain('Siswa Sintetis')
     expect(wrapper.text()).not.toContain('0.870')
     expect(wrapper.text()).not.toContain('bukan tingkat akurasi')
@@ -501,19 +692,25 @@ describe('camera preview confidence companion', () => {
     wrapper.unmount()
   })
 
-  it('explains that identity checks wait for an active session roster', async () => {
+  it('shows face quality even without a practice session', async () => {
     const nowSeconds = Date.now() / 1000
-    const stubFetch = vi.fn(async (input: unknown) => {
+    const stubFetch = vi.fn(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 200, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        const selected = new Headers(init?.headers).get('X-Presensi-Preview-Device-ID')
+        if (selected !== '00000000-0000-4000-8000-000000000001') return { ok: false, status: 409 }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             session_active: false,
             recognition_state: 'waiting_for_session',
@@ -546,12 +743,9 @@ describe('camera preview confidence companion', () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
       await flushPromises()
 
-      expect(wrapper.get('[aria-label="Status pengenalan siswa"]').text()).toContain(
-        'Sesi belum dibuka',
-      )
-      expect(wrapper.get('[data-testid="preview-session-required"]').text()).toContain(
-        'Pilih jadwal dan kelas yang benar.',
-      )
+      expect(wrapper.get('[aria-label="Status uji kamera"]').text()).toContain('Terhubung')
+      expect(wrapper.text()).toContain('Wajah terlihat jelas')
+      expect(wrapper.find('[data-testid="preview-session-required"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="preview-unmatched-face"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
@@ -562,15 +756,19 @@ describe('camera preview confidence companion', () => {
     const nowSeconds = Date.now() / 1000
     const stubFetch = vi.fn(async (input: unknown) => {
       const url = String(input)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 201, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: false,
             session_active: false,
             recognition_state: 'camera_disabled',
@@ -604,9 +802,7 @@ describe('camera preview confidence companion', () => {
       expect(wrapper.get('[data-testid="preview-camera-placeholder"]').text()).toContain(
         'Lanjutkan kamera dari halaman Perangkat',
       )
-      expect(wrapper.get('[aria-label="Status pengenalan siswa"]').text()).toContain(
-        'Kamera dijeda',
-      )
+      expect(wrapper.get('[aria-label="Status uji kamera"]').text()).toContain('Kamera dijeda')
       expect(wrapper.find('[data-testid="preview-mesh-status"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="preview-capture-fps"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
@@ -616,7 +812,7 @@ describe('camera preview confidence companion', () => {
     }
   })
 
-  it('keeps the last confirmed attendance apart from the two current face overlays', async () => {
+  it('keeps two face overlays but never renders even a confirmed identity result', async () => {
     const nowSeconds = Date.now() / 1000
     mockMesh.faces = [
       {
@@ -636,15 +832,19 @@ describe('camera preview confidence companion', () => {
     ]
     const stubFetch = vi.fn(async (input: unknown) => {
       const url = String(input)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 200, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             session_active: true,
             recognition_state: 'no_match',
@@ -653,7 +853,7 @@ describe('camera preview confidence companion', () => {
             attendance_result: {
               decision: 'recorded',
               attendance_status: 'present',
-              display_name: 'Yoga',
+              display_name: 'Siswa Sintetis',
               class_name: 'MIPATES',
               updated_at: nowSeconds,
             },
@@ -692,14 +892,14 @@ describe('camera preview confidence companion', () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
       await flushPromises()
 
-      const identityPanel = wrapper.get('[aria-label="Status pengenalan siswa"]')
-      expect(identityPanel.text()).toContain('Yoga')
-      expect(identityPanel.text()).toContain('Presensi tercatat')
+      expect(wrapper.get('[aria-label="Status uji kamera"]').text()).toContain('Uji kamera')
+      expect(wrapper.text()).not.toContain('Siswa Sintetis')
+      expect(wrapper.text()).not.toContain('MIPATES')
+      expect(wrapper.text()).not.toContain('Presensi tercatat')
       const overlay = wrapper.get('[data-testid="face-overlay"]')
       expect(overlay.findAll('[data-testid^="face-mark-"]')).toHaveLength(2)
       expect(overlay.text()).not.toContain('Cocok galeri')
       expect(overlay.text()).toContain('Wajah terdeteksi')
-      expect(identityPanel.text()).toContain('Hasil terakhir')
       expect(wrapper.find('[data-testid="preview-unmatched-face"]').exists()).toBe(false)
     } finally {
       wrapper.unmount()
@@ -717,7 +917,7 @@ describe('camera preview confidence companion', () => {
     const opened = (token: string) => ({
       ok: true,
       status: 201,
-      json: async () => ({ preview_token: token }),
+      json: async () => ({ preview_token: token, attendance_suppressed: true }),
     })
     let finishReconnect!: (response: ReturnType<typeof opened>) => void
     const lateSession = new Promise<ReturnType<typeof opened>>(
@@ -729,7 +929,7 @@ describe('camera preview confidence companion', () => {
       'fetch',
       vi.fn(async (input: unknown, init?: RequestInit) => {
         const url = String(input)
-        if (url.endsWith('/v1/session') && init?.method === 'POST') {
+        if (url.endsWith('/v1/session?purpose=camera-preview') && init?.method === 'POST') {
           opens += 1
           return opens === 1 ? opened('first-token') : lateSession
         }
@@ -742,7 +942,7 @@ describe('camera preview confidence companion', () => {
             ok: true,
             status: 200,
             json: async () => ({
-              device_id: 'dev-1',
+              device_id: '00000000-0000-4000-8000-000000000001',
               camera_open: true,
               frame_fresh: true,
               session_active: false,
@@ -781,15 +981,19 @@ describe('camera preview confidence companion', () => {
     const stubFetch = vi.fn(async (input: unknown) => {
       const url = String(input)
       fetchCalls.push(url)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 200, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             session_active: false,
             recognition_state: 'preview_only',
@@ -853,17 +1057,23 @@ describe('camera preview source switching', () => {
   }) {
     let frameCalls = 0
     const nowSeconds = Date.now() / 1000
-    const stubFetch = vi.fn(async (input: unknown) => {
+    const stubFetch = vi.fn(async (input: unknown, init?: RequestInit) => {
       const url = String(input)
-      if (url.endsWith('/v1/session')) {
-        return { ok: true, status: 200, json: async () => ({ preview_token: 'preview-1' }) }
+      if (url.endsWith('/v1/session?purpose=camera-preview')) {
+        const selected = new Headers(init?.headers).get('X-Presensi-Preview-Device-ID')
+        if (selected !== '00000000-0000-4000-8000-000000000001') return { ok: false, status: 409 }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ preview_token: 'preview-1', attendance_suppressed: true }),
+        }
       }
       if (url.endsWith('/v1/status')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({
-            device_id: 'dev-1',
+            device_id: '00000000-0000-4000-8000-000000000001',
             camera_open: true,
             frame_fresh: options.producerFresh,
             frame_age_ms: options.producerFresh ? 10 : undefined,
@@ -969,12 +1179,16 @@ describe('camera preview source switching', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="camera-frame"] img').exists()).toBe(true)
 
-    await wrapper.find('[data-testid="preview-device-select"]').setValue('dev-2')
+    await wrapper
+      .find('[data-testid="preview-device-select"]')
+      .setValue('00000000-0000-4000-8000-000000000002')
     await flushPromises()
 
     expect(wrapper.find('[data-testid="camera-frame"] img').exists()).toBe(false)
     expect(wrapper.text()).toContain('Perangkat kamera berbeda')
-    expect(wrapper.text()).toContain('Agent pada komputer ini milik Kamera Lab 1')
+    expect(wrapper.text()).toContain(
+      'Agent pada komputer ini tidak terpasang untuk perangkat yang dipilih',
+    )
     wrapper.unmount()
   })
 
@@ -989,7 +1203,7 @@ describe('camera preview source switching', () => {
     const opened = (token: string) => ({
       ok: true,
       status: 201,
-      json: async () => ({ preview_token: token }),
+      json: async () => ({ preview_token: token, attendance_suppressed: true }),
     })
     let finishRenewal!: (response: ReturnType<typeof opened>) => void
     const renewal = new Promise<ReturnType<typeof opened>>((resolve) => (finishRenewal = resolve))
@@ -1000,9 +1214,11 @@ describe('camera preview source switching', () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: unknown, init?: RequestInit) => {
-        const path = new URL(String(input)).pathname
+        const url = new URL(String(input))
+        const { pathname: path } = url
         const token = new Headers(init?.headers).get('X-Presensi-Preview-Token')
         if (path === '/v1/session' && init?.method === 'POST') {
+          expect(url.search).toBe('?purpose=camera-preview')
           opens += 1
           return opens === 1 ? opened('expired-lease') : renewal
         }
@@ -1020,7 +1236,7 @@ describe('camera preview source switching', () => {
             ok: true,
             status: 200,
             json: async () => ({
-              device_id: 'dev-1',
+              device_id: '00000000-0000-4000-8000-000000000001',
               camera_open: true,
               frame_fresh: true,
               session_active: false,
@@ -1082,15 +1298,22 @@ describe('camera preview source switching', () => {
       'fetch',
       vi.fn(async (input: unknown, init?: RequestInit) => {
         const url = String(input)
-        if (url.endsWith('/v1/session')) {
-          return { ok: true, status: 201, json: async () => ({ preview_token: 'poll-token' }) }
+        if (init?.method === 'DELETE') return { ok: true, status: 204 }
+        if (url.endsWith('/v1/session?purpose=camera-preview')) {
+          const selected = new Headers(init?.headers).get('X-Presensi-Preview-Device-ID')
+          if (selected !== '00000000-0000-4000-8000-000000000001') return { ok: false, status: 409 }
+          return {
+            ok: true,
+            status: 201,
+            json: async () => ({ preview_token: 'poll-token', attendance_suppressed: true }),
+          }
         }
         if (url.endsWith('/v1/status')) {
           return {
             ok: true,
             status: 200,
             json: async () => ({
-              device_id: 'dev-1',
+              device_id: '00000000-0000-4000-8000-000000000001',
               camera_open: true,
               frame_fresh: true,
               session_active: false,
@@ -1104,9 +1327,6 @@ describe('camera preview source switching', () => {
           return lateFrame
         }
         if (frameCalls === 2) {
-          return { ok: true, status: 200, blob: async () => new Blob(['other selection']) }
-        }
-        if (frameCalls === 3) {
           return { ok: true, status: 200, blob: async () => new Blob(['current selection']) }
         }
         return { ok: true, status: 200, blob: async () => new Blob(['next current frame']) }
@@ -1124,23 +1344,23 @@ describe('camera preview source switching', () => {
       await flushPromises()
       expect(frameCalls).toBe(1)
       const picker = wrapper.get('[data-testid="preview-device-select"]')
-      await picker.setValue('dev-2')
+      await picker.setValue('00000000-0000-4000-8000-000000000002')
       await flushPromises()
       expect(wrapper.find(image).exists()).toBe(false)
-      await picker.setValue('dev-1')
+      await picker.setValue('00000000-0000-4000-8000-000000000001')
       await flushPromises()
-      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-3')
+      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-2')
       if (typeof AbortSignal.any === 'function') expect(firstSignal?.aborted).toBe(true)
 
       // The old fetch mock returns a response even after abort; its generation
       // must not alter the newly selected frame, warning, or cadence.
       finishOldFrame({ ok: false, status: 503 })
       await flushPromises()
-      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-3')
+      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-2')
       expect(wrapper.text()).not.toContain('Frame kamera belum tersedia.')
       await vi.advanceTimersByTimeAsync(35)
-      expect(frameCalls).toBe(4)
-      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-4')
+      expect(frameCalls).toBe(3)
+      expect(wrapper.get(image).attributes('src')).toBe('blob:frame-3')
     } finally {
       wrapper.unmount()
       vi.useRealTimers()

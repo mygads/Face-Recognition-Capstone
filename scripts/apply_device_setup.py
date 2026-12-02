@@ -6,14 +6,17 @@ import ipaddress
 import json
 import os
 import re
+import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 import yaml
@@ -239,10 +242,17 @@ def _recover_files(config: Path, token: Path) -> str | None:
     ):
         raise ValueError("Setup journal contains invalid file digests.")
 
+    archive_flag = meta.get("archive_queue")
+    if archive_flag is not None and archive_flag is not True:
+        raise ValueError("Invalid replacement archive metadata.")
+    archive = token.parent / f"state-archive-{key}" if archive_flag else None
+
     staged_config, staged_token, backup = _staged_paths(config, token, key)
     config_digest = _digest(_read_if_present(config))
     token_digest = _digest(_read_if_present(token))
     if config_digest == meta["new_config"] and token_digest == meta["new_token"]:
+        if archive is not None:
+            _ordinary_directory_chain(archive)
         result = "kept the completed activation"
     elif token_digest == meta["old_token"] and config_digest in (
         meta["old_config"],
@@ -266,6 +276,19 @@ def _recover_files(config: Path, token: Path) -> str | None:
                 _write_staged(staged_config, old, mode=mode)
                 os.replace(staged_config, config)
             _sync_parent(config)
+        if archive is not None:
+            state = token.parent / "state"
+            if os.path.lexists(archive):
+                _ordinary_directory_chain(archive)
+                if os.path.lexists(state):
+                    raise ValueError(
+                        f"Old queue preserved at {archive}, but another state "
+                        "directory exists. Keep the agent stopped for recovery."
+                    )
+                archive.rename(state)
+                _sync_parent(state)
+            else:
+                _ordinary_directory_chain(state)
         result = "restored the previous activation"
     else:
         raise ValueError(
@@ -287,6 +310,9 @@ def _apply_files(
     previous_config: bytes | None,
     token_path: Path,
     token_bytes: bytes | None,
+    *,
+    replace_queue: tuple[Path, ...] | None = None,
+    reviewed_queue: QueueSnapshot | None = None,
 ) -> None:
     """Make config + token recoverable without keeping a copy of the old token."""
     change_config = config_bytes != previous_config
@@ -301,7 +327,7 @@ def _apply_files(
     key = uuid.uuid4().hex
     journal = _journal_path(config_path)
     config_new, token_new, backup = _staged_paths(config_path, token_path, key)
-    meta = {
+    meta: dict[str, Any] = {
         "version": 1,
         "id": key,
         "token_path": os.path.normcase(str(token_path)),
@@ -311,13 +337,33 @@ def _apply_files(
         "old_token": _digest(previous_token),
         "new_token": _digest(previous_token if token_bytes is None else token_bytes),
     }
+    if replace_queue:
+        meta["archive_queue"] = True
     marker = _stage_file(journal, json.dumps(meta).encode("ascii"), mode=0o600)
     try:
         os.replace(marker, journal)
         _sync_parent(journal)
     finally:
         marker.unlink(missing_ok=True)
+    archive = token_path.parent / f"state-archive-{key}"
     try:
+        if replace_queue is not None:
+            state = token_path.parent / "state"
+            _archive_queue(state, replace_queue, archive)
+            if reviewed_queue is not None:
+                moved = tuple(archive / path.name for path in replace_queue)
+                if _snapshot_queue(moved, token_path.parent) != reviewed_queue:
+                    raise ValueError(
+                        "The queue changed or could not be checked after confirmation. "
+                        "Review the queue again before retrying."
+                    )
+            # A legacy process might not honor the setup journal. Fail before
+            # writing the new binding if it restarted or made another queue.
+            _verify_windows_outbox_idle(())
+            if _outbox_exists(state / "edge-events.sqlite3"):
+                raise ValueError(
+                    "The old agent recreated its queue. Keep it stopped for recovery."
+                )
         if change_config:
             if previous_config is not None:
                 _write_staged(backup, previous_config)
@@ -330,10 +376,16 @@ def _apply_files(
         if token_bytes is not None:
             os.replace(token_new, token_path)
             _sync_parent(token_path)
-    except OSError:
+    except (OSError, ValueError):
         _recover_files(config_path, token_path)
         raise
     _recover_files(config_path, token_path)
+    if replace_queue:
+        print(
+            f"Old state preserved at {archive}. "
+            "Pending events will not be sent by the new device.",
+            flush=True,
+        )
 
 
 def _existing_config(data: bytes | None) -> dict[str, Any]:
@@ -443,6 +495,373 @@ def _setup_outbox(
     return expected.resolve(), False
 
 
+def _ordinary_path(path: Path, *, directory: bool = False) -> None:
+    attrs = path.lstat()
+    correct_type = stat.S_ISDIR if directory else stat.S_ISREG
+    if (
+        not correct_type(attrs.st_mode)
+        or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or (not directory and attrs.st_nlink != 1)
+    ):
+        raise ValueError(
+            "Replacement refuses symlinks, reparse points, hardlinks, "
+            "and unexpected file types."
+        )
+
+
+def _ordinary_directory_chain(path: Path) -> None:
+    for component in reversed((path, *path.parents)):
+        _ordinary_path(component, directory=True)
+
+
+_WINDOWS_OUTBOX_IDLE_CHECK = r"""
+$ErrorActionPreference = 'Stop'
+$running = Get-CimInstance -ClassName Win32_Process | Where-Object {
+    $_.Name -ieq 'presensi-edge-agent.exe' -or
+    ($_.Name -match '^(py|python(w)?([0-9.]+)?)\.exe$' -and
+     $_.CommandLine -match 'presensi_edge_agent|presensi-edge-agent')
+}
+if ($running) { exit 11 }
+if (-not $env:PRESENSI_OLD_OUTBOX_CHECK_FILE) { exit 0 }
+try {
+    $stream = [IO.File]::Open(
+        $env:PRESENSI_OLD_OUTBOX_CHECK_FILE,
+        [IO.FileMode]::Open,
+        [IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None
+    )
+    $stream.Dispose()
+    exit 0
+} catch { exit 12 }
+"""
+
+
+def _verify_windows_outbox_idle(files: tuple[Path, ...]) -> None:
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise ValueError("Cannot verify the Windows agent is stopped.")
+    powershell = (
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    for path in files or (None,):
+        env = os.environ.copy()
+        env["PRESENSI_OLD_OUTBOX_CHECK_FILE"] = str(path) if path else ""
+        try:
+            result = subprocess.run(
+                [
+                    str(powershell),
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    _WINDOWS_OUTBOX_IDLE_CHECK,
+                ],
+                env=env,
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError("Cannot verify the old agent/outbox is idle.") from exc
+        if result.returncode != 0:
+            raise ValueError(
+                "Stop the old agent and disable its automatic restart, then close "
+                "anything using the old SQLite queue before retrying."
+            )
+
+
+_SQLITE_QUEUE_NAME = "edge-events.sqlite3"
+_SQLITE_SNAPSHOT_LIMIT_BYTES = 64 * 1024 * 1024
+
+_WINDOWS_COPY_QUEUE = r"""
+$ErrorActionPreference = 'Stop'
+$names = @($env:PRESENSI_COUNT_NAMES -split '\|')
+$opened = @{}
+$ident = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
+& $icacls $env:PRESENSI_COUNT_DESTINATION '/inheritance:r' '/grant:r' (
+    '*' + $ident + ':(OI)(CI)F'
+) '*S-1-5-18:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { exit 12 }
+$acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
+$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+$allow = [Security.AccessControl.AccessControlType]::Allow
+# Some Python/Windows versions give new private directories an explicit
+# Administrators ACE. Remove other grants only on this empty snapshot dir.
+$extra = @($rules | Where-Object {
+    $_.AccessControlType -eq $allow -and
+    $_.IdentityReference.Value -notin @($ident, 'S-1-5-18')
+} | ForEach-Object { '*' + $_.IdentityReference.Value } | Select-Object -Unique)
+if ($extra.Count -gt 0) {
+    & $icacls $env:PRESENSI_COUNT_DESTINATION '/remove:g' @extra | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit 12 }
+    $acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
+    $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+}
+foreach ($rule in $rules) {
+    if (
+        $rule.AccessControlType -eq $allow -and
+        $rule.IdentityReference.Value -notin @($ident, 'S-1-5-18')
+    ) { exit 12 }
+}
+try {
+    foreach ($name in $names) {
+        $path = Join-Path $env:PRESENSI_COUNT_SOURCE $name
+        $opened[$name] = [IO.File]::Open(
+            $path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None
+        )
+    }
+    # Hold every coordinated file open without sharing until every copy is done.
+    $sqliteNames = @('', '-wal', '-shm', '-journal') | ForEach-Object {
+        'edge-events.sqlite3' + $_
+    }
+    $actual = @([IO.Directory]::EnumerateFiles($env:PRESENSI_COUNT_SOURCE) |
+        ForEach-Object { [IO.Path]::GetFileName($_) } |
+        Where-Object { $_ -cin $sqliteNames })
+    if (Compare-Object ($names | Sort-Object) ($actual | Sort-Object)) { exit 12 }
+    [long]$size = 0
+    foreach ($stream in $opened.Values) { $size += $stream.Length }
+    if ($size -gt [long]$env:PRESENSI_COUNT_SIZE_LIMIT) { exit 12 }
+    foreach ($name in $names) {
+        $destination = Join-Path $env:PRESENSI_COUNT_DESTINATION $name
+        $output = [IO.File]::Open(
+            $destination, [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, [IO.FileShare]::None
+        )
+        try { $opened[$name].CopyTo($output) } finally { $output.Dispose() }
+    }
+} finally {
+    foreach ($stream in $opened.Values) { $stream.Dispose() }
+}
+"""
+
+
+class QueueSnapshot(NamedTuple):
+    pending: int
+    dead_letter: int
+    fingerprint: str
+
+
+def _windows_copy_queue(files: tuple[Path, ...], copy: Path) -> None:
+    source = files[0].parent
+    system_root = os.environ.get("SystemRoot")
+    if not system_root:
+        raise ValueError("Windows runtime unavailable.")
+    powershell = (
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    env = {
+        **os.environ,
+        "PRESENSI_COUNT_NAMES": "|".join(path.name for path in files),
+        "PRESENSI_COUNT_SOURCE": str(source),
+        "PRESENSI_COUNT_DESTINATION": str(copy),
+        "PRESENSI_COUNT_SIZE_LIMIT": str(_SQLITE_SNAPSHOT_LIMIT_BYTES),
+    }
+    result = subprocess.run(
+        [
+            str(powershell),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            _WINDOWS_COPY_QUEUE,
+        ],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise ValueError("A stable queue snapshot could not be made.")
+
+
+def _count_queue_copy(db: Path) -> tuple[int, int]:
+    # This opens only the disposable copy. Write mode permits SQLite to
+    # recover the copy if it has a hot rollback journal, never the source.
+    target_uri = f"{db.as_uri()}?mode=rw"
+    with closing(sqlite3.connect(target_uri, uri=True, timeout=2)) as conn:
+        deadline = time.monotonic() + 5
+        conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 5000)
+        conn.execute("PRAGMA trusted_schema=OFF")
+        conn.execute("PRAGMA query_only=ON")
+        kind = conn.execute(
+            "SELECT type FROM sqlite_schema WHERE name = 'edge_event_outbox'"
+        ).fetchone()
+        if kind != ("table",):
+            raise ValueError("Unrecognized queue schema.")
+        rows = conn.execute(
+            """SELECT
+                coalesce(sum(status COLLATE BINARY = 'pending'), 0),
+                coalesce(sum(status COLLATE BINARY = 'dead_letter'), 0),
+                count(*)
+            FROM edge_event_outbox"""
+        ).fetchone()
+        if (
+            rows is None
+            or any(type(item) is not int or item < 0 for item in rows)
+            or rows[0] + rows[1] != rows[2]
+        ):
+            raise ValueError("Unknown queue statuses.")
+        return int(rows[0]), int(rows[1])
+
+
+def _snapshot_queue(
+    files: tuple[Path, ...], private_root: Path
+) -> QueueSnapshot | None:
+    names = {_SQLITE_QUEUE_NAME + suffix for suffix in ("", "-wal", "-shm", "-journal")}
+    source = tuple(sorted(path for path in files if path.name in names))
+    if not source:
+        # The caller verified empty/absent queue inventory under setup locks.
+        return QueueSnapshot(0, 0, hashlib.sha256(b"").hexdigest())
+    if _SQLITE_QUEUE_NAME not in {path.name for path in source}:
+        return None
+    try:
+        for path in source:
+            _ordinary_path(path)
+        with tempfile.TemporaryDirectory(
+            prefix=".queue-count-", dir=private_root
+        ) as temp:
+            copy = Path(temp)
+            _windows_copy_queue(source, copy)
+            digest = hashlib.sha256()
+            for path in source:
+                digest.update(path.name.encode("ascii") + b"\x00")
+                with (copy / path.name).open("rb") as stream:
+                    digest.update(hashlib.file_digest(stream, "sha256").digest())
+            # The copied WAL index is transient. Rebuild it only in the
+            # disposable copy using the actual preserved WAL, if any.
+            (copy / f"{_SQLITE_QUEUE_NAME}-shm").unlink(missing_ok=True)
+            pending, dead_letter = _count_queue_copy(copy / _SQLITE_QUEUE_NAME)
+            return QueueSnapshot(pending, dead_letter, digest.hexdigest())
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def _review_replacement_outbox(
+    files: tuple[Path, ...], private_root: Path
+) -> QueueSnapshot | None:
+    _verify_windows_outbox_idle(files)
+    snapshot = _snapshot_queue(files, private_root)
+    if snapshot is None:
+        print(
+            "Queue counts unavailable; assume old events may still exist.",
+            flush=True,
+        )
+        expected = "ARCHIVE ANYWAY"
+    else:
+        print(
+            f"Old queue: {snapshot.pending} pending, "
+            f"{snapshot.dead_letter} dead-letter.",
+            flush=True,
+        )
+        expected = "ARCHIVE"
+    print(
+        "To send old events first, cancel and reconcile with the old binding. "
+        "An archived queue is not replayed by the replacement device.",
+        flush=True,
+    )
+    try:
+        confirmation = input(f"Type {expected} to proceed, or press Enter to cancel: ")
+    except EOFError as exc:
+        raise ValueError("Interactive archive confirmation was not received.") from exc
+    if confirmation != expected:
+        raise ValueError("Replacement cancelled; no queue was archived.")
+    return snapshot
+
+
+def _replacement_preflight(
+    *,
+    current: dict[str, Any],
+    bundle: dict[str, Any],
+    config_path: Path,
+    token_path: Path,
+    state_dir: Path,
+    expected_old_id: str,
+    expected_origin: str,
+    local_appdata: Path,
+) -> tuple[Path, ...]:
+    try:
+        old_id = str(uuid.UUID(expected_old_id))
+    except ValueError as exc:
+        raise ValueError("Type the full old device UUID.") from exc
+    if old_id != expected_old_id or old_id != _bound_device(current):
+        raise ValueError("Typed UUID does not match the current device binding.")
+    if bundle["device_id"] == old_id:
+        raise ValueError("Replacement requires a new device UUID, not token rotation.")
+    if current.get("mode") != "AI_EDGE" or bundle["deployment_profile"] != "AI_EDGE":
+        raise ValueError("Replacement is limited to an installed Windows AI Edge.")
+    api = current.get("api")
+    approved = _core_origin(expected_origin)
+    if (
+        not isinstance(api, dict)
+        or approved is None
+        or approved[0] != "https"
+        or approved != _core_origin(api.get("base_url"))
+        or approved != _core_origin(bundle["core_api_url"])
+    ):
+        raise ValueError(
+            "Current and replacement device must use the approved HTTPS Core."
+        )
+    allowed_root = local_appdata / "Presensi"
+    if not local_appdata.is_absolute() or local_appdata.drive.startswith("\\"):
+        raise ValueError(
+            "Replacement requires a local Windows application-data directory."
+        )
+    expected_config = ROOT / "apps" / "edge-agent" / "config" / "edge-agent.yaml"
+    expected_queue = allowed_root / "state" / "edge-events.sqlite3"
+    if (
+        config_path != expected_config
+        or token_path != allowed_root / "device.token"
+        or state_dir != expected_queue.parent
+        or not isinstance(api.get("token_file"), str)
+        or Path(api["token_file"]) != token_path
+        or _configured_outbox(current, config_path) != expected_queue
+    ):
+        raise ValueError(
+            "Replacement refuses custom queue, config or credential paths."
+        )
+    _ordinary_directory_chain(config_path.parent)
+    _ordinary_directory_chain(allowed_root)
+    _ordinary_path(config_path)
+    _ordinary_path(token_path)
+    try:
+        _ordinary_path(state_dir, directory=True)
+    except FileNotFoundError:
+        return ()
+    names = {
+        expected_queue.name + suffix for suffix in ("", "-wal", "-shm", "-journal")
+    }
+    # This file is produced by the running agent next to the SQLite outbox.
+    # Preserve only the verified old device's cache with its queue.
+    names.add(f"managed-config-{old_id}.json")
+    files = tuple(sorted(state_dir.iterdir()))
+    for path in files:
+        if path.name not in names:
+            raise ValueError(
+                "State directory contains other data; nothing was archived."
+            )
+        _ordinary_path(path)
+    return files
+
+
+def _archive_queue(state_dir: Path, files: tuple[Path, ...], destination: Path) -> None:
+    _verify_windows_outbox_idle(files)
+    # This is a same-directory atomic rename of the complete SQLite group,
+    # not a copy/delete of individual database and WAL files.
+    actual: tuple[Path, ...] = ()
+    if os.path.lexists(state_dir):
+        _ordinary_directory_chain(state_dir)
+        actual = tuple(sorted(state_dir.iterdir()))
+    if actual != files:
+        raise ValueError("Old queue files changed; stop the agent before retrying.")
+    if not files:
+        return
+    for path in files:
+        _ordinary_path(path)
+    if os.path.lexists(destination):
+        raise ValueError("Replacement archive already exists; no files were moved.")
+    state_dir.rename(destination)
+    _sync_parent(destination)
+
+
 def _build_config(
     bundle: dict[str, Any],
     current: dict[str, Any],
@@ -527,21 +946,48 @@ def main() -> int:
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--recover-only", action="store_true")
     parser.add_argument("--replace-token", action="store_true")
+    parser.add_argument("--replace-revoked-device", metavar="TYPED_OLD_UUID")
+    parser.add_argument("--expected-old-core-origin")
+    parser.add_argument("--review-replacement-queue", action="store_true")
     parser.add_argument("--local-preview-web-port", type=int)
     args = parser.parse_args()
 
     if not args.recover_only and (args.bundle is None or args.state_dir is None):
         parser.error("--bundle and --state-dir are required for activation.")
+    if (args.replace_revoked_device is None) != (args.expected_old_core_origin is None):
+        parser.error(
+            "Replacement requires both the typed old UUID and Core HTTPS origin."
+        )
+    if args.review_replacement_queue and args.replace_revoked_device is None:
+        parser.error("Queue review requires explicit Windows device replacement.")
+    if args.replace_revoked_device is not None and (
+        sys.platform != "win32"
+        or args.recover_only
+        or not args.replace_token
+        or args.local_preview_web_port is not None
+    ):
+        parser.error("Replacement is available only during Windows lab AI Edge setup.")
     try:
         if args.config.name not in {"edge-agent.yaml", "stb-gateway.yaml"}:
             raise ValueError(
                 "Use the installed edge-agent.yaml or stb-gateway.yaml config name."
             )
+        if args.replace_revoked_device is not None:
+            _ordinary_directory_chain(args.config.parent)
+            _ordinary_path(args.config)
+            _ordinary_directory_chain(args.token_file.parent)
+            _ordinary_path(args.token_file)
         config_path = args.config.expanduser().resolve()
         token_path = args.token_file.expanduser().resolve()
         if config_path == token_path:
             raise ValueError("Config and token must use different files.")
         with _setup_lock(config_path), _setup_lock(token_path):
+            if args.replace_revoked_device is not None and os.path.lexists(
+                _journal_path(config_path)
+            ):
+                raise ValueError(
+                    "Recover the interrupted setup before replacing a device."
+                )
             recovered = _recover_files(config_path, token_path)
             if recovered is not None:
                 print(f"Setup recovery: {recovered}.")
@@ -567,9 +1013,24 @@ def main() -> int:
             state_dir = args.state_dir.expanduser().resolve()
             previous_config = _read_if_present(config_path)
             current = _existing_config(previous_config)
-            outbox_path, same_binding = _setup_outbox(
-                bundle, current, config_path, state_dir
-            )
+            files: tuple[Path, ...] = ()
+            if args.replace_revoked_device is not None:
+                files = _replacement_preflight(
+                    current=current,
+                    bundle=bundle,
+                    config_path=config_path,
+                    token_path=token_path,
+                    state_dir=state_dir,
+                    expected_old_id=args.replace_revoked_device,
+                    expected_origin=args.expected_old_core_origin,
+                    local_appdata=Path(os.environ.get("LOCALAPPDATA", ".")),
+                )
+                outbox_path = state_dir / "edge-events.sqlite3"
+                same_binding = False
+            else:
+                outbox_path, same_binding = _setup_outbox(
+                    bundle, current, config_path, state_dir
+                )
             config_bytes = _build_config(
                 bundle,
                 current,
@@ -581,9 +1042,27 @@ def main() -> int:
             token_bytes = _token_update(
                 token_path, bundle["token"], replace=args.replace_token
             )
-            state_dir.mkdir(parents=True, exist_ok=True)
+            if args.replace_revoked_device is None:
+                state_dir.mkdir(parents=True, exist_ok=True)
+            elif token_bytes is None:
+                raise ValueError(
+                    "Replacement requires a newly issued device credential."
+                )
+            reviewed = (
+                _review_replacement_outbox(files, token_path.parent)
+                if args.review_replacement_queue
+                else None
+            )
             _apply_files(
-                config_path, config_bytes, previous_config, token_path, token_bytes
+                config_path,
+                config_bytes,
+                previous_config,
+                token_path,
+                token_bytes,
+                replace_queue=(
+                    files if args.replace_revoked_device is not None else None
+                ),
+                reviewed_queue=reviewed,
             )
     except (FileExistsError, OSError, ValueError) as exc:
         print(f"Device setup failed: {exc}", file=sys.stderr)
