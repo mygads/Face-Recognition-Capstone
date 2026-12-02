@@ -1,6 +1,4 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
-import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_module_internal.js?url'
-import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url'
 import type { OverlayFace } from '../components/FaceOverlay.vue'
 import { FACE_MESH_TARGET_FPS, getFaceMeshInputSize } from '../utils/faceMeshPerformance'
 
@@ -245,13 +243,30 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
         INITIALIZE_TIMEOUT_MS,
         'Memuat mesh wajah terlalu lama. Video kamera tetap berjalan.',
       )
-      activeWorker.postMessage({
-        type: 'initialize',
-        modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
-        wasmLoaderPath,
-        wasmBinaryPath,
-        preferCpu,
-      })
+      // Fetch the asset URL modules only when an active source opts into mesh.
+      void Promise.all([
+        import('@mediapipe/tasks-vision/vision_wasm_module_internal.js?url'),
+        import('@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url'),
+      ])
+        .then(([loader, binary]) => {
+          if (
+            activeGeneration !== generation ||
+            activeWorker !== worker ||
+            source !== image.value ||
+            !enabled.value ||
+            document.hidden
+          ) {
+            return
+          }
+          activeWorker.postMessage({
+            type: 'initialize',
+            modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
+            wasmLoaderPath: loader.default,
+            wasmBinaryPath: binary.default,
+            preferCpu,
+          })
+        })
+        .catch(onWorkerError)
     } catch {
       fail('Pemroses mesh wajah tidak dapat dijalankan pada browser ini.')
     }
