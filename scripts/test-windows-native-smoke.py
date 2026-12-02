@@ -186,6 +186,14 @@ def launcher_diagnostics(log: str) -> tuple[str, str]:
             )
             if match and match[1] in CHECKED_LABELS:
                 issue = f"{match[1]} exit {int(match[2])}"
+                category = re.search(
+                    r"See initdb diagnostics: "
+                    r"(permission-denied|nonempty|missing-file|locale-or-environment|"
+                    r"restricted-token|child-process|missing-dll|unclassified)\.$",
+                    line,
+                )
+                if category:
+                    issue += f" ({category[1]})"
             failure = re.fullmatch(
                 r"Native AI Edge failed \(([A-Za-z]+)\)\. Check local logs\.", line
             )

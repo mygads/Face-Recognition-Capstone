@@ -151,7 +151,31 @@ def checked(
         timeout=timeout,
     )
     if result.returncode:
-        raise LaunchError(f"{identity} failed (exit {result.returncode}).")
+        message = f"{identity} failed (exit {result.returncode})."
+        if identity == "Initialize the dedicated native PostgreSQL cluster":
+            # PostgreSQL errors may print paths, roles, or configuration.
+            # Keep diagnostics useful without returning those values.
+            stderr = (result.stderr or "").lower()
+            categories = (
+                (("permission denied", "access is denied"), "permission-denied"),
+                (("directory exists but is not empty", "exists but is not empty"), "nonempty"),
+                (("required file", "not found"), "missing-file"),
+                (("could not determine", "invalid locale"), "locale-or-environment"),
+                (("could not create restricted token", "could not re-execute"), "restricted-token"),
+                (("could not execute", "child process exited"), "child-process"),
+            )
+            kind = next(
+                (
+                    key
+                    for phrases, key in categories
+                    if any(phrase in stderr for phrase in phrases)
+                ),
+                "missing-dll"
+                if result.returncode & 0xFFFFFFFF == 0xC0000135
+                else "unclassified",
+            )
+            message += f" See initdb diagnostics: {kind}."
+        raise LaunchError(message)
     return result
 
 
