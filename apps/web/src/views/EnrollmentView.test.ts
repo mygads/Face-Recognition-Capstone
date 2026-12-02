@@ -1447,6 +1447,7 @@ describe('enrollment capture progress', () => {
 
     try {
       await flushPromises()
+      await vi.dynamicImportSettled()
       const firstImage = stream().element
       markFrameReady()
       await vi.advanceTimersByTimeAsync(250)
@@ -1461,6 +1462,7 @@ describe('enrollment capture progress', () => {
       await wrapper.get('[data-testid="continue-enrollment"]').trigger('click')
       await flushPromises()
 
+      await vi.dynamicImportSettled()
       expect(wrapper.text()).toContain('Siswa Uji Kedua dipilih')
       expect(stream().element).not.toBe(firstImage)
       expect(stream().attributes('src')).toContain('synthetic-preview-token-2')
@@ -1471,6 +1473,7 @@ describe('enrollment capture progress', () => {
       const recoveryButton = wrapper.get('[data-testid="retry-enrollment-mesh"]')
       meshBlocked = false
       await recoveryButton.trigger('click')
+      await vi.dynamicImportSettled()
       await vi.advanceTimersByTimeAsync(250)
 
       expect(mesh().exists()).toBe(true)
