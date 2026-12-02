@@ -18,9 +18,14 @@ fisik tidak dibuka oleh dua proses sekaligus. Perangkat operator yang berbeda
 bisa memilih kamera browsernya sendiri saat enrollment.
 
 - **Kiosk siswa:** hanya menampilkan kotak panduan wajah dari observasi agent.
-  Kiosk tidak menggambar titik landmark atau mesh dan tidak menjalankan model
-  mesh di browser. Kotak hanya muncul saat frame preview dan observasi terbaru
-  tersedia. Gerakkan wajah ke area panduan bila di luar bingkai.
+  Opsi **Tampilkan titik panduan** tersedia pada kiosk berpasangan dengan
+  kamera lokal aktif. Saat aktif, browser memproses frame yang sudah tampil
+  maksimal 4 FPS dan hanya menggambar lima titik untuk satu wajah yang cocok
+  dengan kotak agent. Opsi tidak menyimpan atau mengirim titik, dan mati saat
+  sesi berganti. Jika model tidak tersedia, kotak tetap bisa dipakai.
+  Nama singkat pada pemindaian ulang hanya tampil sebentar setelah Core
+  mengonfirmasi presensi wajah yang sudah tercatat pada sesi dan kamera yang
+  sama. Status **Sudah absen** tidak menambah catatan atau mengubah jam hadir.
 - **Pendaftaran wajah / Preview kamera staf:** bisa menampilkan mesh sebagai
   panduan visual di browser. Mesh tidak menentukan hasil pendaftaran atau
   presensi. Jika video berjalan tetapi mesh tidak tersedia, cek status model

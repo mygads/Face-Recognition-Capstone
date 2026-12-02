@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CameraFrame from '../components/CameraFrame.vue'
+import { useFaceLandmarks } from '../composables/useFaceLandmarks'
 import { UiBadge, UiButton, UiInput } from '../components/ui'
 import { shortDisplayName } from '../utils/displayName'
 import {
@@ -24,6 +25,7 @@ import {
   rotateKioskDisplaySession,
   rotatePublicDisplaySession,
   streamDisplayUpdates,
+  type KioskDisplaySnapshot,
   type KioskLiveSpotlight,
   type KioskLiveUpdate,
   type PublicDisplay,
@@ -125,16 +127,24 @@ function updateSpotlight(update: KioskLiveUpdate | null): void {
     clearSpotlight()
     return
   }
-  const recorded = Date.parse(candidate.recorded_at ?? '')
-  const age = Date.parse(update.server_time) - recorded
+  const isRepeat = candidate.already_recorded === true
+  if (
+    isRepeat &&
+    (!deviceId.value || update.status !== 'active' || !candidate.recognition_event_id)
+  ) {
+    clearSpotlight()
+    return
+  }
+  const shownAt = Date.parse((isRepeat ? candidate.observed_at : candidate.recorded_at) ?? '')
+  const age = Date.parse(update.server_time) - shownAt
   if (!Number.isFinite(age) || age < 0) {
     clearSpotlight()
     return
   }
   // A repeated SSE/poll snapshot must not extend the same receipt, even
   // after the timer expired. Keep only the newest timestamp for this session.
-  if (recorded <= latestSpotlightAt) return
-  latestSpotlightAt = recorded
+  if (shownAt <= latestSpotlightAt) return
+  latestSpotlightAt = shownAt
   clearSpotlight()
   if (age >= SPOTLIGHT_WINDOW_MS) return
   spotlight.value = candidate
@@ -344,8 +354,7 @@ const agentPairingUnverified = computed(() => {
   const hinted = agentHint.value?.device_id
   return typeof hinted !== 'string' || !hinted
 })
-// Kiosk uses the camera agent's existing signal only. Dense browser
-// inference belongs to the authenticated Preview and Enrollment views.
+// The attendance indicator still uses only the camera agent's signal.
 const kioskFrameSize = computed(() =>
   showBrowserCamera.value && localFrameSize.value.width > 0 && localFrameSize.value.height > 0
     ? localFrameSize.value
@@ -384,9 +393,80 @@ const kioskFaces = computed(() => {
   ) {
     return []
   }
-  // Only a coarse box; never render dense or sparse biometric landmarks.
+  // Always retain the coarse guide, including when the optional visual worker fails.
   const { x, y, width, height, acceptable } = face
   return [{ x, y, width, height, acceptable }]
+})
+// Optional display-only dots from the already visible frame. Do not read new
+// camera sources, use worker output for attendance, or retain it across sessions.
+const kioskLandmarksRequested = ref(false)
+const kioskLandmarksAvailable = computed(
+  () =>
+    Boolean(deviceId.value) &&
+    live.value?.status === 'active' &&
+    agentStreamState.value === 'live' &&
+    agentHint.value?.frame_fresh === true &&
+    agentHint.value.observation_fresh === true &&
+    agentDetectionAvailable.value,
+)
+const kioskLandmarksEnabled = computed(
+  () =>
+    kioskLandmarksRequested.value && kioskLandmarksAvailable.value && kioskFaces.value.length === 1,
+)
+const kioskLandmarks = useFaceLandmarks(agentImage, kioskLandmarksEnabled, { frameIntervalMs: 250 })
+watch(
+  () => live.value?.session_id,
+  () => {
+    kioskLandmarksRequested.value = false
+  },
+  { flush: 'sync' },
+)
+const KIOSK_GUIDE_INDICES = [33, 263, 1, 61, 291] as const
+const kioskLandmarkDots = computed(() => {
+  const [coarse] = kioskFaces.value
+  const [visualFace] = kioskLandmarks.faces.value
+  if (
+    !kioskLandmarksEnabled.value ||
+    !coarse ||
+    !visualFace ||
+    kioskLandmarks.faces.value.length !== 1
+  ) {
+    return []
+  }
+  // YuNet and MediaPipe detect independently; never put another face's
+  // points on the single eligible face reported by the paired agent.
+  const overlapWidth = Math.max(
+    0,
+    Math.min(coarse.x + coarse.width, visualFace.x + visualFace.width) -
+      Math.max(coarse.x, visualFace.x),
+  )
+  const overlapHeight = Math.max(
+    0,
+    Math.min(coarse.y + coarse.height, visualFace.y + visualFace.height) -
+      Math.max(coarse.y, visualFace.y),
+  )
+  const intersection = overlapWidth * overlapHeight
+  const union = coarse.width * coarse.height + visualFace.width * visualFace.height - intersection
+  if (!Number.isFinite(union) || union <= 0 || intersection / union < 0.25) return []
+
+  const width = agentFrameSize.value.width
+  const height = agentFrameSize.value.height
+  const dots = KIOSK_GUIDE_INDICES.map((index) => visualFace.landmarks?.[index])
+  if (
+    dots.some(
+      (point) =>
+        !point ||
+        !Number.isFinite(point[0]) ||
+        !Number.isFinite(point[1]) ||
+        point[0] < 0 ||
+        point[0] > 1 ||
+        point[1] < 0 ||
+        point[1] > 1,
+    )
+  ) {
+    return []
+  }
+  return dots.flatMap((point) => (point ? [{ x: point[0] * width, y: point[1] * height }] : []))
 })
 const agentLargestOk = computed(() => kioskFaces.value.some((face) => face.acceptable === true))
 const ambiguousFaceSelection = computed(() =>
@@ -667,7 +747,11 @@ async function restoreSnapshot(event?: MouseEvent): Promise<void> {
   }
 }
 
-function toLive(snapshot: PublicDisplay): KioskLiveUpdate {
+function toLive(snapshot: KioskDisplaySnapshot): KioskLiveUpdate {
+  const hasPairedSpotlight =
+    Boolean(deviceId.value) &&
+    typeof snapshot.server_time === 'string' &&
+    snapshot.spotlight !== undefined
   const rows = snapshot.students ?? []
   const present = snapshot.present_count ?? rows.filter((r) => r.status === 'present').length
   const late = snapshot.late_count ?? rows.filter((r) => r.status === 'late').length
@@ -687,22 +771,27 @@ function toLive(snapshot: PublicDisplay): KioskLiveUpdate {
     late_count: late,
     waiting_count: Math.max(total - present - late, 0),
     total_roster: total,
-    spotlight: latest
-      ? {
-          full_name: latest.full_name,
-          status: latest.status,
-          recorded_at: latest.recorded_at ?? null,
-          recognition_event_id: null,
-          source: null,
-        }
-      : null,
+    spotlight: hasPairedSpotlight
+      ? (snapshot.spotlight ?? null)
+      : latest
+        ? {
+            full_name: latest.full_name,
+            status: latest.status,
+            recorded_at: latest.recorded_at ?? null,
+            recognition_event_id: null,
+            source: null,
+          }
+        : null,
     grace_period_minutes: null,
-    server_time: new Date().toISOString(),
+    server_time: hasPairedSpotlight ? (snapshot.server_time ?? '') : new Date().toISOString(),
   }
 }
 
-function applyPollSnapshot(snapshot: PublicDisplay): void {
-  display.value = { ...snapshot, students: [] }
+function applyPollSnapshot(snapshot: KioskDisplaySnapshot): void {
+  const summary = { ...snapshot, students: [] }
+  delete summary.spotlight
+  delete summary.server_time
+  display.value = summary
   live.value = toLive(snapshot)
 }
 
@@ -1710,6 +1799,22 @@ onBeforeUnmount(() => {
               @load="onAgentStreamLoad"
               @error="onAgentStreamError"
             />
+            <svg
+              v-if="kioskLandmarkDots.length"
+              class="kiosk__landmark-dots"
+              :viewBox="`0 0 ${agentFrameSize.width} ${agentFrameSize.height}`"
+              preserveAspectRatio="xMidYMid meet"
+              aria-hidden="true"
+              data-testid="display-guide-dots"
+            >
+              <circle
+                v-for="(point, index) in kioskLandmarkDots"
+                :key="index"
+                :cx="point.x"
+                :cy="point.y"
+                :r="Math.max(agentFrameSize.width * 0.005, 2)"
+              />
+            </svg>
             <span
               v-if="agentCameraDown || (agentVideoVisible && agentVideoStale)"
               class="camera-frame__placeholder"
@@ -1763,7 +1868,20 @@ onBeforeUnmount(() => {
             >
           </p>
           <p class="kiosk__muted" data-testid="display-face-guide">
-            Kios memakai bingkai panduan, bukan mesh wajah.
+            Bingkai dan titik panduan bukan hasil presensi.
+            <UiButton
+              v-if="kioskLandmarksAvailable || kioskLandmarksRequested"
+              variant="text"
+              type="button"
+              :aria-pressed="kioskLandmarksRequested"
+              data-testid="display-guide-toggle"
+              @click="kioskLandmarksRequested = !kioskLandmarksRequested"
+            >
+              Titik panduan wajah
+            </UiButton>
+            <span v-if="kioskLandmarksRequested && kioskLandmarks.state.value === 'unavailable'">
+              Titik tidak tersedia. Bingkai kamera tetap digunakan.
+            </span>
           </p>
           <p
             v-if="agentStreamState === 'failed' && !showBrowserCamera"
@@ -1839,15 +1957,19 @@ onBeforeUnmount(() => {
             data-testid="display-live-status"
           >
             {{
-              spotlight
-                ? `Presensi dikonfirmasi. Status: ${spotlight.status === 'late' ? 'terlambat' : 'hadir'}.`
-                : kioskResultTitle
+              spotlight?.already_recorded
+                ? 'Terdeteksi kembali. Sudah absen.'
+                : spotlight
+                  ? `Presensi dikonfirmasi. Status: ${spotlight.status === 'late' ? 'terlambat' : 'hadir'}.`
+                  : kioskResultTitle
             }}
           </p>
           <div v-if="spotlight" class="kiosk__result-card" data-testid="display-spotlight">
             <p class="kiosk__eyebrow">
-              Hasil Dikonfirmasi ·
-              {{ formatRecordedTime(spotlight.recorded_at) }} WIB
+              <template v-if="spotlight.already_recorded">Terdeteksi kembali</template>
+              <template v-else>
+                Hasil Dikonfirmasi · {{ formatRecordedTime(spotlight.recorded_at) }} WIB
+              </template>
             </p>
             <p class="kiosk__session-context" data-testid="display-session-details">
               {{ sessionDetailsLabel }}
@@ -1878,9 +2000,18 @@ onBeforeUnmount(() => {
             </p>
             <p class="kiosk__name">{{ shortDisplayName(spotlight.full_name) }}</p>
             <UiBadge :tone="spotlight.status === 'late' ? 'late' : 'present'">
-              {{ spotlight.status === 'late' ? 'TERLAMBAT' : 'HADIR' }}
+              {{
+                spotlight.already_recorded
+                  ? 'SUDAH ABSEN'
+                  : spotlight.status === 'late'
+                    ? 'TERLAMBAT'
+                    : 'HADIR'
+              }}
             </UiBadge>
-            <dl v-if="spotlight.status === 'late'" class="kiosk__facts">
+            <dl
+              v-if="!spotlight.already_recorded && spotlight.status === 'late'"
+              class="kiosk__facts"
+            >
               <div>
                 <dt>Waktu Kedatangan</dt>
                 <dd>{{ formatRecordedTime(spotlight.recorded_at) }} WIB</dd>
@@ -1890,7 +2021,11 @@ onBeforeUnmount(() => {
                 <dd>Terlambat</dd>
               </div>
             </dl>
-            <p v-if="spotlight.status === 'late'" class="kiosk__muted">
+            <p v-if="spotlight.already_recorded" class="kiosk__muted">
+              Presensi tercatat pukul {{ formatRecordedTime(spotlight.recorded_at) }} WIB. Tidak ada
+              catatan baru.
+            </p>
+            <p v-else-if="spotlight.status === 'late'" class="kiosk__muted">
               {{
                 live?.grace_period_minutes == null
                   ? 'Presensi tercatat dengan status terlambat.'
@@ -2258,6 +2393,17 @@ onBeforeUnmount(() => {
 .kiosk__camera :deep(.camera-frame__media) {
   object-fit: contain;
   border-radius: inherit;
+}
+.kiosk__landmark-dots {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  fill: #68f4d5;
+  stroke: #0b1724;
+  stroke-width: 1px;
+  pointer-events: none;
 }
 .kiosk__camera-badge {
   display: inline-flex;

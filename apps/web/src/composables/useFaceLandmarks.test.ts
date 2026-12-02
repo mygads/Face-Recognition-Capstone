@@ -114,6 +114,7 @@ describe('visual worker lifecycle', () => {
 
   it('drops the last overlay and stops polling after a frame timeout', async () => {
     const output = setup()
+    await vi.dynamicImportSettled()
     workers[0]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     workers[0]?.result()
@@ -128,6 +129,7 @@ describe('visual worker lifecycle', () => {
 
   it('does not resurface a result from before a tab was hidden', async () => {
     const output = setup()
+    await vi.dynamicImportSettled()
     workers[0]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     setHidden(true)
@@ -137,6 +139,7 @@ describe('visual worker lifecycle', () => {
     expect(createBitmap).toHaveBeenCalledOnce()
     setHidden(false)
     expect(workers).toHaveLength(2)
+    await vi.dynamicImportSettled()
     workers[1]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     workers[1]?.result()
@@ -154,6 +157,7 @@ describe('visual worker lifecycle', () => {
 
   it('starts in automatic mode and retries a failed overlay once on CPU by request', async () => {
     const output = setup()
+    await vi.dynamicImportSettled()
     expect(workers[0]?.postMessage).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'initialize', preferCpu: false }),
     )
@@ -163,9 +167,11 @@ describe('visual worker lifecycle', () => {
     output.retry()
     output.retry()
     expect(workers).toHaveLength(2)
+    await vi.dynamicImportSettled()
     expect(workers[1]?.postMessage).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'initialize', preferCpu: true }),
     )
+    await vi.dynamicImportSettled()
     workers[1]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     workers[1]?.result()
@@ -177,6 +183,7 @@ describe('visual worker lifecycle', () => {
     const bad = bitmap()
     createBitmap.mockResolvedValueOnce(bad)
     const output = setup()
+    await vi.dynamicImportSettled()
     workers[0]?.postMessage.mockImplementationOnce(() => {
       throw new Error('transfer rejected')
     })
@@ -186,6 +193,16 @@ describe('visual worker lifecycle', () => {
     expect(output.state.value).toBe('unavailable')
     expect(output.faces.value).toEqual([])
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('does not initialize a worker disabled before its model asset URLs resolve', async () => {
+    const output = setup()
+    output.enabled.value = false
+    await nextTick()
+    await vi.dynamicImportSettled()
+    expect(workers[0]?.postMessage).not.toHaveBeenCalled()
+    expect(workers[0]?.terminate).toHaveBeenCalledOnce()
+    expect(output.state.value).toBe('idle')
   })
 
   it('releases a late bitmap without disturbing replacement work', async () => {
@@ -198,10 +215,12 @@ describe('visual worker lifecycle', () => {
         }),
     )
     const output = setup()
+    await vi.dynamicImportSettled()
     workers[0]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     output.image.value = source()
     await nextTick()
+    await vi.dynamicImportSettled()
     workers[1]?.ready()
     await vi.advanceTimersByTimeAsync(70)
     resolve(late)

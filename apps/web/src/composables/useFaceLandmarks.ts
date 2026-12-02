@@ -1,6 +1,4 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
-import wasmLoaderPath from '@mediapipe/tasks-vision/vision_wasm_module_internal.js?url'
-import wasmBinaryPath from '@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url'
 import type { OverlayFace } from '../components/FaceOverlay.vue'
 import { FACE_MESH_TARGET_FPS, getFaceMeshInputSize } from '../utils/faceMeshPerformance'
 
@@ -46,7 +44,9 @@ export function getSourceFrame(source: LandmarkSource): {
 export function useFaceLandmarks<TSource extends LandmarkSource>(
   image: Ref<TSource | null>,
   enabled: Readonly<Ref<boolean>>,
+  options: { frameIntervalMs?: number } = {},
 ) {
+  const frameIntervalMs = Math.max(FRAME_INTERVAL_MS, options.frameIntervalMs ?? 0)
   const faces = shallowRef<OverlayFace[]>([])
   const state = ref<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
   const fps = ref<number | null>(null)
@@ -101,7 +101,7 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     }, delay)
   }
 
-  function scheduleCapture(activeGeneration: number, delay = FRAME_INTERVAL_MS): void {
+  function scheduleCapture(activeGeneration: number, delay = frameIntervalMs): void {
     if (
       activeGeneration !== generation ||
       !worker ||
@@ -227,7 +227,7 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
           resultTimes = resultTimes.filter((time) => now - time <= 2000)
           const windowMs = now - (resultTimes[0] ?? now)
           fps.value = windowMs > 0 ? Math.round(((resultTimes.length - 1) * 1000) / windowMs) : null
-          scheduleCapture(activeGeneration, Math.max(0, FRAME_INTERVAL_MS - (now - frameStartedAt)))
+          scheduleCapture(activeGeneration, Math.max(0, frameIntervalMs - (now - frameStartedAt)))
         } else {
           fail(message.message)
         }
@@ -243,13 +243,30 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
         INITIALIZE_TIMEOUT_MS,
         'Memuat mesh wajah terlalu lama. Video kamera tetap berjalan.',
       )
-      activeWorker.postMessage({
-        type: 'initialize',
-        modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
-        wasmLoaderPath,
-        wasmBinaryPath,
-        preferCpu,
-      })
+      // Fetch the asset URL modules only when an active source opts into mesh.
+      void Promise.all([
+        import('@mediapipe/tasks-vision/vision_wasm_module_internal.js?url'),
+        import('@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url'),
+      ])
+        .then(([loader, binary]) => {
+          if (
+            activeGeneration !== generation ||
+            activeWorker !== worker ||
+            source !== image.value ||
+            !enabled.value ||
+            document.hidden
+          ) {
+            return
+          }
+          activeWorker.postMessage({
+            type: 'initialize',
+            modelUrl: new URL('/models/face_landmarker.task', window.location.origin).href,
+            wasmLoaderPath: loader.default,
+            wasmBinaryPath: binary.default,
+            preferCpu,
+          })
+        })
+        .catch(onWorkerError)
     } catch {
       fail('Pemroses mesh wajah tidak dapat dijalankan pada browser ini.')
     }
