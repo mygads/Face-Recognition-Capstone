@@ -1437,7 +1437,7 @@ describe('enrollment capture progress', () => {
         naturalHeight: { configurable: true, value: 480 },
       })
     }
-    const mesh = () => wrapper.find('[data-testid="enrollment-lab-mesh"]')
+    const mesh = () => wrapper.findComponent(FaceOverlay)
     const sessions = (method: string) =>
       vi
         .mocked(fetch)
