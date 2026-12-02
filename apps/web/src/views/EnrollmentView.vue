@@ -228,6 +228,22 @@ const labFaceMesh = useFaceLandmarks(
 const labFaceOverlays = computed(() =>
   associateFaceRoles(labFaceMesh.faces.value, cameraObservation.value?.faces ?? []),
 )
+const canRetryFaceMesh = computed(() =>
+  cameraSource.value === 'device'
+    ? deviceFrameReady.value &&
+      !deviceTrackMuted.value &&
+      deviceFaceMesh.state.value === 'unavailable'
+    : !!labImageElement.value &&
+      !labStreamFailed.value &&
+      !localPreviewError.value &&
+      labFaceMesh.state.value === 'unavailable',
+)
+
+function retryFaceMesh(): void {
+  if (!canRetryFaceMesh.value) return
+  if (cameraSource.value === 'device') deviceFaceMesh.retry()
+  else labFaceMesh.retry()
+}
 let flowVersion = 0
 let devicePermissionPending = false
 let resumeAfterDevicePermission = false
@@ -1531,23 +1547,17 @@ async function confirmRevoke(): Promise<void> {
 function completeEnrollmentAndContinue(): void {
   if (!captureResult.value || !selectedStudent.value || isRevoking.value) return
   const nextStudent = nextEnrollmentStudent.value
-  capturePhase.value = 'ready'
-  captureResult.value = null
-  identityConfirmed.value = false
-  stopCamera()
   clearActiveTemplateRead()
   pendingRevokeRefresh.value = null
+  selectedStudentId.value = nextStudent?.id ?? ''
+  // Use the same fresh camera/lease transition as an explicit student change.
+  resetCapture()
 
   if (nextStudent) {
-    selectedStudentId.value = nextStudent.id
     void nextTick().then(() => identityCheckbox.value?.focus())
-    resumeCameraPreview()
     pageMessage.value = `${nextStudent.full_name} dipilih. Pastikan siswa yang benar sebelum memulai.`
     return
   }
-  selectedStudentId.value = ''
-  stopLocalPreview()
-  stopCamera()
   if (eligibleStudents.value.length) {
     pageMessage.value = 'Hasil ditutup. Masih ada siswa yang perlu didaftarkan di kelas ini.'
   } else {
@@ -1774,7 +1784,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             Kamera lab via AI_EDGE · deteksi aktif
           </label>
         </div>
-        <div v-if="showCaptureCamera" class="enrollment-view__camera-frame">
+        <div
+          v-if="showCaptureCamera"
+          :key="selectedStudentId"
+          class="enrollment-view__camera-frame"
+        >
           <video
             v-if="cameraSource === 'device'"
             ref="videoElement"
@@ -1916,6 +1930,15 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             >{{ countdownValue }}</span
           >
         </div>
+        <UiButton
+          v-if="showCaptureCamera && canRetryFaceMesh"
+          variant="secondary"
+          size="sm"
+          type="button"
+          data-testid="retry-enrollment-mesh"
+          @click="retryFaceMesh"
+          >Muat ulang mesh wajah</UiButton
+        >
 
         <div
           class="enrollment-view__capture-info"
