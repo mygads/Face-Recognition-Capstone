@@ -704,15 +704,16 @@ describe('enrollment camera source', () => {
         naturalHeight: { configurable: true, value: 480 },
       })
       await wrapper.get('[data-testid="enrollment-lab-stream"]').trigger('load')
-      await new Promise((resolve) => setTimeout(resolve, 80))
-      await flushPromises()
 
       expect(wrapper.get('[data-testid="enrollment-face-guidance"]').text()).toContain(
         'Wajah siap ditangkap',
       )
-      expect(wrapper.get('[data-testid="enrollment-lab-mesh-status"]').text()).toContain(
-        'Mesh aktif · 478 titik',
-      )
+      // The worker starts only after the lazy WASM URL modules resolve.
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="enrollment-lab-mesh-status"]').text()).toContain(
+          'Mesh aktif · 478 titik',
+        )
+      })
       expect(wrapper.find('.enrollment-view__face-overlay').exists()).toBe(true)
       expect(wrapper.findComponent(FaceOverlay).props('fit')).toBe('cover')
       expect(wrapper.findComponent(FaceOverlay).props('mirrored')).toBe(true)
