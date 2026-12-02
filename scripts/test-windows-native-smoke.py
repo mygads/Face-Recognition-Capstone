@@ -236,6 +236,28 @@ def extract(archive: Path, target: Path) -> None:
         bundle.extractall(target)
 
 
+def isolate_fixture_acl(path: Path) -> None:
+    # PostgreSQL strips Administrators from its Windows child token.
+    # Grant only this fixture's owner directly, before extracting its binaries.
+    identity = subprocess.run(
+        ["whoami.exe", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    sid = re.search(r"\bS-1-\d+(?:-\d+)+\b", identity.stdout, re.IGNORECASE)
+    if identity.returncode != 0 or sid is None:
+        raise SmokeError("Cannot identify fixture owner.")
+    acl = subprocess.run(
+        ["icacls.exe", str(path), "/grant:r", f"*{sid[0]}:(OI)(CI)F", "/Q"],
+        capture_output=True,
+        timeout=15,
+        check=False,
+    )
+    require(acl.returncode == 0, "Cannot set private fixture owner ACL.")
+
+
 def pg_bin(tmp: Path, local_archive: Path | None) -> Path:
     archive = local_archive or tmp / "postgres-vendor.zip"
     if local_archive is None:
@@ -582,6 +604,7 @@ def main() -> int:
         parser.error("This smoke requires Windows and Python 3.11 or newer.")
     temp = Path(tempfile.mkdtemp(prefix="presensi-native-smoke-")).resolve()
     try:
+        isolate_fixture_acl(temp)
         binary = pg_bin(temp, args.pg_archive)
         fixture = Harness(temp)
         cfg = fixture.prepare(binary)
