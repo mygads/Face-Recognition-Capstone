@@ -49,6 +49,9 @@ from presensi_api.session_lifecycle import (
 DEFAULT_EVENT_FUTURE_SKEW_SECONDS = 300
 MAX_EVENT_FUTURE_SKEW_SECONDS = 3600
 
+KIOSK_REPEAT_WINDOW = timedelta(seconds=4)
+KIOSK_REPEAT_METADATA_KEY = "kiosk_confirmed_repeat"
+
 
 def event_future_skew_seconds() -> int:
     raw = os.getenv(
@@ -368,13 +371,24 @@ def decide_recognition_event(
             "decision": "no_attendance",
             "reason": reason,
         }
+    # Only the device-credential route passes principal=None. A fresh scan
+    # of an existing mark may be shown on that same paired kiosk, but is
+    # neither an attendance write nor a new source of identity data.
+    repeat_for_kiosk = (
+        principal is None
+        and device.deployment_profile == "AI_EDGE"
+        and reason == "attendance_already_recorded"
+        and request_now - KIOSK_REPEAT_WINDOW < captured_at <= request_now
+    )
+    if repeat_for_kiosk:
+        metadata[KIOSK_REPEAT_METADATA_KEY] = True
     event.quality_metadata = dict(metadata)
     flag_modified(event, "quality_metadata")
     recorded = _recorded_decision(metadata)
-    if recorded:
+    if recorded or repeat_for_kiosk:
         pg_notify_display_changed(db, schedule.laboratory_id)
     db.commit()
     db.refresh(event)
-    if recorded:
+    if recorded or repeat_for_kiosk:
         notify_display_changed(schedule.laboratory_id)
     return _response_for_event(db, event, replayed=False)

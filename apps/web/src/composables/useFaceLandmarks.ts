@@ -46,7 +46,9 @@ export function getSourceFrame(source: LandmarkSource): {
 export function useFaceLandmarks<TSource extends LandmarkSource>(
   image: Ref<TSource | null>,
   enabled: Readonly<Ref<boolean>>,
+  options: { frameIntervalMs?: number } = {},
 ) {
+  const frameIntervalMs = Math.max(FRAME_INTERVAL_MS, options.frameIntervalMs ?? 0)
   const faces = shallowRef<OverlayFace[]>([])
   const state = ref<'idle' | 'loading' | 'ready' | 'unavailable'>('idle')
   const fps = ref<number | null>(null)
@@ -101,7 +103,7 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     }, delay)
   }
 
-  function scheduleCapture(activeGeneration: number, delay = FRAME_INTERVAL_MS): void {
+  function scheduleCapture(activeGeneration: number, delay = frameIntervalMs): void {
     if (
       activeGeneration !== generation ||
       !worker ||
@@ -227,7 +229,7 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
           resultTimes = resultTimes.filter((time) => now - time <= 2000)
           const windowMs = now - (resultTimes[0] ?? now)
           fps.value = windowMs > 0 ? Math.round(((resultTimes.length - 1) * 1000) / windowMs) : null
-          scheduleCapture(activeGeneration, Math.max(0, FRAME_INTERVAL_MS - (now - frameStartedAt)))
+          scheduleCapture(activeGeneration, Math.max(0, frameIntervalMs - (now - frameStartedAt)))
         } else {
           fail(message.message)
         }

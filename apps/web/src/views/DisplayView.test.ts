@@ -1,5 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { Ref } from 'vue'
+import type { OverlayFace } from '../components/FaceOverlay.vue'
 import DisplayView from './DisplayView.vue'
 
 const api = vi.hoisted(() => ({
@@ -38,6 +40,9 @@ const api = vi.hoisted(() => ({
 }))
 
 const createVisualWorker = vi.hoisted(() => vi.fn())
+const stopVisualWorker = vi.hoisted(() => vi.fn())
+const publishVisualFaces = vi.hoisted(() => vi.fn<(faces: OverlayFace[]) => void>())
+const failVisualWorker = vi.hoisted(() => vi.fn<() => void>())
 const MockApiError = vi.hoisted(
   () =>
     class ApiError extends Error {
@@ -56,11 +61,33 @@ vi.mock('../api/client', () => ({
 }))
 
 vi.mock('../composables/useFaceLandmarks', async () => {
-  const { ref } = await import('vue')
+  const { ref, watch } = await import('vue')
   return {
-    useFaceLandmarks: () => {
-      createVisualWorker()
-      return { faces: ref([]), frameSize: ref({ width: 640, height: 480 }) }
+    useFaceLandmarks: (
+      _source: unknown,
+      enabled: Readonly<Ref<boolean>>,
+      options: { frameIntervalMs?: number },
+    ) => {
+      const faces = ref<OverlayFace[]>([])
+      const state = ref<'idle' | 'ready' | 'unavailable'>('idle')
+      watch(enabled, (active) => {
+        faces.value = []
+        if (active) {
+          state.value = 'ready'
+          createVisualWorker(options)
+          publishVisualFaces.mockImplementation((result) => {
+            if (enabled.value && state.value === 'ready') faces.value = result
+          })
+          failVisualWorker.mockImplementation(() => {
+            faces.value = []
+            state.value = 'unavailable'
+          })
+        } else {
+          state.value = 'idle'
+          stopVisualWorker()
+        }
+      })
+      return { faces, state }
     },
   }
 })
@@ -69,6 +96,10 @@ afterEach(() => {
   window.sessionStorage.removeItem('presensi.display_session.v1')
   api.streamDisplayUpdates.mockReset()
   api.getPublicDisplay.mockReset()
+  createVisualWorker.mockClear()
+  stopVisualWorker.mockClear()
+  publishVisualFaces.mockReset()
+  failVisualWorker.mockReset()
 })
 
 const snapshot = {
@@ -1275,7 +1306,10 @@ describe('DisplayView sinyal agent lokal', () => {
     close(): void {}
   }
 
-  async function mountLiveBoard(hint: unknown): Promise<ReturnType<typeof mount>> {
+  async function mountLiveBoard(
+    hint: unknown,
+    pairedDeviceId?: string,
+  ): Promise<ReturnType<typeof mount>> {
     const g = globalThis as unknown as Record<string, unknown>
     const realES = g['EventSource']
     g['EventSource'] = FakeEventSource
@@ -1287,10 +1321,14 @@ describe('DisplayView sinyal agent lokal', () => {
         json: async () => hint,
       })),
     )
-    api.openPublicDisplaySession.mockResolvedValueOnce({
-      display_token: 'tok-hint',
-      snapshot,
-    })
+    if (pairedDeviceId) {
+      api.listPublicKioskScreens.mockResolvedValueOnce([
+        { device_id: pairedDeviceId, display_name: 'Kios uji', camera_label: null },
+      ])
+      api.openKioskDisplaySession.mockResolvedValueOnce({ display_token: 'tok-hint', snapshot })
+    } else {
+      api.openPublicDisplaySession.mockResolvedValueOnce({ display_token: 'tok-hint', snapshot })
+    }
     const w = mount(DisplayView)
     await flushPromises()
     await w.find('[data-testid="display-pin-input"]').setValue('1234')
@@ -1330,7 +1368,7 @@ describe('DisplayView sinyal agent lokal', () => {
     try {
       expect(w.text()).toContain('1 wajah')
       expect(w.get('[data-testid="display-face-guide"]').text()).toBe(
-        'Kios memakai bingkai panduan, bukan mesh wajah.',
+        'Bingkai dan titik panduan bukan hasil presensi.',
       )
       expect(w.findAll('[data-testid^="face-mark-"]')).toHaveLength(1)
       expect(w.find('canvas').exists()).toBe(false)
@@ -1352,6 +1390,154 @@ describe('DisplayView sinyal agent lokal', () => {
     } finally {
       multiple.unmount()
       vi.unstubAllGlobals()
+    }
+  })
+
+  it('shows five optional points only over the matching live face on a paired kiosk', async () => {
+    vi.useFakeTimers()
+    const box = { x: 0.2, y: 0.1, width: 0.6, height: 0.75, acceptable: true, role: 'primary' }
+    const hint = {
+      device_id: 'dev-guide',
+      session_active: true,
+      camera_open: true,
+      frame_fresh: true,
+      observation_fresh: true,
+      face_count: 1,
+      faces: [box],
+    }
+    const w = await mountLiveBoard(hint, 'dev-guide')
+    const toggle = '[data-testid="display-guide-toggle"]'
+    const dots = '[data-testid="display-guide-dots"]'
+    const video = '[data-testid="display-agent-video"]'
+    const visualFace = { ...box, landmarks: Array.from({ length: 478 }, () => [0.5, 0.5]) }
+    try {
+      expect(w.find(toggle).exists()).toBe(false)
+      await w.get(video).trigger('load')
+      expect(w.get(toggle).attributes('aria-pressed')).toBe('false')
+      expect(createVisualWorker).not.toHaveBeenCalled()
+
+      await w.get(toggle).trigger('click')
+      expect(createVisualWorker).toHaveBeenCalledExactlyOnceWith({ frameIntervalMs: 250 })
+      publishVisualFaces([visualFace])
+      await flushPromises()
+      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      expect(w.find('canvas').exists()).toBe(false)
+
+      publishVisualFaces([{ ...visualFace, x: 0, width: 0.1 }])
+      await flushPromises()
+      expect(w.find(dots).exists()).toBe(false)
+      publishVisualFaces([visualFace, visualFace])
+      await flushPromises()
+      expect(w.find(dots).exists()).toBe(false)
+
+      publishVisualFaces([visualFace])
+      await flushPromises()
+      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      hint.face_count = 2
+      hint.faces = [box, box]
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(stopVisualWorker).toHaveBeenCalledTimes(1)
+      expect(w.find(dots).exists()).toBe(false)
+      expect(w.find('[data-testid="face-overlay"]').exists()).toBe(false)
+
+      hint.face_count = 1
+      hint.faces = [box]
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(createVisualWorker).toHaveBeenCalledTimes(2)
+      expect(w.find(dots).exists()).toBe(false)
+      publishVisualFaces([visualFace])
+      await flushPromises()
+      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      failVisualWorker()
+      await flushPromises()
+      expect(w.text()).toContain('Titik tidak tersedia. Bingkai kamera tetap digunakan.')
+      expect(w.findAll('[data-testid^="face-mark-"]')).toHaveLength(1)
+      expect(w.find(dots).exists()).toBe(false)
+      await w.get(toggle).trigger('click')
+      expect(stopVisualWorker).toHaveBeenCalledTimes(2)
+      expect(w.find(dots).exists()).toBe(false)
+    } finally {
+      w.unmount()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('only shows a recent repeated scan as already present on the paired kiosk', async () => {
+    vi.useFakeTimers()
+    let w: ReturnType<typeof mount> | undefined
+    try {
+      w = await mountLiveBoard({}, 'device-test')
+      const recorded = new Date(Date.now() - 60_000).toISOString()
+      const observed = new Date().toISOString()
+      const update = {
+        laboratory_id: 'lab-1',
+        laboratory_name: 'Lab Kimia 1',
+        session_id: 'ses-1',
+        status: 'active',
+        present_count: 1,
+        late_count: 0,
+        waiting_count: 2,
+        total_roster: 3,
+        server_time: observed,
+        spotlight: {
+          full_name: 'Siswa Sintetis',
+          status: 'present',
+          recorded_at: recorded,
+          observed_at: observed,
+          already_recorded: true,
+          recognition_event_id: 'repeat-event-1',
+          source: 'face_recognition',
+        },
+      }
+      const es = FakeEventSource.instances[0]!
+      es.emit('snapshot', update)
+      await w.vm.$nextTick()
+      expect(w.get('[data-testid="display-spotlight"]').text()).toContain('Siswa S.')
+      expect(w.get('[data-testid="display-spotlight"]').text()).toContain('SUDAH ABSEN')
+      expect(w.get('[data-testid="display-live-status"]').text()).toBe(
+        'Terdeteksi kembali. Sudah absen.',
+      )
+      await vi.advanceTimersByTimeAsync(3000)
+      es.emit('snapshot', { ...update, server_time: new Date().toISOString() })
+      await w.vm.$nextTick()
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1001)
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(false)
+      es.emit('snapshot', { ...update, server_time: new Date().toISOString() })
+      await w.vm.$nextTick()
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(false)
+    } finally {
+      w?.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not render a repeat identity on an unpaired lab display', async () => {
+    const w = await mountLiveBoard({})
+    try {
+      const now = new Date().toISOString()
+      FakeEventSource.instances[0]!.emit('snapshot', {
+        laboratory_id: 'lab-1',
+        laboratory_name: 'Lab Kimia 1',
+        session_id: 'ses-1',
+        status: 'active',
+        server_time: now,
+        spotlight: {
+          full_name: 'Siswa Sintetis',
+          status: 'present',
+          recorded_at: now,
+          observed_at: now,
+          already_recorded: true,
+          recognition_event_id: 'repeat-event-1',
+          source: 'face_recognition',
+        },
+      })
+      await w.vm.$nextTick()
+      expect(w.find('[data-testid="display-spotlight"]').exists()).toBe(false)
+      expect(w.text()).not.toContain('Siswa S.')
+    } finally {
+      w.unmount()
     }
   })
 

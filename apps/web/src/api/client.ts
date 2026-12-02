@@ -876,6 +876,13 @@ export interface KioskLiveSpotlight {
   recorded_at: string | null
   recognition_event_id: string | null
   source: string | null
+  already_recorded?: boolean
+  observed_at?: string | null
+}
+
+export type KioskDisplaySnapshot = PublicDisplay & {
+  spotlight?: KioskLiveSpotlight | null
+  server_time?: string
 }
 
 export interface KioskLiveUpdate {
@@ -1388,7 +1395,7 @@ export async function getKioskDisplay(
   token: string,
   light = true,
   signal?: AbortSignal,
-): Promise<PublicDisplay> {
+): Promise<KioskDisplaySnapshot> {
   return withJsonResponseDeadline(async (requestSignal) => {
     const result = await apiClient.GET('/api/v1/public/kiosk-display', {
       params: { query: { light }, header: { authorization: `Bearer ${token}` } },

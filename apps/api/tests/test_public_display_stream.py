@@ -523,6 +523,223 @@ def _http_get(path: str, **kwargs):  # type: ignore[no-untyped-def]
     return asyncio.run(send())
 
 
+def test_kiosk_repeat_is_short_lived_device_bound_and_idempotent(
+    stream_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import timedelta
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from presensi_api import attendance_decision, session_lifecycle
+    from presensi_api.api.security.device_credentials import AuthenticatedDevice
+    from presensi_api.api.v1.routers.device_runtime import device_recognition_event
+    from presensi_api.api.v1.schemas.attendance import RecognitionEventRequest
+    from presensi_api.db.models import (
+        AttendanceRecord,
+        AttendanceSession,
+        SessionStudent,
+        Student,
+    )
+
+    clock = [datetime(2026, 11, 1, 5, tzinfo=UTC)]
+
+    class FrozenRepeatClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            value = cls.fromtimestamp(clock[0].timestamp(), tz or UTC)
+            return value if tz is not None else value.replace(tzinfo=None)
+
+    for module in (attendance_decision, session_lifecycle, display_module):
+        monkeypatch.setattr(module, "datetime", FrozenRepeatClock)
+    notified: list[UUID] = []
+    monkeypatch.setattr(attendance_decision, "notify_display_changed", notified.append)
+    lab, devices = _seed_kiosk_spotlight_scenario(stream_database, now=clock[0])
+    device_a, device_b = devices
+    with stream_database.begin() as session:
+        session.add(
+            KioskScreen(
+                device_id=device_b.id,
+                laboratory_id=lab.id,
+                display_name="Kiosk B",
+                pin_hash=hash_password("2222"),
+            )
+        )
+        # Verify the repeat never sends even the original full roster name.
+        student = session.query(Student).filter_by(student_number="K-A").one()
+        active = session.query(AttendanceSession).one()
+        snapshot_student = session.get(
+            SessionStudent, {"session_id": active.id, "student_id": student.id}
+        )
+        assert snapshot_student is not None
+        snapshot_student.full_name_snapshot = "Kamera Nama Asli"
+        mark = session.query(AttendanceRecord).filter_by(student_id=student.id).one()
+        original_recorded_at = display_module.as_utc(mark.recorded_at).isoformat()
+        request = RecognitionEventRequest(
+            event_id=uuid4(),
+            device_id=device_a.id,
+            session_id=active.id,
+            student_id=student.id,
+            outcome="matched",
+            similarity=Decimal("0.85"),
+            occurred_at=clock[0],
+            model_name="SFace",
+            model_version="2021dec",
+        )
+
+    with stream_database() as session:
+        actor = session.get(Device, device_a.id)
+        assert actor is not None
+        principal = AuthenticatedDevice(device=actor, used_current_credential=True)
+        first = device_recognition_event(device_a.id, request, principal, session)
+        assert first.decision == "no_attendance"
+        assert first.reason == "attendance_already_recorded"
+        assert first.attendance is None
+        assert session.query(AttendanceRecord).count() == 3
+        assert notified == [lab.id]
+
+    token_a, _ = issue_display_token("kiosk", device_a.id, lab.id, TEST_SETTINGS)
+    token_b, _ = issue_display_token("kiosk", device_b.id, lab.id, TEST_SETTINGS)
+    token_lab, _ = issue_display_token("lab", lab.id, lab.id, TEST_SETTINGS)
+    url = "/api/v1/public/kiosk-display"
+
+    def get_snapshot(token: str) -> dict[str, Any]:
+        response = _http_get(url, headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200, response.text
+        payload: dict[str, Any] = response.json()
+        return payload
+
+    first_observed = clock[0].isoformat()
+    kiosk_a = get_snapshot(token_a)
+    assert kiosk_a["server_time"] == first_observed
+    assert kiosk_a["spotlight"] == {
+        "full_name": "Kamera A.",
+        "status": "present",
+        "recorded_at": original_recorded_at,
+        "recognition_event_id": str(first.recognition_event_id),
+        "source": "face_recognition",
+        "already_recorded": True,
+        "observed_at": first_observed,
+    }
+    assert get_snapshot(token_b)["spotlight"] is None
+    assert _http_get(url).status_code == 401
+    wrong_kind = _http_get(url, headers={"Authorization": f"Bearer {token_lab}"})
+    assert wrong_kind.status_code == 401
+    lab_snapshot = _http_get(
+        "/api/v1/public/display", headers={"Authorization": f"Bearer {token_lab}"}
+    )
+    assert lab_snapshot.status_code == 200
+    assert "spotlight" not in lab_snapshot.json()
+
+    stream = display_module._live_event_generator("kiosk", device_a.id, lab.id)
+    kind, live = _collect_first_event(stream)
+    asyncio.run(stream.aclose())
+    assert kind == "snapshot"
+    assert live is not None
+    assert live["spotlight"] == kiosk_a["spotlight"]
+    assert live["present_count"] == 3
+
+    clock[0] += timedelta(seconds=2)
+    with stream_database() as session:
+        actor = session.get(Device, device_a.id)
+        assert actor is not None
+        principal = AuthenticatedDevice(device=actor, used_current_credential=True)
+        second = device_recognition_event(device_a.id, request, principal, session)
+        assert second.replayed is True
+        assert second.recognition_event_id == first.recognition_event_id
+        assert notified == [lab.id]
+    assert get_snapshot(token_a)["spotlight"]["observed_at"] == first_observed
+    clock[0] += timedelta(seconds=2)
+    assert get_snapshot(token_a)["spotlight"] is None
+
+    expired_token, _ = issue_display_token(
+        "kiosk",
+        device_a.id,
+        lab.id,
+        TEST_SETTINGS,
+        now=datetime.now(UTC) - timedelta(hours=13),
+    )
+    expired = _http_get(url, headers={"Authorization": f"Bearer {expired_token}"})
+    assert expired.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("case", "offset"),
+    [
+        ("manual", 0),
+        ("other_camera", 0),
+        ("stale", -5),
+        ("future", 1),
+        ("ambiguous", 0),
+        ("liveness_failed", 0),
+        ("closed_session", 0),
+    ],
+)
+def test_kiosk_repeat_does_not_show_invalid_or_unrelated_sightings(
+    stream_database: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    offset: int,
+) -> None:
+    from datetime import timedelta
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from presensi_api import attendance_decision, session_lifecycle
+    from presensi_api.api.security.device_credentials import AuthenticatedDevice
+    from presensi_api.api.v1.routers.device_runtime import device_recognition_event
+    from presensi_api.api.v1.schemas.attendance import RecognitionEventRequest
+    from presensi_api.db.models import AttendanceRecord, AttendanceSession, Student
+
+    fixed_now = datetime(2026, 11, 1, 5, tzinfo=UTC)
+
+    class FrozenRepeatClock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            value = cls.fromtimestamp(fixed_now.timestamp(), tz or UTC)
+            return value if tz is not None else value.replace(tzinfo=None)
+
+    for module in (attendance_decision, session_lifecycle, display_module):
+        monkeypatch.setattr(module, "datetime", FrozenRepeatClock)
+    lab, devices = _seed_kiosk_spotlight_scenario(stream_database, now=fixed_now)
+    device = devices[0]
+    student_number = {"manual": "K-M", "other_camera": "K-B"}.get(case, "K-A")
+    with stream_database() as session:
+        student = session.query(Student).filter_by(student_number=student_number).one()
+        active = session.query(AttendanceSession).one()
+        actor = session.get(Device, device.id)
+        assert actor is not None
+        if case == "closed_session":
+            active.status = "closed"
+            active.closed_at = fixed_now
+            session.commit()
+        request = RecognitionEventRequest(
+            event_id=uuid4(),
+            device_id=device.id,
+            session_id=active.id,
+            student_id=student.id,
+            outcome="ambiguous" if case == "ambiguous" else "matched",
+            similarity=Decimal("0.85"),
+            liveness_passed=False if case == "liveness_failed" else None,
+            occurred_at=fixed_now + timedelta(seconds=offset),
+            model_name="SFace",
+            model_version="2021dec",
+        )
+        result = device_recognition_event(
+            device.id,
+            request,
+            AuthenticatedDevice(device=actor, used_current_credential=True),
+            session,
+        )
+        assert result.decision == "no_attendance"
+        assert session.query(AttendanceRecord).count() == 3
+    token, _ = issue_display_token("kiosk", device.id, lab.id, TEST_SETTINGS)
+    response = _http_get(
+        "/api/v1/public/kiosk-display", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["spotlight"] is None
+
+
 def test_lab_snapshot_accepts_bearer_header_without_query(
     stream_database: sessionmaker[Session],
 ) -> None:
