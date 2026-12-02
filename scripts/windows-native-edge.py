@@ -158,10 +158,13 @@ def checked(
             stderr = (result.stderr or "").lower()
             categories = (
                 (("permission denied", "access is denied"), "permission-denied"),
-                (("directory exists but is not empty", "exists but is not empty"), "nonempty"),
+                (("exists but is not empty",), "nonempty"),
                 (("required file", "not found"), "missing-file"),
                 (("could not determine", "invalid locale"), "locale-or-environment"),
-                (("could not create restricted token", "could not re-execute"), "restricted-token"),
+                (
+                    ("could not create restricted token", "could not re-execute"),
+                    "restricted-token",
+                ),
                 (("could not execute", "child process exited"), "child-process"),
             )
             kind = next(
@@ -174,6 +177,29 @@ def checked(
                 if result.returncode & 0xFFFFFFFF == 0xC0000135
                 else "unclassified",
             )
+            if kind == "permission-denied":
+                # Disclose the operation, not the reported path or credential.
+                denied = next(
+                    (
+                        line
+                        for line in stderr.splitlines()
+                        if "permission denied" in line or "access is denied" in line
+                    ),
+                    "",
+                )
+                operations = (
+                    ("could not change permissions", "chmod"),
+                    ("could not create directory", "mkdir"),
+                    ("could not access directory", "access-dir"),
+                    ("could not open", "open"),
+                    ("could not read", "read"),
+                    ("could not write", "write"),
+                    ("could not execute", "exec"),
+                )
+                detail = next(
+                    (tag for phrase, tag in operations if phrase in denied), "other"
+                )
+                kind = f"{kind}-{detail}"
             message += f" See initdb diagnostics: {kind}."
         raise LaunchError(message)
     return result

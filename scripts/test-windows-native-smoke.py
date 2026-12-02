@@ -188,7 +188,8 @@ def launcher_diagnostics(log: str) -> tuple[str, str]:
                 issue = f"{match[1]} exit {int(match[2])}"
                 category = re.search(
                     r"See initdb diagnostics: "
-                    r"(permission-denied|nonempty|missing-file|locale-or-environment|"
+                    r"(permission-denied-(?:chmod|mkdir|access-dir|open|read|write|exec|other)|"
+                    r"nonempty|missing-file|locale-or-environment|"
                     r"restricted-token|child-process|missing-dll|unclassified)\.$",
                     line,
                 )
