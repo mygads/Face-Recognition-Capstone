@@ -186,6 +186,15 @@ function isPrimaryFace(face: OverlayFace, index: number): boolean {
   return visualPrimaryIndex.value === index && face.role !== 'ambiguous'
 }
 
+// Reflect only the text back in SVG user units. Geometry stays mirrored to
+// match the camera, while the label starts at the displayed face's left edge.
+const labelTransform = computed(() => (props.mirrored ? 'translate(1 0) scale(-1 1)' : undefined))
+
+function labelX(face: OverlayFace): number {
+  const displayedLeft = props.mirrored ? 1 - (face.x + face.width) : face.x
+  return Math.min(0.98, Math.max(0, displayedLeft))
+}
+
 watch(boxes, drawFaceMesh, { flush: 'post' })
 </script>
 
@@ -233,16 +242,18 @@ watch(boxes, drawFaceMesh, { flush: 'post' })
       />
       <text
         v-if="label && isPrimaryFace(face, index)"
-        :x="Math.min(0.98, Math.max(0, face.x))"
+        :x="labelX(face)"
         :y="Math.max(0.02, face.y - 0.015)"
+        :transform="labelTransform"
         class="face-overlay__tag"
       >
         {{ label }}
       </text>
       <text
         v-else-if="face.role === 'ambiguous' || !isPrimaryFace(face, index)"
-        :x="Math.min(0.98, Math.max(0, face.x))"
+        :x="labelX(face)"
         :y="Math.max(0.02, face.y - 0.015)"
+        :transform="labelTransform"
         class="face-overlay__tag"
       >
         {{ face.role === 'ambiguous' ? 'Bergantian' : 'Wajah lain' }}
