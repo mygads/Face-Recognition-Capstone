@@ -12,11 +12,19 @@ ke dashboard guru/komputer lain.
 ## Satu kamera satu pemilik (PC lab)
 
 Di PC lab yang sama, hanya agent yang membuka kamera fisik (`OpenCVCamera`).
-Browser kiosk dan enrollment mode lab TIDAK memakai `getUserMedia`; keduanya
-membaca `GET /v1/kiosk-stream` (MJPEG loopback) + overlay `FaceOverlay.vue`
-dari `GET /v1/kiosk-hint` (`faces`: box + landmark + kualitas, tanpa identitas).
-Ini mencegah error "device busy" saat 1 kamera diakses dua proses. Perangkat
-operator yang berbeda tetap memakai kamera browsernya sendiri.
+Browser kiosk dan enrollment mode lab tidak memakai `getUserMedia`. Keduanya
+membaca preview MJPEG dari `GET /v1/kiosk-stream` di PC yang sama agar kamera
+fisik tidak dibuka oleh dua proses sekaligus. Perangkat operator yang berbeda
+bisa memilih kamera browsernya sendiri saat enrollment.
+
+- **Kiosk siswa:** hanya menampilkan kotak panduan wajah dari observasi agent.
+  Kiosk tidak menggambar titik landmark atau mesh dan tidak menjalankan model
+  mesh di browser. Kotak hanya muncul saat frame preview dan observasi terbaru
+  tersedia. Gerakkan wajah ke area panduan bila di luar bingkai.
+- **Pendaftaran wajah / Preview kamera staf:** bisa menampilkan mesh sebagai
+  panduan visual di browser. Mesh tidak menentukan hasil pendaftaran atau
+  presensi. Jika video berjalan tetapi mesh tidak tersedia, cek status model
+  dan coba ulang deteksi mesh; jangan instal ulang atau reset database.
 
 ## Model YuNet dan SFace
 
