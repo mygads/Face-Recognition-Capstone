@@ -4,7 +4,7 @@ import asyncio
 import os
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, time, timedelta, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from itertools import count
 from threading import Barrier, Event
 from time import monotonic, sleep
@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateSchema, DropSchema
 
+from presensi_api.api.security import scope as security_scope
 from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
 from presensi_api.api.security.scope import ensure_schedule_operate
@@ -935,14 +936,34 @@ def test_openable_schedules_hide_running_session(
 
 @pytest.mark.parametrize("api_database", ["sqlite", "postgresql"], indirect=True)
 def test_open_choice_matches_owner_and_current_substitute(
-    api_database: sessionmaker[Session],
+    api_database: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # The authorization assertions should not depend on the CI clock passing
+    # either schedule's end or on different UTC and Jakarta calendar dates.
+    fixed_now = datetime(2026, 12, 2, 5, tzinfo=UTC)
+    school_day = fixed_now.astimezone(ZoneInfo("Asia/Jakarta")).date()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> Self:
+            return cls.fromtimestamp(fixed_now.timestamp(), tz)
+
+    class AssignmentDate(date):
+        @classmethod
+        def today(cls) -> Self:
+            return cls.fromordinal(school_day.toordinal())
+
+    monkeypatch.setattr(sessions_router, "datetime", Clock)
+    monkeypatch.setattr(security_scope, "date", AssignmentDate)
     owner_id = schedule_id(api_database)
     substitute_id = UUID(int=43)
     other_teacher_id = UUID(int=45)
     with api_database.begin() as session:
         owned = session.get(PracticumSchedule, owner_id)
         assert owned is not None
+        owned.weekday = school_day.weekday()
+        owned.effective_from = school_day
+        owned.effective_through = school_day
         owned.end_time = time(23, 58)
         session.add(
             User(
@@ -983,14 +1004,14 @@ def test_open_choice_matches_owner_and_current_substitute(
         assignment = session.get(TeacherClassAssignment, (substitute_id, class_id))
         assert assignment is not None
         assignment.is_substitute = True
-        assignment.starts_on = datetime.now(UTC).date() + timedelta(days=2)
+        assignment.starts_on = school_day + timedelta(days=2)
     assert open_choices() == {str(owner_id)}
 
     with api_database.begin() as session:
         assignment = session.get(TeacherClassAssignment, (substitute_id, class_id))
         assert assignment is not None
-        assignment.starts_on = datetime.now(UTC).date() - timedelta(days=2)
-        assignment.ends_on = datetime.now(UTC).date() + timedelta(days=2)
+        assignment.starts_on = school_day - timedelta(days=2)
+        assignment.ends_on = school_day + timedelta(days=2)
     assert open_choices() == {str(owner_id), str(other_id)}
     opened = request(
         "POST", "/api/v1/sessions", {"practicum_schedule_id": str(other_id)}
