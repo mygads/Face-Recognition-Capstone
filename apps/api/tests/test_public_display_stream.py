@@ -573,7 +573,7 @@ def test_kiosk_repeat_is_short_lived_device_bound_and_idempotent(
         assert snapshot_student is not None
         snapshot_student.full_name_snapshot = "Kamera Nama Asli"
         mark = session.query(AttendanceRecord).filter_by(student_id=student.id).one()
-        original_recorded_at = display_module.as_utc(mark.recorded_at).isoformat()
+        original_recorded_at = session_lifecycle.as_utc(mark.recorded_at).isoformat()
         request = RecognitionEventRequest(
             event_id=uuid4(),
             device_id=device_a.id,
