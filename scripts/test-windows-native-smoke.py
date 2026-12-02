@@ -188,7 +188,9 @@ def launcher_diagnostics(log: str) -> tuple[str, str]:
                 issue = f"{match[1]} exit {int(match[2])}"
                 category = re.search(
                     r"See initdb diagnostics: "
-                    r"(permission-denied-(?:chmod|mkdir|access-dir|open|read|write|exec|other)|"
+                    r"(permission-denied-(?:chmod|mkdir|access-dir|exec|other|"
+                    r"(?:open|read|write)-(?:password-file|bootstrap-file|data-file|"
+                    r"server-binary|unknown-file))|"
                     r"nonempty|missing-file|locale-or-environment|"
                     r"restricted-token|child-process|missing-dll|unclassified)\.$",
                     line,
@@ -611,7 +613,15 @@ def main() -> int:
     args = parser.parse_args()
     if sys.platform != "win32" or sys.version_info < (3, 11):
         parser.error("This smoke requires Windows and Python 3.11 or newer.")
-    temp = Path(tempfile.mkdtemp(prefix="presensi-native-smoke-")).resolve()
+    # The GitHub worker profile's inherited TEMP is not guaranteed to be
+    # accessible to PostgreSQL's restricted child. Use the job's temp volume,
+    # then explicitly grant the current SID inside the disposable fixture only.
+    runner_temp = (
+        os.environ.get("RUNNER_TEMP") if os.environ.get("GITHUB_ACTIONS") else None
+    )
+    temp = Path(
+        tempfile.mkdtemp(prefix="presensi-native-smoke-", dir=runner_temp)
+    ).resolve()
     try:
         isolate_fixture_acl(temp)
         binary = pg_bin(temp, args.pg_archive)

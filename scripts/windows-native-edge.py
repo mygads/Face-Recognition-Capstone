@@ -199,6 +199,22 @@ def checked(
                 detail = next(
                     (tag for phrase, tag in operations if phrase in denied), "other"
                 )
+                # File identities are fixed labels; never return the native path.
+                if detail in {"open", "read", "write"}:
+                    target = next(
+                        (
+                            tag
+                            for marker, tag in (
+                                ("pw.txt", "password-file"),
+                                ("postgres.bki", "bootstrap-file"),
+                                ("postgres-data", "data-file"),
+                                ("postgres.exe", "server-binary"),
+                            )
+                            if marker in denied
+                        ),
+                        "unknown-file",
+                    )
+                    detail = f"{detail}-{target}"
                 kind = f"{kind}-{detail}"
             message += f" See initdb diagnostics: {kind}."
         raise LaunchError(message)
