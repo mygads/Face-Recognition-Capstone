@@ -1329,6 +1329,9 @@ describe('DisplayView sinyal agent lokal', () => {
     const w = await mountLiveBoard(hint)
     try {
       expect(w.text()).toContain('1 wajah')
+      expect(w.get('[data-testid="display-face-guide"]').text()).toBe(
+        'Kios memakai bingkai panduan, bukan mesh wajah.',
+      )
       expect(w.findAll('[data-testid^="face-mark-"]')).toHaveLength(1)
       expect(w.find('canvas').exists()).toBe(false)
       expect(createVisualWorker).not.toHaveBeenCalled()
