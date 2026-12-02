@@ -1762,6 +1762,9 @@ onBeforeUnmount(() => {
               >Bingkai hijau siap diverifikasi.</span
             >
           </p>
+          <p class="kiosk__muted" data-testid="display-face-guide">
+            Kios memakai bingkai panduan, bukan mesh wajah.
+          </p>
           <p
             v-if="agentStreamState === 'failed' && !showBrowserCamera"
             class="kiosk__muted"
