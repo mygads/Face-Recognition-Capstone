@@ -17,10 +17,15 @@ Docker, PostgreSQL, dan web tidak diperlukan di PC kamera.
    ini tidak mengambil atau menghapus data Docker. Jangan salin direktori
    data PostgreSQL atau berkas rahasia antar-mode. Pemindahan data harus
    pakai prosedur backup/restore dan verifikasi tersendiri.
-3. Di PowerShell biasa dari folder repo, jalankan setup sekali. Sesuaikan
-   lokasi `bin` bila berbeda. Gunakan checkout pada commit yang sudah ditinjau.
+3. Dari PowerShell biasa, clone proyek atau masuk ke checkout terpisah yang
+   sudah ditinjau. Jalankan setup Windows sekali, dengan lokasi `bin` yang
+   sesuai. Jangan jalankan ulang setup untuk restart.
 
 ```powershell
+# Dua baris pertama hanya untuk instalasi dari checkout baru.
+git clone --branch main --single-branch https://github.com/mygads/Face-Recognition-Capstone.git Face-Recognition-Capstone-Native
+cd Face-Recognition-Capstone-Native
+git rev-parse HEAD
 py -3 scripts/windows-native-edge.py setup --pg-bin 'C:\Program Files\PostgreSQL\16\bin'
 ```
 

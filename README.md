@@ -214,9 +214,19 @@ dapat mereset database berisi akun.
 
 ### Nyalakan ulang AI Edge di Windows setelah PC mati
 
-- **Lokal tanpa Docker:** setelah login, klik dua kali **Mulai-Presensi-Tanpa-Docker.cmd**. Klik **Cek-Presensi-Tanpa-Docker.cmd** untuk status. Lihat [langkah dan autostart opsional](docs/windows-native-edge.md#nyalakan-lagi-setelah-pc-mati).
-- **Lokal dengan Docker:** klik dua kali **Mulai-Presensi-Lokal.cmd** pada checkout instalasi. Jika container lama sudah dihapus, berikan nama proyek awal, misalnya `.\Mulai-Presensi-Lokal.cmd --compose-project presensi-local-dev`. Jangan hapus volume.
-- **PC kamera lab:** setelah pairing dan login Windows, klik dua kali **Mulai-Kamera-Lab.cmd** dari folder instalasi. Web dan DB tetap dikelola di server sekolah jika server terpisah. Pastikan perangkat **Online** dan preview bergerak sebelum presensi.
+Gunakan folder yang sama dengan instalasi awal. Jangan jalankan ulang setup,
+seed admin, atau hapus volume hanya untuk menyalakan aplikasi.
+
+| Instalasi awal | Setelah login Windows | Cara cek |
+| --- | --- | --- |
+| Lokal tanpa Docker | Klik dua kali **Mulai-Presensi-Tanpa-Docker.cmd**. Launcher menyalakan PostgreSQL, Core API dan web, serta agent jika sudah dipasangkan. | Klik **Cek-Presensi-Tanpa-Docker.cmd**. Ikuti [panduan setup dan autostart opsional setelah login](docs/windows-native-edge.md). |
+| Lokal dengan Docker | Klik dua kali **Mulai-Presensi-Lokal.cmd**. Launcher menunggu Docker Desktop Linux, lalu menyalakan PostgreSQL, Core API, web, dan agent yang telah dipasangkan. Jika Docker Desktop belum siap, buka aplikasinya lalu ulangi. | Jalankan `docker compose --project-name presensi-local-dev ps` dari checkout dan buka alamat web yang dicetak launcher. Ganti nama proyek dengan yang dipakai saat setup. |
+| PC yang hanya menjalankan kamera lab | Setelah pairing, klik dua kali **Mulai-Kamera-Lab.cmd**. PostgreSQL, Core API, dan web tetap berjalan di server sekolah, bukan di PC kamera. | Di panel perangkat, pastikan status **Online** dan preview bergerak sebelum presensi. |
+
+Jika container Docker lama sudah dihapus, jalankan
+`.\Mulai-Presensi-Lokal.cmd --compose-project presensi-local-dev` dengan nama
+proyek yang sama seperti saat instalasi awal, agar volume yang masih ada
+bisa dipakai kembali. Restart tidak mengembalikan volume yang sudah dihapus.
 
 ### Wizard kamera lokal vs PC lab dengan Core sekolah
 
