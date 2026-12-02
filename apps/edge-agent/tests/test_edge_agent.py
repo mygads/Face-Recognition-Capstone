@@ -5339,3 +5339,113 @@ def test_startup_keeps_camera_disabled_when_core_control_arrives_first(
         service.stop()
         worker.join(3)
         assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("race", ["buffered", "inference", "before_enqueue"])
+def test_camera_test_lease_discards_attendance_across_both_transitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    race: str,
+) -> None:
+    from presensi_edge_agent import service as service_module
+
+    config = load_config(
+        EXAMPLE_CONFIG,
+        environ={
+            "PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID),
+            "PRESENSI_EDGE_MIN_TOP1_SIMILARITY": "0.65",
+            "PRESENSI_EDGE_MIN_TOP1_TOP2_MARGIN": "0.2",
+        },
+    )
+    matched = TrackDecision(
+        track_id="synthetic-test",
+        state="accepted",
+        decision=RecognitionDecision(
+            outcome="matched", student_id=STUDENT_ID, confidence=0.99
+        ),
+        observation_count=3,
+    )
+    calls = 0
+    transition_done = False
+
+    def transition() -> None:
+        nonlocal transition_done
+        assert preview is not None
+        assert not transition_done
+        transition_done = True
+        preview._open_session("temporary-test", camera_test=True)
+        preview._close_session("temporary-test")
+
+    class FakeCamera:
+        def open(self) -> None:
+            raise AssertionError("No physical camera")
+
+        def read(self) -> tuple[bool, object | None]:
+            raise AssertionError("No physical camera")
+
+        def close(self) -> None: ...
+
+    class FakeApi:
+        def close(self) -> None: ...
+
+    class Recognizer:
+        def process(
+            self,
+            frame: object,
+            gallery: tuple[GalleryEntry, ...],
+            captured_at: datetime,
+        ) -> TrackDecision:
+            nonlocal calls
+            calls += 1
+            if race == "inference" and not transition_done:
+                transition()
+            return matched
+
+        def reset(self) -> None: ...
+
+    outbox = EventOutbox(tmp_path / "camera-test-mode.sqlite3", max_pending=10)
+    service = EdgeService(
+        config,
+        FakeCamera(),
+        FakeApi(),
+        outbox,
+        Recognizer(),  # type: ignore[arg-type]
+        lambda: {},
+    )
+    service.cache.replace(
+        parse_session_cache(
+            sample_bundle_payload(),
+            device_id=DEVICE_ID,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+    )
+    preview = service.preview
+    assert preview is not None
+    try:
+        if race == "before_enqueue":
+            original = service_module.event_payload
+
+            def create_event(*args: object, **kwargs: object) -> dict[str, object]:
+                payload = original(*args, **kwargs)  # type: ignore[arg-type]
+                if not transition_done:
+                    transition()
+                return payload
+
+            monkeypatch.setattr(service_module, "event_payload", create_event)
+        if race == "buffered":
+            preview._open_session("first-test", camera_test=True)
+            lease_epoch, _ = service._attendance_state()
+            service._process_frame(object(), attendance_epoch=lease_epoch)
+            assert calls == 0
+            preview._close_session("first-test")
+            service._process_frame(object(), attendance_epoch=lease_epoch)
+            assert calls == 0
+        else:
+            service._process_frame(object())
+            assert transition_done
+        assert outbox.counts() == (0, 0)
+        service._process_frame(object())
+        assert outbox.counts() == (1, 0)
+    finally:
+        outbox.close()

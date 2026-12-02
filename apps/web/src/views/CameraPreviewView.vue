@@ -20,27 +20,8 @@ type PreviewStatus = {
   camera_open: boolean
   frame_fresh?: boolean
   frame_age_ms?: number | null
-  session_active: boolean
-  recognition_state: string
-  recognition_reason_code?: string | null
-  display_name: string | null
-  diagnostic_candidate?: DiagnosticCandidate | null
-  updated_at: number | null
+  recognition_state?: string
   camera_observation?: CameraObservation
-  camera_metrics?: CameraRuntimeMetrics
-  attendance_result?: AttendanceResult | null
-}
-
-type CameraRuntimeMetrics = {
-  frame_width: number | null
-  frame_height: number | null
-  capture_fps: number | null
-  requested_fps: number | null
-  driver_fps: number | null
-  quality_state: string
-  quality_source: 'face_check' | 'frame_filter' | null
-  quality_checked_at: string | null
-  measured_at: string | null
 }
 
 type CameraFaceObservation = {
@@ -67,32 +48,10 @@ type CameraFaceObservation = {
 
 type CameraObservation = {
   state: 'pending' | 'ready' | 'adjust' | 'no_face' | 'multiple_faces' | 'unavailable'
-  message: string
   frame_width: number
   frame_height: number
   face_count: number
   faces: CameraFaceObservation[]
-}
-
-type AttendanceResult = {
-  decision:
-    | 'pending'
-    | 'recorded'
-    | 'already_recorded'
-    | 'not_recorded'
-    | 'delivery_failed'
-    | 'confirmation_unavailable'
-  attendance_status: 'present' | 'late' | null
-  display_name?: string | null
-  class_name?: string | null
-  updated_at: number
-}
-
-type DiagnosticCandidate = {
-  display_name: string
-  class_name: string
-  similarity: number
-  updated_at: number
 }
 
 const auth = useAuthStore()
@@ -100,6 +59,7 @@ const route = useRoute()
 const router = useRouter()
 const pageRoot = ref<HTMLElement | null>(null)
 const previewToken = ref<string | null>(null)
+const safePreviewLease = ref(false)
 const devices = ref<Device[]>([])
 const selectedDeviceId = ref('')
 const devicesLoading = ref(true)
@@ -107,11 +67,17 @@ const deviceLoadError = ref<string | null>(null)
 const unavailableRequestedDevice = ref(false)
 let deviceCatalogRead: AbortController | undefined
 let deviceCatalogVerified = false
+const CANONICAL_DEVICE_UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const CAMERA_PAGE_SIZE = 100
 const MAX_CAMERA_CATALOG_PAGES = 20
 const selectedDevice = computed(
   () => devices.value.find((device) => device.device_id === selectedDeviceId.value) ?? null,
 )
+
+function verifiedPreviewDeviceId(): string | null {
+  const id = selectedDevice.value?.device_id
+  return deviceCatalogVerified && id && CANONICAL_DEVICE_UUID.test(id) ? id : null
+}
 
 function syncSelectionToUrl(): void {
   void router.replace({
@@ -181,15 +147,19 @@ async function loadDevices(): Promise<void> {
 
 function selectPreviewDevice(deviceId: string): void {
   if (selectedDeviceId.value === deviceId) return
+  const previous = previewToken.value
+  safePreviewLease.value = false
+  previewToken.value = null
+  unsafePreviewAgent.value = false
+  previewDeviceConflict.value = false
   selectedDeviceId.value = deviceId
+  clearInitialPreviewRetry()
+  initialRetryAttempts = 0
+  stopStatusPolling()
   resetPreviewFeed()
-  if (!deviceId || !previewToken.value) return
-  const generation = feedGeneration
-  void refreshStatus().catch((error) => {
-    if (!stopped && generation === feedGeneration) {
-      errorMessage.value = error instanceof Error ? error.message : 'Status kamera tidak tersedia.'
-    }
-  })
+  if (previous) closePreviewSession(previous)
+  if (verifiedPreviewDeviceId()) void startInitialPreview()
+  else isStarting.value = false
 }
 
 function reconcileRouteDevice(): void {
@@ -226,7 +196,9 @@ const selectedDeviceMatchesAgent = computed(() => {
     agentDeviceId.toLowerCase() === selectedDeviceId.value.toLowerCase(),
   )
 })
+const previewDeviceConflict = ref(false)
 const devicePairingMismatch = computed(() => {
+  if (previewDeviceConflict.value) return true
   const agentDeviceId = previewStatus.value?.device_id
   return Boolean(
     selectedDeviceId.value &&
@@ -242,8 +214,11 @@ const localAgentDeviceName = computed(() => {
   return devices.value.find((device) => device.device_id.toLowerCase() === agentDeviceId)?.name
 })
 const previewPlaceholderMessage = computed(() => {
+  if (unsafePreviewAgent.value) return SAFE_PREVIEW_UPGRADE_MESSAGE
   if (unavailableRequestedDevice.value) return 'Pilih perangkat lain untuk menampilkan preview.'
   if (!selectedDeviceId.value) return 'Daftarkan dan siapkan perangkat AI_EDGE terlebih dahulu.'
+  if (!verifiedPreviewDeviceId())
+    return 'Identitas perangkat pada daftar kamera belum valid. Muat ulang daftar perangkat.'
   if (previewStatus.value?.recognition_state === 'camera_disabled') {
     return 'Kamera sedang dijeda. Lanjutkan kamera dari halaman Perangkat untuk mengaktifkan preview.'
   }
@@ -257,25 +232,8 @@ const previewPlaceholderMessage = computed(() => {
   }
   return 'Pastikan agent AI_EDGE berjalan pada komputer kamera yang dipilih.'
 })
-const diagnosticCandidate = computed(() => {
-  const candidate = previewStatus.value?.diagnostic_candidate
-  if (!candidate || Date.now() / 1000 - candidate.updated_at > 3) return null
-  return candidate
-})
-const unmatchedObservedFace = computed(
-  () =>
-    cameraFeedLive.value &&
-    previewStatus.value?.session_active === true &&
-    ((cameraObservation.value?.face_count ?? 0) > 0 || faceMesh.faces.value.length > 0) &&
-    !diagnosticCandidate.value,
-)
-const sessionRequired = computed(
-  () =>
-    Boolean(previewStatus.value) &&
-    previewStatus.value?.session_active === false &&
-    previewStatus.value?.recognition_state !== 'camera_disabled',
-)
 const errorMessage = ref<string | null>(null)
+const unsafePreviewAgent = ref(false)
 const isStarting = ref(true)
 const isFullscreen = ref(false)
 // Transport utama: satu koneksi MJPEG /v1/stream (tanpa handshake per-frame).
@@ -287,7 +245,7 @@ const streamRetry = ref(0)
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined
 let initialRetryTimer: ReturnType<typeof setTimeout> | undefined
 let initialRetryAttempts = 0
-let openingInitialPreview = false
+let openingInitialGeneration: number | null = null
 const INITIAL_PREVIEW_RETRY_DELAY_MS = 3000
 const MAX_INITIAL_PREVIEW_RETRIES = 3
 let feedGeneration = 0
@@ -297,6 +255,7 @@ const streamUrl = computed(() => {
 })
 const hasFeed = computed(
   () =>
+    safePreviewLease.value &&
     selectedDeviceMatchesAgent.value &&
     ((transport.value === 'poll' && frameUrl.value !== null) ||
       (transport.value === 'stream' && streamUrl.value !== null)),
@@ -354,10 +313,12 @@ const previewFrameHeight = computed(
   () => faceMesh.frameSize.value.height || cameraObservation.value?.frame_height || undefined,
 )
 const placeholderTitle = computed(() => {
+  if (unsafePreviewAgent.value) return 'Agent perlu diperbarui'
   if (previewStatus.value?.recognition_state === 'camera_disabled') return 'Kamera dijeda'
   if (devicePairingMismatch.value) return 'Perangkat kamera berbeda'
-  if (devicePairingUnverified.value) return 'Identitas kamera belum terverifikasi'
+  if (devicePairingUnverified.value) return 'Perangkat kamera belum terverifikasi'
   if (!selectedDeviceId.value) return 'Belum ada perangkat kamera'
+  if (!verifiedPreviewDeviceId()) return 'Perangkat kamera belum terverifikasi'
   if (errorMessage.value) return 'Preview belum tersedia'
   if (transport.value === 'stream' && !streamAlive.value) return 'Menyambungkan video kamera…'
   return isStarting.value ? 'Menghubungkan ke agent…' : 'Preview belum tersedia'
@@ -385,20 +346,20 @@ function resetPreviewFeed(): void {
   previewStatus.value = null
   lastFrameAt.value = null
   consecutiveUnavailable = 0
-  errorMessage.value = null
-  isStarting.value = true
+  errorMessage.value = unsafePreviewAgent.value ? SAFE_PREVIEW_UPGRADE_MESSAGE : null
+  isStarting.value = !unsafePreviewAgent.value
   if (transport.value === 'poll' && previewToken.value) void pollFrame()
 }
 
-function onStreamLoad(): void {
-  if (stopped) return
+function onStreamLoad(event: Event): void {
+  if (stopped || !safePreviewLease.value || event.currentTarget !== previewImage.value) return
   streamAlive.value = true
   errorMessage.value = null
   isStarting.value = false
 }
 
-function onStreamError(): void {
-  if (stopped) return
+function onStreamError(event: Event): void {
+  if (stopped || !safePreviewLease.value || event.currentTarget !== previewImage.value) return
   streamAlive.value = false
   if (transport.value === 'stream') {
     // Fallback keeps the picture visible while a one-connection MJPEG stream
@@ -445,33 +406,9 @@ async function reconnectStream(): Promise<void> {
 let frameTimer: ReturnType<typeof setTimeout> | undefined
 let frameRequest: AbortController | undefined
 let statusTimer: ReturnType<typeof setTimeout> | undefined
+let statusLoopGeneration = 0
 let stopped = false
 let renewalInFlight: { generation: number; promise: Promise<string | null> } | null = null
-
-const recentAttendanceResult = computed(() => {
-  const result = previewStatus.value?.attendance_result
-  if (!result) return null
-  if (result.decision === 'recorded' && Date.now() / 1000 - result.updated_at > 15) {
-    return null
-  }
-  return result
-})
-const identityMatched = computed(
-  () =>
-    previewStatus.value?.recognition_state === 'accepted' ||
-    recentAttendanceResult.value?.decision === 'recorded' ||
-    recentAttendanceResult.value?.decision === 'already_recorded' ||
-    recentAttendanceResult.value?.decision === 'confirmation_unavailable',
-)
-const identityPanelClass = computed(() => {
-  const decision = recentAttendanceResult.value?.decision
-  if (decision === 'delivery_failed' || decision === 'not_recorded') return 'is-rejected'
-  if (decision === 'recorded' || decision === 'already_recorded') return 'is-recorded'
-  if (decision === 'confirmation_unavailable') return 'is-pending'
-  if (identityMatched.value) return 'is-matched'
-  if (decision === 'pending') return 'is-pending'
-  return ''
-})
 
 const cameraObservationLabel = computed(() => {
   switch (cameraObservation.value?.state) {
@@ -490,118 +427,26 @@ const cameraObservationLabel = computed(() => {
   }
 })
 const cameraFrameMessage = computed(() => {
-  if (previewStatus.value?.recognition_state === 'camera_disabled') {
-    return 'Kamera sedang dijeda. Lanjutkan dari halaman Perangkat untuk menampilkan preview.'
-  }
-  return cameraObservation.value?.message ?? 'Menghubungkan ke kamera…'
-})
-
-const identityTitle = computed(() => {
-  if (recentAttendanceResult.value?.decision === 'recorded') {
-    return recentAttendanceResult.value.display_name ?? 'Presensi tercatat'
-  }
-  if (recentAttendanceResult.value?.decision === 'already_recorded') {
-    return recentAttendanceResult.value.display_name ?? 'Presensi sudah tercatat'
-  }
-  if (recentAttendanceResult.value?.decision === 'not_recorded') {
-    return previewStatus.value?.display_name ?? 'Presensi belum tercatat'
-  }
-  if (recentAttendanceResult.value?.decision === 'confirmation_unavailable') {
-    return recentAttendanceResult.value.display_name ?? 'Konfirmasi presensi belum tersedia'
-  }
-  if (recentAttendanceResult.value?.decision === 'delivery_failed') {
-    return recentAttendanceResult.value.display_name ?? 'Pengiriman presensi bermasalah'
-  }
-  if (previewStatus.value?.recognition_state === 'accepted') {
-    return previewStatus.value.display_name ?? 'Identitas cocok'
-  }
-  if (sessionRequired.value) {
-    return 'Sesi belum dibuka'
-  }
-  if (previewStatus.value?.recognition_state === 'camera_disabled') return 'Kamera dijeda'
-  if (previewStatus.value?.recognition_reason_code === 'single_identity_gallery') {
-    return 'Butuh identitas pembanding'
-  }
-  if (diagnosticCandidate.value) return diagnosticCandidate.value.display_name
-  if (cameraObservation.value?.state === 'no_face') return 'Arahkan wajah ke kamera'
-  if (cameraObservation.value?.state === 'multiple_faces') return 'Satu orang per bingkai'
-  if (!isFullscreen.value) {
-    if (previewStatus.value?.recognition_state === 'waiting_for_calibration') {
-      return 'Pengenalan belum siap'
-    }
-    return 'Menunggu wajah'
-  }
-  if (previewStatus.value?.recognition_state === 'waiting_for_calibration') {
-    return 'Pengenalan belum siap'
-  }
-  if (
-    recentAttendanceResult.value?.decision === 'pending' ||
-    previewStatus.value?.recognition_state === 'accepted'
-  )
-    return 'Memeriksa presensi'
-  if (cameraObservation.value?.state === 'ready') return 'Memeriksa wajah'
-  return 'Posisikan wajah di kamera'
-})
-
-const attendanceBadgeMessage = computed(() => {
-  switch (recentAttendanceResult.value?.decision) {
-    case 'recorded':
-    case 'already_recorded':
-      return 'Presensi tercatat'
-    case 'confirmation_unavailable':
-      return 'Konfirmasi presensi belum tersedia'
-    case 'delivery_failed':
-      return 'Identitas cocok · pengiriman bermasalah'
-    case 'not_recorded':
-      return 'Identitas cocok · presensi belum tercatat'
+  switch (cameraObservation.value?.state) {
+    case 'ready':
+      return 'Posisi dan kualitas gambar cukup untuk uji kamera.'
+    case 'adjust':
+      return 'Coba maju sedikit atau atur pencahayaan dari depan.'
+    case 'no_face':
+      return 'Posisikan wajah di dalam bingkai.'
+    case 'multiple_faces':
+      return 'Bergantian agar kualitas satu wajah bisa diperiksa.'
+    case 'unavailable':
+      return 'Periksa koneksi kamera dan posisi perangkat.'
     default:
-      return 'Identitas cocok · menunggu konfirmasi server'
+      return 'Menunggu gambar kamera yang bisa diperiksa.'
   }
 })
 
-const identityDisplayMessage = computed(() => {
-  if (recentAttendanceResult.value?.decision === 'recorded') {
-    const className = recentAttendanceResult.value.class_name
-    const prefix = className ? `${className} · ` : ''
-    return recentAttendanceResult.value.attendance_status === 'late'
-      ? `${prefix}Presensi sudah tercatat sebagai terlambat.`
-      : `${prefix}Presensi sudah tercatat sebagai hadir.`
-  }
-  if (recentAttendanceResult.value?.decision === 'already_recorded') {
-    return 'Presensi siswa ini sudah tercatat pada sesi aktif. Tidak perlu memindai ulang.'
-  }
-  if (recentAttendanceResult.value?.decision === 'not_recorded') {
-    return 'Identitas cocok, tetapi sesi atau aturan server belum mengizinkan presensi. Minta petugas memeriksa.'
-  }
-  if (recentAttendanceResult.value?.decision === 'confirmation_unavailable') {
-    return 'Server belum memberi konfirmasi. Periksa daftar presensi pada sesi ini sebelum memindai ulang.'
-  }
-  if (recentAttendanceResult.value?.decision === 'delivery_failed') {
-    return 'Data presensi gagal dikirim. Minta petugas memeriksa status perangkat dan daftar presensi.'
-  }
-  if (sessionRequired.value) {
-    return 'Buka sesi untuk kelas siswa. AI hanya memeriksa siswa yang ada di daftar sesi tersebut.'
-  }
-  if (diagnosticCandidate.value) {
-    return 'Nama ini masih kandidat. Presensi belum tercatat sampai hasil dikonfirmasi server.'
-  }
-  if (!isFullscreen.value) {
-    return recognitionMessage.value
-  }
-  if (!previewStatus.value?.session_active) return recognitionMessage.value
-  if (previewStatus.value?.recognition_state === 'waiting_for_calibration') {
-    return recognitionMessage.value
-  }
-  if (previewStatus.value?.recognition_reason_code === 'single_identity_gallery') {
-    return recognitionMessage.value
-  }
-  if (
-    recentAttendanceResult.value?.decision === 'pending' ||
-    previewStatus.value?.recognition_state === 'accepted'
-  ) {
-    return 'Kecocokan sedang divalidasi server. Tunggu sebentar.'
-  }
-  return cameraObservation.value?.message ?? recognitionMessage.value
+const cameraCheckSummary = computed(() => {
+  if (!previewStatus.value) return 'Status belum tersedia'
+  if (previewStatus.value.recognition_state === 'camera_disabled') return 'Kamera dijeda'
+  return previewStatus.value.camera_open ? 'Terhubung' : 'Tidak terhubung'
 })
 
 const previewHost = computed(() => {
@@ -612,57 +457,29 @@ const previewBaseUrl = computed(() =>
   previewHost.value ? `http://${previewHost.value}:8765` : null,
 )
 
-const recognitionMessage = computed(() => {
-  if (!previewStatus.value) return 'Menghubungkan ke kamera pada komputer ini…'
-  if (previewStatus.value.recognition_state === 'camera_disabled') {
-    return 'Kamera sedang dijeda dari halaman Perangkat. Lanjutkan kamera jika ingin melihat preview.'
-  }
-  if (!previewStatus.value.camera_open)
-    return 'Kamera belum terbuka. Periksa agent dan koneksi kamera.'
-  if (!previewStatus.value.session_active)
-    return 'Kamera aktif. Buka sesi presensi untuk mulai memeriksa identitas siswa.'
-  switch (previewStatus.value.recognition_state) {
-    case 'waiting_for_calibration':
-      return 'Pengenalan belum siap. Minta admin memeriksa pengaturan AI.'
-    case 'preview_only':
-      return 'Pencocokan preview berjalan untuk kelas terjadwal di laboratorium ini. Hasilnya belum menjadi presensi.'
-    case 'checking':
-    case 'collecting':
-      return 'Sedang memeriksa wajah. Hadap lurus ke kamera dan tahan sebentar.'
-    case 'accepted':
-      return previewStatus.value.display_name
-        ? 'Identitas cocok. Mengirim presensi untuk konfirmasi server.'
-        : 'Identitas cocok, tetapi nama tidak tersedia dalam daftar siswa pada sesi ini.'
-    case 'retry_frontal':
-      if (previewStatus.value.recognition_reason_code === 'single_identity_gallery') {
-        return 'Belum cukup pembanding untuk memastikan identitas. Gunakan sesi dengan lebih dari satu siswa terdaftar.'
-      }
-      return 'Belum cukup yakin. Minta siswa menghadap lurus ke kamera.'
-    case 'rejected':
-      return 'Belum cocok atau kualitas gambar belum cukup. Periksa posisi dan pencahayaan.'
-    case 'camera_unavailable':
-      return 'Kamera terputus. Agent akan mencoba menyambungkan kembali.'
-    case 'stopped':
-      return 'Agent kamera sedang berhenti.'
-    default:
-      return 'Kamera siap; menunggu frame berikutnya.'
-  }
-})
+const SAFE_PREVIEW_UPGRADE_MESSAGE =
+  'Preview tidak dibuka karena agent belum menjamin bahwa uji kamera tidak mencatat presensi. Perbarui agent AI_EDGE, lalu coba sambungkan lagi.'
+
+const PREVIEW_DEVICE_MISMATCH_MESSAGE =
+  'Agent pada komputer ini tidak terpasang untuk perangkat yang dipilih. Pilih perangkat yang cocok atau buka preview pada komputer kamera tersebut.'
 
 class PreviewAccessDeniedError extends Error {}
+class PreviewUnsafeAgentError extends Error {}
+class PreviewDeviceMismatchError extends Error {}
 
-async function openPreviewSession(): Promise<string> {
+async function openPreviewSession(deviceId: string): Promise<string> {
   if (!previewBaseUrl.value) {
     throw new Error('Buka dashboard dari browser pada komputer AI_EDGE yang menjalankan kamera.')
   }
   const accessToken = auth.getValidAccessToken()
   if (!accessToken) throw new Error('Sesi login sudah berakhir. Masuk kembali lalu buka preview.')
   const response = await fetchWithPreviewTimeout(
-    `${previewBaseUrl.value}/v1/session`,
+    `${previewBaseUrl.value}/v1/session?purpose=camera-preview`,
     {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${accessToken}`,
+        'X-Presensi-Preview-Device-ID': deviceId,
       },
       cache: 'no-store',
     },
@@ -671,17 +488,29 @@ async function openPreviewSession(): Promise<string> {
   if (!response.ok) {
     if (response.status === 403)
       throw new PreviewAccessDeniedError('Preview hanya tersedia untuk ADMIN atau LABORANT.')
+    if (response.status === 404) throw new PreviewUnsafeAgentError(SAFE_PREVIEW_UPGRADE_MESSAGE)
+    if (response.status === 409)
+      throw new PreviewDeviceMismatchError(PREVIEW_DEVICE_MISMATCH_MESSAGE)
     throw new Error('Agent preview tidak merespons. Pastikan AI_EDGE aktif di komputer ini.')
   }
-  const result = response.data as { preview_token?: unknown }
-  if (typeof result.preview_token !== 'string') {
+  const result = response.data as {
+    preview_token?: unknown
+    attendance_suppressed?: unknown
+  } | null
+  const token = result?.preview_token
+  if (result?.attendance_suppressed !== true) {
+    if (typeof token === 'string' && token.trim()) closePreviewSession(token)
+    throw new PreviewUnsafeAgentError(SAFE_PREVIEW_UPGRADE_MESSAGE)
+  }
+  if (typeof token !== 'string' || !token.trim()) {
     throw new Error('Agent mengirim respons preview yang tidak valid.')
   }
-  return result.preview_token
+  return token
 }
 
 function renewPreviewSession(generation: number, rejectedToken?: string): Promise<string | null> {
-  if (stopped || generation !== feedGeneration) return Promise.resolve(null)
+  const deviceId = verifiedPreviewDeviceId()
+  if (stopped || generation !== feedGeneration || !deviceId) return Promise.resolve(null)
   if (rejectedToken && previewToken.value && previewToken.value !== rejectedToken) {
     return Promise.resolve(previewToken.value)
   }
@@ -689,16 +518,35 @@ function renewPreviewSession(generation: number, rejectedToken?: string): Promis
 
   // Frame and status requests (and stream fallback) share the same agent
   // session. A single renewal lets them recover without competing leases.
-  const promise = openPreviewSession().then((token) => {
-    if (stopped || generation !== feedGeneration) {
-      if (token !== previewToken.value) closePreviewSession(token)
-      return null
-    }
-    const previous = previewToken.value
-    previewToken.value = token
-    if (previous && previous !== token) closePreviewSession(previous)
-    return token
-  })
+  const promise = openPreviewSession(deviceId).then(
+    (token) => {
+      if (stopped || generation !== feedGeneration) {
+        if (token !== previewToken.value) closePreviewSession(token)
+        return null
+      }
+      const previous = previewToken.value
+      previewToken.value = token
+      safePreviewLease.value = true
+      if (previous && previous !== token) closePreviewSession(previous)
+      return token
+    },
+    (error: unknown) => {
+      if (!stopped && generation === feedGeneration) {
+        const previous = previewToken.value
+        safePreviewLease.value = false
+        previewToken.value = null
+        stopStatusPolling()
+        resetPreviewFeed()
+        if (previous) closePreviewSession(previous)
+        isStarting.value = false
+        unsafePreviewAgent.value = error instanceof PreviewUnsafeAgentError
+        previewDeviceConflict.value = error instanceof PreviewDeviceMismatchError
+        errorMessage.value =
+          error instanceof Error ? error.message : 'Jaminan uji kamera belum tersedia.'
+      }
+      throw error
+    },
+  )
   renewalInFlight = { generation, promise }
   const clearRenewal = () => {
     if (renewalInFlight?.promise === promise) renewalInFlight = null
@@ -733,6 +581,7 @@ async function authorizedFetch<T>(
     generation === feedGeneration &&
     !init?.signal?.aborted
   ) {
+    if (previewToken.value === requestToken) safePreviewLease.value = false
     const token = await renewPreviewSession(generation, requestToken)
     if (!token || stopped || generation !== feedGeneration || init.signal?.aborted) return response
     headers.set('X-Presensi-Preview-Token', token)
@@ -755,7 +604,14 @@ async function refreshStatus(): Promise<void> {
   if (!response.ok) throw new Error('Status kamera belum tersedia.')
   const status = response.data as PreviewStatus
   if (stopped || generation !== feedGeneration) return
-  previewStatus.value = status
+  previewStatus.value = {
+    device_id: status.device_id,
+    camera_open: status.camera_open,
+    frame_fresh: status.frame_fresh,
+    frame_age_ms: status.frame_age_ms,
+    recognition_state: status.recognition_state,
+    camera_observation: status.camera_observation,
+  }
   statusSignalLost.value = false
   clearStatusWatchdog()
   statusWatchdog = setTimeout(() => {
@@ -865,8 +721,14 @@ async function pollFrame(): Promise<void> {
   }
 }
 
-async function pollStatus(): Promise<void> {
-  if (stopped) return
+function stopStatusPolling(): void {
+  statusLoopGeneration += 1
+  if (statusTimer !== undefined) clearTimeout(statusTimer)
+  statusTimer = undefined
+}
+
+async function pollStatus(loopGeneration = statusLoopGeneration): Promise<void> {
+  if (stopped || !previewToken.value || loopGeneration !== statusLoopGeneration) return
   const generation = feedGeneration
   try {
     await refreshStatus()
@@ -875,7 +737,9 @@ async function pollStatus(): Promise<void> {
       errorMessage.value = error instanceof Error ? error.message : 'Status kamera tidak tersedia.'
     }
   } finally {
-    if (!stopped) statusTimer = setTimeout(() => void pollStatus(), 500)
+    if (!stopped && previewToken.value && loopGeneration === statusLoopGeneration) {
+      statusTimer = setTimeout(() => void pollStatus(loopGeneration), 500)
+    }
   }
 }
 
@@ -894,24 +758,41 @@ function closePreviewSession(token: string): void {
 }
 
 async function startInitialPreview(): Promise<void> {
-  if (stopped || previewToken.value || openingInitialPreview) return
+  const deviceId = verifiedPreviewDeviceId()
+  const generation = feedGeneration
+  if (
+    stopped ||
+    !previewBaseUrl.value ||
+    !deviceId ||
+    previewToken.value ||
+    openingInitialGeneration === generation
+  )
+    return
   clearInitialPreviewRetry()
-  openingInitialPreview = true
+  openingInitialGeneration = generation
+  unsafePreviewAgent.value = false
+  previewDeviceConflict.value = false
   isStarting.value = true
   try {
-    const token = await openPreviewSession()
-    if (stopped) {
-      closePreviewSession(token)
+    const token = await openPreviewSession(deviceId)
+    if (stopped || generation !== feedGeneration) {
+      if (token !== previewToken.value) closePreviewSession(token)
       return
     }
     previewToken.value = token
+    safePreviewLease.value = true
     errorMessage.value = null
     if (transport.value === 'poll') void pollFrame()
+    stopStatusPolling()
     void pollStatus()
   } catch (error) {
-    if (stopped) return
+    if (stopped || generation !== feedGeneration) return
+    unsafePreviewAgent.value = error instanceof PreviewUnsafeAgentError
+    previewDeviceConflict.value = error instanceof PreviewDeviceMismatchError
     errorMessage.value = error instanceof Error ? error.message : 'Tidak dapat membuka preview.'
     if (
+      !unsafePreviewAgent.value &&
+      !previewDeviceConflict.value &&
       !(error instanceof PreviewAccessDeniedError) &&
       previewBaseUrl.value &&
       auth.getValidAccessToken() &&
@@ -924,8 +805,8 @@ async function startInitialPreview(): Promise<void> {
       )
     }
   } finally {
-    openingInitialPreview = false
-    isStarting.value = false
+    if (openingInitialGeneration === generation) openingInitialGeneration = null
+    if (!stopped && generation === feedGeneration) isStarting.value = false
   }
 }
 
@@ -937,7 +818,6 @@ function retryInitialPreview(): void {
 onMounted(() => {
   document.addEventListener('fullscreenchange', syncFullscreenState)
   void loadDevices()
-  void startInitialPreview()
 })
 
 onBeforeUnmount(() => {
@@ -946,7 +826,7 @@ onBeforeUnmount(() => {
   deviceCatalogRead?.abort()
   clearInitialPreviewRetry()
   stopFramePolling()
-  if (statusTimer) clearTimeout(statusTimer)
+  stopStatusPolling()
   clearStatusWatchdog()
   clearLocalJpegWatchdog()
   if (reconnectTimer) clearTimeout(reconnectTimer)
@@ -966,7 +846,7 @@ onBeforeUnmount(() => {
     <UiPageHeader
       eyebrow="AI_EDGE · perangkat kamera"
       title="Preview Kamera Presensi"
-      description="Periksa posisi wajah dan kesiapan kamera. Pengenalan dimulai setelah sesi presensi dibuka."
+      description="Uji deteksi wajah dan kualitas gambar tanpa mengenali siswa atau mencatat presensi."
     >
       <template #actions>
         <UiBadge :tone="previewStatus?.camera_open ? 'present' : 'neutral'">
@@ -1159,132 +1039,32 @@ onBeforeUnmount(() => {
           <p class="st-table__muted" role="status" data-testid="preview-mesh-unavailable">
             <strong>Garis bantu wajah tidak tersedia.</strong>
             {{ faceMesh.errorMessage.value }}
-            Status presensi tidak berubah.
+            Video tetap bisa dipakai untuk mengecek kamera.
           </p>
           <UiButton size="sm" variant="secondary" type="button" @click="faceMesh.retry">
             Coba ulang garis bantu
           </UiButton>
         </div>
-        <figcaption>Halaman pratinjau ini tidak menyimpan video.</figcaption>
+        <figcaption>Uji kamera tidak menyimpan video atau mencatat presensi.</figcaption>
       </figure>
 
-      <aside
-        class="camera-preview-view__identity"
-        :class="identityPanelClass"
-        aria-label="Status pengenalan siswa"
-      >
-        <p class="master-data__eyebrow">
-          {{
-            recentAttendanceResult?.decision === 'recorded' ||
-            recentAttendanceResult?.decision === 'already_recorded'
-              ? 'Hasil terakhir'
-              : 'Status presensi'
-          }}
-        </p>
-        <h3>{{ identityTitle }}</h3>
-        <span v-if="identityMatched" class="camera-preview-view__match-badge" role="status">
-          <span aria-hidden="true">✓</span>
-          {{ attendanceBadgeMessage }}
-        </span>
-        <p v-if="!sessionRequired">{{ identityDisplayMessage }}</p>
-        <div
-          v-if="sessionRequired"
-          class="camera-preview-view__next-step"
-          role="status"
-          data-testid="preview-session-required"
-        >
-          <span>Langkah selanjutnya</span>
-          <strong>Buka sesi untuk memeriksa identitas</strong>
-          <p>
-            Pilih jadwal dan kelas yang benar. Pengenalan hanya memeriksa acuan wajah siswa dalam
-            daftar sesi aktif.
-          </p>
-          <RouterLink
-            v-if="!isFullscreen"
-            class="button button--primary camera-preview-view__settings-link"
-            to="/app/sessions"
-          >
-            Buka sesi presensi
-          </RouterLink>
-        </div>
-        <div
-          v-if="diagnosticCandidate && !sessionRequired"
-          class="camera-preview-view__candidate"
-          role="status"
-          aria-live="polite"
-        >
-          <span>Nama kandidat · menunggu konfirmasi</span>
-          <strong>{{ diagnosticCandidate.display_name }}</strong>
-          <b>{{ diagnosticCandidate.class_name || 'Kelas tidak tersedia' }}</b>
-          <small>Presensi baru tercatat setelah hasil dikonfirmasi server.</small>
-        </div>
-        <div
-          v-else-if="unmatchedObservedFace && !identityMatched"
-          class="camera-preview-view__candidate-empty"
-          role="status"
-          data-testid="preview-unmatched-face"
-        >
-          <strong>Belum menemukan kecocokan</strong>
-          <small v-if="previewStatus?.recognition_state === 'waiting_for_calibration'">
-            Minta admin menyiapkan pengenalan AI sebelum mencoba lagi.
-          </small>
-          <small
-            v-else-if="
-              previewStatus?.recognition_state === 'rejected' ||
-              previewStatus?.recognition_state === 'retry_frontal'
-            "
-          >
-            Pastikan wajah terlihat jelas dan siswa tercantum di kelas pada sesi ini.
-          </small>
-          <small v-else>{{ recognitionMessage }}</small>
-        </div>
-        <div
-          v-else-if="previewStatus?.recognition_state === 'preview_only' && !sessionRequired"
-          class="camera-preview-view__candidate-empty"
-          role="status"
-        >
-          <strong>Mencari kecocokan</strong>
-          <small v-if="cameraObservation?.state !== 'ready'">
-            {{ cameraObservation?.message ?? 'Menunggu satu wajah dengan kualitas yang cukup.' }}
-          </small>
-          <small v-else> Hadapkan wajah ke kamera dan tahan sebentar. </small>
-        </div>
+      <aside class="camera-preview-view__identity" aria-label="Status uji kamera">
+        <p class="master-data__eyebrow">Mode uji</p>
+        <h3>Uji kamera</h3>
+        <p>Hanya mendeteksi wajah dan kualitas gambar, tanpa pencocokan identitas.</p>
+        <dl>
+          <div>
+            <dt>Kondisi kamera</dt>
+            <dd>{{ cameraCheckSummary }}</dd>
+          </div>
+        </dl>
         <RouterLink
           v-if="auth.account?.roles.includes('ADMIN') && !isFullscreen"
           class="button button--secondary camera-preview-view__settings-link"
           to="/app/ai-setup"
         >
-          Atur kualitas &amp; pengenalan
+          Atur kualitas kamera
         </RouterLink>
-        <dl v-if="!sessionRequired">
-          <div>
-            <dt>Sesi praktikum</dt>
-            <dd>
-              {{
-                previewStatus
-                  ? previewStatus.session_active
-                    ? 'Aktif'
-                    : 'Belum aktif'
-                  : 'Status belum tersedia'
-              }}
-            </dd>
-          </div>
-          <div>
-            <dt>Kondisi kamera</dt>
-            <dd>
-              {{
-                previewStatus
-                  ? previewStatus.camera_open
-                    ? 'Terhubung'
-                    : 'Tidak terhubung'
-                  : 'Status belum tersedia'
-              }}
-            </dd>
-          </div>
-        </dl>
-        <p v-if="previewStatus?.session_active" class="camera-preview-view__privacy">
-          Presensi tercatat setelah server mengonfirmasi hasil.
-        </p>
       </aside>
     </div>
   </div>

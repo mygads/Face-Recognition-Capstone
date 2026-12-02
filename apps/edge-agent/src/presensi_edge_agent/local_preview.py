@@ -7,6 +7,8 @@ import math
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -65,6 +67,7 @@ class _CalibrationAggregate:
 
 
 _PREVIEW_SESSION_TTL_SECONDS = 300.0
+_CAMERA_TEST_SESSION_PATH = "/v1/session?purpose=camera-preview"
 _PREVIEW_FRAME_MAX_AGE_SECONDS = 3.0
 _PREVIEW_FRAME_SEQUENCE_HEADER = "X-Presensi-Frame-Sequence"
 
@@ -115,6 +118,8 @@ class LocalCameraPreview:
         self._observation_at: float | None = None
         self._attendance_result_at: float | None = None
         self._sessions: dict[str, float] = {}
+        self._camera_test_tokens: set[str] = set()
+        self._attendance_epoch = 0
         self._last_kiosk_hint_at = 0.0
         self._last_kiosk_stream_at = 0.0
         self._calibration_students: tuple[tuple[str, str], ...] = ()
@@ -128,9 +133,73 @@ class LocalCameraPreview:
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
+    def _update_attendance_gate_locked(
+        self, *, now: float | None = None
+    ) -> tuple[int, bool]:
+        now = time.monotonic() if now is None else now
+        was_active = bool(self._camera_test_tokens)
+        self._camera_test_tokens = {
+            token
+            for token in self._camera_test_tokens
+            if self._sessions.get(token, 0.0) > now
+        }
+        active = bool(self._camera_test_tokens)
+        if was_active != active:
+            self._attendance_epoch += 1
+            self._clear_test_feedback_locked()
+        return self._attendance_epoch, active
+
+    def _clear_test_feedback_locked(self) -> None:
+        self._status["diagnostic_candidate"] = None
+        self._status["display_name"] = None
+        self._status["attendance_result"] = None
+        self._attendance_result_at = None
+        if self._status["camera_open"]:
+            self._status["recognition_state"] = "checking"
+            self._status["recognition_reason_code"] = None
+
+    @contextmanager
+    def attendance_gate(self) -> Iterator[tuple[int, bool]]:
+        """Serialize durable admission against preview lease transitions."""
+        with self._lock:
+            yield self._update_attendance_gate_locked()
+
+    def _open_session(self, token: str, *, camera_test: bool) -> None:
+        with self._lock:
+            _, was_active = self._update_attendance_gate_locked()
+            self._sessions[token] = time.monotonic() + _PREVIEW_SESSION_TTL_SECONDS
+            if camera_test:
+                self._camera_test_tokens.add(token)
+                if not was_active:
+                    self._attendance_epoch += 1
+                    self._clear_test_feedback_locked()
+                    self.fail_calibration_sample("camera_interrupted")
+
+    def _close_session(self, token: str) -> None:
+        with self._lock:
+            self._sessions.pop(token, None)
+            self._update_attendance_gate_locked()
+
+    def _renew_session(self, token: str) -> bool:
+        """Extend only a still-live token; never reinsert an expired or revoked one."""
+        with self._lock:
+            now = time.monotonic()
+            self._sessions = {
+                key: expiry for key, expiry in self._sessions.items() if expiry > now
+            }
+            if not token or token not in self._sessions:
+                self._update_attendance_gate_locked(now=now)
+                return False
+            # Use one timestamp for token validity and its purpose state.
+            self._sessions[token] = now + _PREVIEW_SESSION_TTL_SECONDS
+            self._update_attendance_gate_locked(now=now)
+            return True
+
     def status(self) -> dict[str, object]:
         with self._lock:
+            _, camera_test = self._update_attendance_gate_locked()
             payload = dict(self._status)
+            payload["attendance_suppressed"] = camera_test
             # Expose duration only, never the agent's clock or a frame identifier.
             # A loaded MJPEG element can display its last frame during a stall.
             frame_age = self._jpeg_age_locked()
@@ -152,7 +221,15 @@ class LocalCameraPreview:
                 self._status["diagnostic_candidate"] = None
             device_id = self.config.device_id
             payload["device_id"] = str(device_id) if device_id is not None else None
-            payload["calibration"] = self._calibration_status_locked()
+            if camera_test:
+                payload["display_name"] = None
+                payload["diagnostic_candidate"] = None
+                payload["attendance_result"] = None
+                if payload["camera_open"]:
+                    payload["recognition_state"] = "diagnostic_only"
+                    payload["recognition_reason_code"] = None
+            else:
+                payload["calibration"] = self._calibration_status_locked()
             return payload
 
     def has_active_viewer(self) -> bool:
@@ -221,6 +298,7 @@ class LocalCameraPreview:
         data). None when the agent is not provisioned with a device id.
         """
         with self._lock:
+            _, camera_test = self._update_attendance_gate_locked()
             status = dict(self._status)
             observation = status.get("camera_observation")
             fresh = self._observation_fresh_locked()
@@ -234,14 +312,15 @@ class LocalCameraPreview:
         face_present = face_count > 0
         attendance = status.get("attendance_result")
         pending = (
-            status.get("session_active") is True
+            not camera_test
+            and status.get("session_active") is True
             and status.get("camera_open") is True
             and isinstance(attendance, dict)
             and attendance.get("decision") == "pending"
             and attendance_at is not None
             and time.monotonic() - attendance_at < 5.0
         )
-        state = status.get("recognition_state")
+        state = "diagnostic_only" if camera_test else status.get("recognition_state")
         faces: list[dict[str, object]] = []
         if fresh and isinstance(observation, dict):
             raw_faces = observation.get("faces")
@@ -580,7 +659,8 @@ class LocalCameraPreview:
                 )
                 self.send_header(
                     "Access-Control-Allow-Headers",
-                    "Authorization, Content-Type, X-Presensi-Preview-Token",
+                    "Authorization, Content-Type, X-Presensi-Preview-Token, "
+                    "X-Presensi-Preview-Device-ID",
                 )
                 self.send_header("Access-Control-Max-Age", "600")
                 self.send_header("Cache-Control", "no-store, max-age=0")
@@ -637,20 +717,7 @@ class LocalCameraPreview:
                 return cast(dict[str, object], payload)
 
             def _authorized_token(self, supplied: str) -> bool:
-                now = time.monotonic()
-                with preview._lock:
-                    preview._sessions = {
-                        token: expiry
-                        for token, expiry in preview._sessions.items()
-                        if expiry > now
-                    }
-                    expiry = preview._sessions.get(supplied)
-                    if supplied and expiry is not None:
-                        # Sliding window: an actively watched preview keeps
-                        # working past the initial TTL without forcing the
-                        # operator through another authenticate round-trip.
-                        preview._sessions[supplied] = now + _PREVIEW_SESSION_TTL_SECONDS
-                return bool(supplied) and expiry is not None
+                return preview._renew_session(supplied)
 
             def _authorized(self) -> bool:
                 supplied = self.headers.get("X-Presensi-Preview-Token", "")
@@ -816,11 +883,12 @@ class LocalCameraPreview:
                             jpeg = preview._fresh_jpeg_locked()
                             sequence = preview._jpeg_sequence
                             expiry = preview._sessions.get(supplied)
+                            if expiry is None or expiry <= time.monotonic():
+                                preview._update_attendance_gate_locked()
+                                return
                             if jpeg is None or sequence <= last_sent_sequence:
                                 preview._frame_condition.wait(timeout=min_interval)
                                 jpeg = None
-                        if expiry is None or expiry <= time.monotonic():
-                            return
                         if jpeg is None:
                             continue
                         part = (
@@ -834,10 +902,10 @@ class LocalCameraPreview:
                         self.wfile.write(part)
                         self.wfile.flush()
                         last_sent_sequence = sequence
-                        with preview._lock:
-                            preview._sessions[supplied] = (
-                                time.monotonic() + _PREVIEW_SESSION_TTL_SECONDS
-                            )
+                        # Sending can block while another request closes the
+                        # lease. A late write must not resurrect that token.
+                        if not preview._renew_session(supplied):
+                            return
                 except (BrokenPipeError, ConnectionResetError):
                     return
 
@@ -860,7 +928,8 @@ class LocalCameraPreview:
                 origin = self._origin()
                 if origin is None:
                     return
-                if self.path != "/v1/session":
+                camera_test = self.path == _CAMERA_TEST_SESSION_PATH
+                if self.path != "/v1/session" and not camera_test:
                     if self.path != "/v1/calibration-sample":
                         self._send_json(404, {"error": "not_found"}, origin)
                         return
@@ -929,16 +998,37 @@ class LocalCameraPreview:
                 ):
                     self._send_json(403, {"error": "operator_not_authorized"}, origin)
                     return
-                preview_token = secrets.token_urlsafe(32)
-                with preview._lock:
-                    preview._sessions[preview_token] = (
-                        time.monotonic() + _PREVIEW_SESSION_TTL_SECONDS
+                if camera_test:
+                    device_headers = self.headers.get_all(
+                        "X-Presensi-Preview-Device-ID"
                     )
+                    if not device_headers or not device_headers[0].strip():
+                        self._send_json(
+                            400, {"error": "preview_device_required"}, origin
+                        )
+                        return
+                    try:
+                        if len(device_headers) != 1:
+                            raise ValueError("ambiguous device ID")
+                        expected_device_id = UUID(device_headers[0].strip())
+                    except ValueError:
+                        self._send_json(
+                            400, {"error": "invalid_preview_device_id"}, origin
+                        )
+                        return
+                    if expected_device_id != preview.config.device_id:
+                        self._send_json(
+                            409, {"error": "preview_device_mismatch"}, origin
+                        )
+                        return
+                preview_token = secrets.token_urlsafe(32)
+                preview._open_session(preview_token, camera_test=camera_test)
                 self._send_json(
                     201,
                     {
                         "preview_token": preview_token,
                         "expires_in_seconds": int(_PREVIEW_SESSION_TTL_SECONDS),
+                        **({"attendance_suppressed": True} if camera_test else {}),
                     },
                     origin,
                 )
@@ -952,8 +1042,7 @@ class LocalCameraPreview:
                     return
                 if self.path == "/v1/session":
                     supplied = self.headers.get("X-Presensi-Preview-Token", "")
-                    with preview._lock:
-                        preview._sessions.pop(supplied, None)
+                    preview._close_session(supplied)
                     self._send_json(200, {"closed": True}, origin)
                     return
                 if self.path != "/v1/calibration":
@@ -983,12 +1072,18 @@ class LocalCameraPreview:
                 origin = self._origin()
                 if origin is None:
                     return
+                if self.path == "/v1/status":
+                    # Authenticate the token and snapshot its suppression
+                    # state atomically; don't hold the lock over socket I/O.
+                    with preview._lock:
+                        payload = preview.status() if self._authorized() else None
+                    if payload is None:
+                        self._send_json(401, {"error": "unauthorized"}, origin)
+                    else:
+                        self._send_json(200, payload, origin)
+                    return
                 if not self._authorized():
                     self._send_json(401, {"error": "unauthorized"}, origin)
-                    return
-                if self.path == "/v1/status":
-                    payload = preview.status()
-                    self._send_json(200, payload, origin)
                     return
                 if self.path == "/v1/frame.jpg":
                     with preview._lock:
@@ -1341,6 +1436,7 @@ class LocalCameraPreview:
             self._thread = None
         with self._lock:
             self._sessions.clear()
+            self._update_attendance_gate_locked()
             self._observation_at = None
             self._attendance_result_at = None
             self._jpeg_frame = None
