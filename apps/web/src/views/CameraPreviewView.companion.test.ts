@@ -123,10 +123,7 @@ describe('camera preview confidence companion', () => {
 
   it('never silently substitutes an available device for an unavailable deep link', async () => {
     mockRouteQuery.value = { device: 'dev-unavailable', lab: 'lab-missing' }
-    const fetchMock = vi.fn(async () => ({
-      ok: false,
-      status: 503,
-    }))
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(null, { status: 503 }))
     vi.stubGlobal('fetch', fetchMock)
     const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
     try {
