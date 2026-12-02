@@ -1373,6 +1373,123 @@ describe('enrollment capture progress', () => {
     }
   })
 
+  it('recovers a missing lab mesh on the next student without saving or reopening the camera', async () => {
+    const nextStudent = {
+      ...pendingStudent,
+      id: 'student-next',
+      student_number: '2408',
+      full_name: 'Siswa Uji Kedua',
+    }
+    api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent, nextStudent])
+    api.reviewEnrollmentCaptures.mockResolvedValue(reviewResult)
+    api.confirmEnrollmentCaptures.mockResolvedValue(savedResult)
+    vi.useFakeTimers()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 640, height: 480, close: vi.fn() })),
+    )
+
+    let meshBlocked = false
+    class FakeWorker {
+      private handlers: ((event: MessageEvent) => void)[] = []
+
+      addEventListener(type: string, handler: (event: MessageEvent) => void): void {
+        if (type === 'message') this.handlers.push(handler)
+      }
+
+      postMessage(message: { type: string }): void {
+        const data =
+          message.type === 'initialize'
+            ? meshBlocked
+              ? { type: 'error', message: 'Synthetic mesh initialization failure' }
+              : { type: 'ready', delegate: 'CPU' }
+            : {
+                type: 'result',
+                delegate: 'CPU',
+                width: 640,
+                height: 480,
+                inferenceMs: 4,
+                faces: [
+                  {
+                    x: 0.2,
+                    y: 0.1,
+                    width: 0.6,
+                    height: 0.75,
+                    landmarks: Array.from({ length: 478 }, () => [0.5, 0.5]),
+                  },
+                ],
+              }
+        queueMicrotask(() => {
+          for (const handler of this.handlers) handler({ data } as MessageEvent)
+        })
+      }
+
+      terminate(): void {}
+    }
+
+    vi.stubGlobal('Worker', FakeWorker)
+    const wrapper = mountView()
+    const stream = () => wrapper.get<HTMLImageElement>('[data-testid="enrollment-lab-stream"]')
+    const markFrameReady = () => {
+      Object.defineProperties(stream().element, {
+        naturalWidth: { configurable: true, value: 640 },
+        naturalHeight: { configurable: true, value: 480 },
+      })
+    }
+    const mesh = () => wrapper.findComponent(FaceOverlay)
+    const sessions = (method: string) =>
+      vi
+        .mocked(fetch)
+        .mock.calls.filter(
+          ([input, init]) => String(input).endsWith('/v1/session') && init?.method === method,
+        )
+
+    try {
+      await flushPromises()
+      const firstImage = stream().element
+      markFrameReady()
+      await vi.advanceTimersByTimeAsync(250)
+      expect(mesh().exists()).toBe(true)
+
+      await takeCaptures(wrapper)
+      expect(mesh().exists()).toBe(false)
+      expect(sessions('DELETE')).toHaveLength(1)
+      await wrapper.get('[data-testid="confirm-enrollment-captures"]').trigger('click')
+      await flushPromises()
+      meshBlocked = true
+      await wrapper.get('[data-testid="continue-enrollment"]').trigger('click')
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('Siswa Uji Kedua dipilih')
+      expect(stream().element).not.toBe(firstImage)
+      expect(stream().attributes('src')).toContain('synthetic-preview-token-2')
+      expect(sessions('POST')).toHaveLength(2)
+      markFrameReady()
+      await vi.advanceTimersByTimeAsync(10_000)
+      expect(mesh().exists()).toBe(false)
+      const recoveryButton = wrapper.get('[data-testid="retry-enrollment-mesh"]')
+      meshBlocked = false
+      await recoveryButton.trigger('click')
+      await vi.advanceTimersByTimeAsync(250)
+
+      expect(mesh().exists()).toBe(true)
+      expect(sessions('POST')).toHaveLength(2)
+      expect(sessions('DELETE')).toHaveLength(1)
+      expect(api.reviewEnrollmentCaptures).toHaveBeenCalledOnce()
+      expect(api.confirmEnrollmentCaptures).toHaveBeenCalledOnce()
+      expect(
+        wrapper.get<HTMLInputElement>('[data-testid="enrollment-identity-confirmation"]').element
+          .checked,
+      ).toBe(false)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('shows the generic lookalike warning before any write, then allows revoking the saved student', async () => {
     const duplicateWarnings = [{ student_number: '99999', full_name: 'Opaque legacy fixture' }]
     api.reviewEnrollmentCaptures.mockResolvedValue({

@@ -1069,6 +1069,8 @@ test.describe('enrollment from a phone-sized browser', () => {
     await expect(guidance).not.toContainText('Kamera sedang dipakai')
     await expect(page.getByTestId('enrollment-identity-confirmation')).not.toBeChecked()
     expect(forbiddenRequests).toEqual([])
+    // Drain late WASM asset proxy requests before Playwright tears down the page.
+    await page.unrouteAll({ behavior: 'wait' })
   })
 
   test('uses a device stream on an HTTPS origin with no loopback agent request', async ({

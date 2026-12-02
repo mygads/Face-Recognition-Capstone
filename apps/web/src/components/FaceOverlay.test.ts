@@ -50,6 +50,48 @@ describe('FaceOverlay', () => {
     expect(wrapper.findAll('[data-testid^="face-mark-"]')).toHaveLength(0)
   })
 
+  it('membalik geometri kamera tanpa membalik tulisan label wajah', async () => {
+    const getContext = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+    const landmarks = Array.from({ length: 478 }, () => [0.5, 0.5])
+    const wrapper = mount(FaceOverlay, {
+      props: {
+        mirrored: true,
+        label: 'Wajah yang dipindai',
+        faces: [
+          { x: 0.1, y: 0.1, width: 0.2, height: 0.4, landmarks, role: 'primary' },
+          { x: 0.65, y: 0.2, width: 0.15, height: 0.15, landmarks, role: 'background' },
+          { x: 0.4, y: 0.25, width: 0.1, height: 0.15, landmarks, role: 'ambiguous' },
+        ],
+      },
+    })
+
+    try {
+      const overlay = wrapper.get('[data-testid="face-overlay"]')
+      const mesh = wrapper.get('canvas')
+      const tags = () => overlay.findAll('text')
+      const labels = ['Wajah yang dipindai', 'Wajah lain', 'Bergantian']
+      expect(overlay.classes()).toContain('is-mirrored')
+      expect(mesh.classes()).toContain('is-mirrored')
+      expect(tags().map((tag) => tag.text())).toEqual(labels)
+      expect(tags().map((tag) => tag.attributes('transform'))).toEqual(
+        Array(3).fill('translate(1 0) scale(-1 1)'),
+      )
+      tags().forEach((tag, index) => {
+        expect(Number(tag.attributes('x'))).toBeCloseTo([0.7, 0.2, 0.5][index]!, 6)
+      })
+
+      await wrapper.setProps({ mirrored: false })
+      expect(overlay.classes()).not.toContain('is-mirrored')
+      expect(mesh.classes()).not.toContain('is-mirrored')
+      expect(tags().map((tag) => tag.text())).toEqual(labels)
+      for (const tag of tags()) expect(tag.attributes('transform')).toBeUndefined()
+      expect(tags().map((tag) => Number(tag.attributes('x')))).toEqual([0.1, 0.65, 0.4])
+    } finally {
+      wrapper.unmount()
+      getContext.mockRestore()
+    }
+  })
+
   it('menggambar mesh 478 titik melalui topology canvas yang sama untuk preview dan kiosk', () => {
     const context = {
       beginPath: vi.fn(),
