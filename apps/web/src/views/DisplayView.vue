@@ -206,6 +206,7 @@ const agentHint = ref<AgentHint | null>(null)
 // Kesegaran hint: poll gagal >3 dtk berarti agent tak menjawab (frame <img>
 // bisa beku menampilkan gambar lama) -> tandai stale, jangan percaya gambar.
 const hintFresh = ref(false)
+const guideHintSessionId = ref<string | null>(null)
 let hintFreshWatchdog: ReturnType<typeof setTimeout> | undefined
 const HINT_FRESH_WINDOW_MS = 3000
 const agentCameraDown = computed(
@@ -399,11 +400,12 @@ const kioskFaces = computed(() => {
 })
 // Optional display-only dots from the already visible frame. Do not read new
 // camera sources, use worker output for attendance, or retain it across sessions.
-const kioskLandmarksRequested = ref(false)
+const kioskLandmarksRequested = ref(true)
 const kioskLandmarksAvailable = computed(
   () =>
     Boolean(deviceId.value) &&
     live.value?.status === 'active' &&
+    guideHintSessionId.value === live.value.session_id &&
     agentStreamState.value === 'live' &&
     agentHint.value?.frame_fresh === true &&
     agentHint.value.observation_fresh === true &&
@@ -417,7 +419,7 @@ const kioskLandmarks = useFaceLandmarks(agentImage, kioskLandmarksEnabled, { fra
 watch(
   () => live.value?.session_id,
   () => {
-    kioskLandmarksRequested.value = false
+    kioskLandmarksRequested.value = true
   },
   { flush: 'sync' },
 )
@@ -468,6 +470,24 @@ const kioskLandmarkDots = computed(() => {
   }
   return dots.flatMap((point) => (point ? [{ x: point[0] * width, y: point[1] * height }] : []))
 })
+const kioskLandmarkStatus = computed(() => {
+  if (!deviceId.value) return 'Pilih layar yang dipasangkan ke kamera lab untuk menampilkan titik.'
+  if (live.value?.status !== 'active') return 'Titik tersedia saat sesi presensi aktif.'
+  if (!kioskLandmarksRequested.value) return 'Titik panduan dimatikan untuk sesi ini.'
+  if (agentDeviceMismatch.value) return 'Titik tidak tersedia: kamera tidak sesuai dengan layar.'
+  if (agentPairingUnverified.value) return 'Menunggu verifikasi kamera yang dipasangkan.'
+  if (!agentVideoVisible.value || agentVideoStale.value || agentStreamState.value !== 'live') {
+    return 'Menunggu video kamera agent yang aktif.'
+  }
+  if (!kioskLandmarksAvailable.value) return 'Menunggu sinyal wajah terbaru dari agent.'
+  if (kioskFaces.value.length !== 1) return 'Berdiri sendiri dan hadapkan wajah ke kamera.'
+  if (kioskLandmarks.state.value === 'unavailable') {
+    return 'Titik tidak tersedia. Bingkai kamera tetap digunakan.'
+  }
+  if (kioskLandmarks.state.value !== 'ready') return 'Memuat panduan wajah…'
+  if (kioskLandmarkDots.value.length === 0) return 'Posisikan wajah di tengah bingkai.'
+  return null
+})
 const agentLargestOk = computed(() => kioskFaces.value.some((face) => face.acceptable === true))
 const ambiguousFaceSelection = computed(() =>
   agentFaces.value.some((face) => face.role === 'ambiguous'),
@@ -481,7 +501,9 @@ let hintTimer: ReturnType<typeof setInterval> | undefined
 let hintAbort: AbortController | null = null
 
 async function pollAgentHint(): Promise<void> {
-  if (!live.value?.session_id) {
+  const sessionId = live.value?.session_id
+  if (!sessionId) {
+    guideHintSessionId.value = null
     agentHint.value = null
     return
   }
@@ -496,7 +518,14 @@ async function pollAgentHint(): Promise<void> {
     })
     if (!response.ok) throw new Error('hint tidak tersedia')
     const data = (await response.json()) as Partial<AgentHint>
-    if (hintAbort !== controller || controller.signal.aborted) return
+    if (
+      hintAbort !== controller ||
+      controller.signal.aborted ||
+      live.value?.session_id !== sessionId
+    ) {
+      return
+    }
+    guideHintSessionId.value = sessionId
     hintFresh.value = true
     clearHintFreshWatchdog()
     hintFreshWatchdog = setTimeout(() => {
@@ -549,6 +578,7 @@ function stopHintPolling(): void {
   hintAbort = null
   clearHintFreshWatchdog()
   hintFresh.value = false
+  guideHintSessionId.value = null
   agentHint.value = null
 }
 
@@ -1870,17 +1900,17 @@ onBeforeUnmount(() => {
           <p class="kiosk__muted" data-testid="display-face-guide">
             Bingkai dan titik panduan bukan hasil presensi.
             <UiButton
-              v-if="kioskLandmarksAvailable || kioskLandmarksRequested"
               variant="text"
               type="button"
-              :aria-pressed="kioskLandmarksRequested"
+              :disabled="!deviceId || live?.status !== 'active'"
+              :aria-pressed="kioskLandmarksRequested && !!deviceId && live?.status === 'active'"
               data-testid="display-guide-toggle"
               @click="kioskLandmarksRequested = !kioskLandmarksRequested"
             >
               Titik panduan wajah
             </UiButton>
-            <span v-if="kioskLandmarksRequested && kioskLandmarks.state.value === 'unavailable'">
-              Titik tidak tersedia. Bingkai kamera tetap digunakan.
+            <span v-if="kioskLandmarkStatus" data-testid="display-guide-status">
+              {{ kioskLandmarkStatus }}
             </span>
           </p>
           <p

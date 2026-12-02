@@ -166,6 +166,145 @@ test('active kiosk guides one person using agent data without a browser model', 
   expect(modelRequests).toEqual([])
 })
 
+test('paired kiosk starts guide dots automatically and allows an opt-out', async ({
+  page,
+  baseURL,
+}) => {
+  if (!baseURL) throw new Error('Paired kiosk fixture requires a baseURL')
+  const origin = new URL(baseURL).origin
+  const deviceId = 'test-guide-device'
+  let crowded = false
+  const openedAt = new Date().toISOString()
+  const snapshot = {
+    laboratory_id: 'lab-guide-test',
+    laboratory_name: 'Lab Uji',
+    session_id: 'guide-session-test',
+    subject: 'Praktikum Sintetis',
+    class_name: 'Kelas Uji',
+    status: 'active',
+    opened_at: openedAt,
+    present_count: 0,
+    late_count: 0,
+    waiting_count: 20,
+    total_roster: 20,
+    students: [],
+  }
+  const face = { x: 0.2, y: 0.1, width: 0.4, height: 0.5, acceptable: true, role: 'primary' }
+
+  // A real Browser Worker exchanges real ImageBitmaps from the synthetic PNG.
+  // Only the model output is faked, so the test uses no camera or face image.
+  await page.addInitScript((box) => {
+    const NativeWorker = window.Worker
+    window.Worker = class extends NativeWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        if (options?.name !== 'presensi-face-mesh') {
+          super(url, options)
+          return
+        }
+        const workerCode = `
+          self.onmessage = ({ data }) => {
+            if (data.type === 'initialize') {
+              self.postMessage({ type: 'ready', delegate: 'CPU' })
+              return
+            }
+            if (data.type !== 'frame' || !(data.bitmap instanceof ImageBitmap)) return
+            const { width, height } = data.bitmap
+            data.bitmap.close()
+            self.postMessage({
+              type: 'result',
+              width,
+              height,
+              inferenceMs: 1,
+              delegate: 'CPU',
+              faces: [{
+                ...${JSON.stringify(box)},
+                landmarks: Array.from({ length: 478 }, (_, i) => [0.30 + (i % 7) * 0.025, 0.20 + (i % 11) * 0.025]),
+              }],
+            })
+          }
+        `
+        const workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }))
+        super(workerUrl, options)
+        this.addEventListener('message', () => URL.revokeObjectURL(workerUrl), { once: true })
+      }
+    }
+  }, face)
+
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({ json: [{ id: snapshot.laboratory_id, code: 'K-2', name: 'Lab Uji' }] }),
+  )
+  await page.route('**/api/v1/public/kiosk-screens**', (route) =>
+    route.fulfill({
+      json: [{ device_id: deviceId, display_name: 'Kios Uji', camera_label: null }],
+    }),
+  )
+  await page.route('**/api/v1/public/kiosk-display/session', (route) => {
+    expect(route.request().postDataJSON()).toMatchObject({ device_id: deviceId })
+    return route.fulfill({
+      json: { display_token: 'synthetic-guide', expires_in_seconds: 3600, snapshot },
+    })
+  })
+  await page.route('**/api/v1/public/kiosk-display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/kiosk-display/stream', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body: `event: snapshot\ndata: ${JSON.stringify({ ...snapshot, server_time: openedAt, spotlight: null })}\n\n`,
+    }),
+  )
+  await page.route('http://127.0.0.1:8765/**', (route) => {
+    const headers = { 'Access-Control-Allow-Origin': origin, 'Cache-Control': 'no-store' }
+    if (route.request().url().includes('/kiosk-hint')) {
+      return route.fulfill({
+        headers,
+        json: {
+          device_id: deviceId,
+          camera_open: true,
+          frame_fresh: true,
+          observation_fresh: true,
+          session_active: true,
+          face_present: true,
+          face_count: crowded ? 2 : 1,
+          faces: crowded ? [face, { ...face, x: 0.6, role: 'background' }] : [face],
+        },
+      })
+    }
+    return route.fulfill({
+      headers,
+      contentType: 'image/png',
+      body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAAAAABOjGJdAAAA10lEQVR4AQHMADP/AFpaWlpaWlpaWlpaWlpaWloAWlpaWlpaWlpaWlpaWlpaWgBaWlpaWlpaWlpaWlpaWlpaAFpaWlpaWlpaWlpaWlpaWloAWlpaWlpaWlpaWlpaWlpaWgBaWlpaWlpaWlpaWlpaWlpaAFpaWlpaWlpaWlpaWlpaWloAWlpaWlpaWlpaWlpaWlpaWgBaWlpaWlpaWlpaWlpaWlpaAFpaWlpaWlpaWlpaWlpaWloAWlpaWlpaWlpaWlpaWlpaWgBaWlpaWlpaWlpaWlpaWlpa51JDgRTyXU8AAAAASUVORK5CYII=',
+        'base64',
+      ),
+    })
+  })
+
+  await page.goto('/presensi')
+  await expect(page.getByRole('radio', { name: /Kios Uji/ })).toBeChecked()
+  await page.getByTestId('display-pin-input').fill('1234')
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
+  const video = page.getByTestId('display-agent-video')
+  const dots = page.getByTestId('display-guide-dots')
+  const toggle = page.getByTestId('display-guide-toggle')
+  const status = page.getByTestId('display-guide-status')
+  await expect(video).toBeVisible()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+  await expect(dots.locator('circle')).toHaveCount(5)
+  await expect(page.locator('canvas.face-overlay__mesh')).toHaveCount(0)
+
+  crowded = true
+  await expect(status).toContainText('Berdiri sendiri')
+  await expect(dots).toHaveCount(0)
+  crowded = false
+  await expect(dots.locator('circle')).toHaveCount(5)
+
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+  await expect(status).toContainText('dimatikan')
+  await expect(dots).toHaveCount(0)
+  await expect(page.locator('.face-overlay__coarse-box')).toHaveCount(1)
+  await expect(video).toBeVisible()
+})
+
 test('a confirmed result clears locally so the next person sees the queue instruction', async ({
   page,
   baseURL,
