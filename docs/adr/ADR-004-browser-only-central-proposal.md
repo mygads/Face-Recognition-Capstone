@@ -265,3 +265,142 @@ and legal requirements before a real pilot.
 8. Synthetic and consented hardware acceptance, pilot and release decision.
 
 No new profile runtime code is changed by this proposal.
+
+## Second architecture review ? 2026-12-03
+
+This addendum refines the original design, not a runtime implementation.
+PR #9 passed all three CI jobs in run 47126658359 and was merged at
+716ddfae7d388592f56e8c97b796f80a078eac4b. AI_CENTRAL identity preview
+and approved real-person accuracy acceptance remain separate open gaps.
+
+### Transport and perceived latency
+
+The 120 Mbps example in the original ADR is a sequence of independent
+50 KB JPEG images at 30 FPS, NOT a measured WebRTC H.264/VP8/AV1 stream.
+Inter-frame video compression and congestion control can make WebRTC
+more bandwidth-efficient. It is not automatically slower than HTTPS.
+Do not select a transport from that illustrative comparison.
+
+Decision: local video and worker-based visual guidance are mandatory for
+all browser transports. Start with warm same-origin binary HTTPS bursts
+over negotiated HTTP/2 (HTTP/3 if supported); no base64, no new TLS
+connection for each frame. This is the compatibility and correctness
+baseline, not a proven universally fastest transport.
+
+Prototype A: 3-5 fresh frame binary burst, one outstanding attempt. Test
+actual calibrated evidence count/cadence. Prototype B: bounded progressive
+submission of fresh frames with processing overlapped with capture, using
+reused HTTP connections or a credit-controlled binary WSS session.
+Never allow unconstrained frame transmission or buffer growth; one active
+attempt per station, small explicit frame credits, expiry, cancellation
+on scope/generation change, and no success before Core commit. Transport
+fallback shares the same attempt ID and receipt lookup. Do not accept
+client-provided identity, score, timestamp or attendance verdict.
+
+Prototype C (only if a measured sustained video requirement justifies it):
+WebRTC video, server-side sample/decode, benchmark ICE/TURN, codec, jitter,
+CPU/GPU decode and quality under loss. WebTransport has useful independent
+QUIC streams/backpressure and datagrams but newly broad support in 2026,
+so is optional, not required on school phones. No parallel production
+capture paths. Pick A or B using identical approved input, model policy,
+network and concurrent-device load. Choose B only if a material measured
+p95/p99 improvement justifies state/reconnect complexity. C is not needed
+for ordinary local preview or attendance confirmation.
+
+Feedback: immediately show local camera readiness/positioning (not a
+verified identity); show checking while verification/commit runs; return
+committed receipt directly to originating browser, publish dashboard
+changes after commit. Sequence/generation guards prevent stale overlay or
+receipt. No blind automatic re-submission after uncertain commit. Session
+close/revocation invalidates outstanding attempts. No video retention.
+
+### Synthetic measurements and optimization gates
+
+PC-MYoga, Ryzen 5 5600U. New microbenchmark: 128-D random normalized
+vectors, 3 synthetic labels per group, 120 probes per scale, OpenBLAS and
+OMP limited to one thread in the test process. Compare reconstructing
+float64 matrix + normalization + per-group max + top-2 sort against
+prebuilt float32 matrix dot + grouped max + top-2 sort.
+
+| Vectors | Reference p95 ms | Cached p95 ms | Top-2 agreement | Matrix bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 900 | 13.7699 | 0.2154 | 120/120 | 460800 |
+| 3000 | 41.8984 | 0.5181 | 120/120 | 1536000 |
+| 9000 | 145.0072 | 1.7340 | 120/120 | 4608000 |
+
+This is an experimental numeric kernel, not the existing matcher API or
+end-to-end face recognition, not evidence that accuracy is unchanged.
+Maximum absolute score difference for 9000 rows was 0.000000061. Real
+threshold-near and tied cases, distinct-student semantics, version and
+revision invalidation need regression/evaluation before adoption.
+Prefer exact in-memory comparisons for small authorized galleries; no
+ANN/vector database or new runtime required by default. Do not use an
+identity prediction cache that bypasses fresh liveness/consensus.
+
+Synthetic patterned/noisy non-face 640x480 image, OpenCV JPEG (60 repeated
+encodes/decodes per quality), same PC:
+
+| JPEG quality | Median bytes | Encode p95 ms | Decode p95 ms |
+| ---: | ---: | ---: | ---: |
+| 65 | 34572 | 2.140 | 3.516 |
+| 80 | 56371 | 2.399 | 3.765 |
+| 90 | 100611 | 3.017 | 4.518 |
+
+Not browser-phone codec timing, not real face image size or quality proof.
+For 150 KB payload, serialization alone is approximately 1.2 s at 1 Mbps,
+240 ms at 5 Mbps, 120 ms at 10 Mbps (before RTT, overhead and processing).
+Overlap can reduce latency but cannot remove a bandwidth floor.
+
+Admit bounded requests before expensive decode; limit bytes, pixels, leases,
+global work and per-station attempts. Warm model pool, independent mutable
+pipeline state and fixed thread budget. Benchmark 1/2/4 workers with
+1/2/4 threads per worker subject to hardware limits and CPU/DB headroom.
+Record queue age, queue rejection, decode, inference, gallery, commit and
+paint timestamps. Measure wall-clock end-to-end p95/p99 directly, not a
+sum of individual percentiles. Benchmark OpenCV DNN baseline vs
+ONNX Runtime/OpenVINO where model compatibility allows. GPU/Triton only
+if needed after measured CPU baseline; dynamic batching only on stateless
+model operations and only with bounded queue delay. Never reduce liveness
+or matching policy to compensate for saturation.
+
+No automatic identification of background people. Prefer opt-in supervised
+verification against a claimed student identity where acceptable, with
+authorized session roster as the maximum scope for attendance. Preview
+and visual overlays are not authorization. Validate false accepts/rejects,
+unknowns and spoof/replay on approved evaluation data. Include manual
+attendance as an alternative. Hardware and school consent requirements
+remain unchanged. All three deployment profiles stay mutually exclusive.
+
+### Research and official technical references
+
+- Reducto, SIGCOMM 2020 (frame filtering and accuracy tradeoff):
+  https://doi.org/10.1145/3387514.3405874
+- AWStream, SIGCOMM 2018 (adaptive bandwidth/quality):
+  https://doi.org/10.1145/3230543.3230554
+- VideoStorm, NSDI 2017 (resource/quality and lag):
+  https://www.usenix.org/conference/nsdi17/technical-sessions
+- Clipper, NSDI 2017 (low-latency serving and adaptive batching):
+  https://www.usenix.org/conference/nsdi17/technical-sessions/presentation/crankshaw
+- MDN HTTP evolution, WebSocket, WebTransport and video callbacks:
+  https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Evolution_of_HTTP
+  https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API
+  https://developer.mozilla.org/en-US/docs/Web/API/WebTransport_API
+  https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback
+- WebRTC signaling/ICE/TURN:
+  https://webrtc.org/getting-started/peer-connections
+  https://webrtc.org/getting-started/turn-server
+- MediaPipe FaceLandmarker:
+  https://developers.google.com/edge/api/mediapipe/js/tasks-vision.facelandmarker
+- ONNX Runtime threads:
+  https://onnxruntime.ai/docs/performance/tune-performance/threading.html
+- OpenVINO benchmark tool:
+  https://docs.openvino.ai/2026/get-started/learn-openvino/openvino-samples/benchmark-tool.html
+- NVIDIA Triton scheduling:
+  https://docs.nvidia.com/deeplearning/triton-inference-server/user-guide/docs/user_guide/batcher.html
+- NIST FRTE identification and FATE presentation attack detection:
+  https://pages.nist.gov/frvt/html/frvt1N.html
+  https://pages.nist.gov/frvt/html/frvt_pad.html
+
+Research findings guide the design; none establishes the project's actual
+biometric accuracy, throughput or transport ranking. Those require a
+controlled pilot and load test. No new profile runtime code changed.
