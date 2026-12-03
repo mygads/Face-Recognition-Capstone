@@ -166,7 +166,7 @@ test('active kiosk guides one person using agent data without a browser model', 
   expect(modelRequests).toEqual([])
 })
 
-test('paired kiosk starts guide dots automatically and allows an opt-out', async ({
+test('paired kiosk renders all 478 guide points automatically and allows an opt-out', async ({
   page,
   baseURL,
 }) => {
@@ -288,14 +288,15 @@ test('paired kiosk starts guide dots automatically and allows an opt-out', async
   const status = page.getByTestId('display-guide-status')
   await expect(video).toBeVisible()
   await expect(toggle).toHaveAttribute('aria-pressed', 'true')
-  await expect(dots.locator('circle')).toHaveCount(5)
+  await expect(dots.locator('circle')).toHaveCount(478)
+  await expect(dots.locator('path')).toHaveAttribute('d', /M.+L.+/)
   await expect(page.locator('canvas.face-overlay__mesh')).toHaveCount(0)
 
   crowded = true
   await expect(status).toContainText('Berdiri sendiri')
   await expect(dots).toHaveCount(0)
   crowded = false
-  await expect(dots.locator('circle')).toHaveCount(5)
+  await expect(dots.locator('circle')).toHaveCount(478)
 
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-pressed', 'false')

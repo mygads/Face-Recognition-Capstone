@@ -422,7 +422,14 @@ def main() -> int:
     parser.add_argument(
         "--web-port", type=int, help="Vite loopback port for --windows-edge-setup"
     )
+    parser.add_argument(
+        "--setup-only",
+        action="store_true",
+        help="Prepare Windows Edge DB/Core/dependencies without starting web/camera.",
+    )
     args = parser.parse_args()
+    if args.setup_only and not args.windows_edge_setup:
+        parser.error("--setup-only requires --windows-edge-setup")
     local_env: dict[str, str] | None = None
     api_port = 8000
     web_port = 5173
@@ -539,6 +546,22 @@ def main() -> int:
     if not web_dependencies_ready:
         report_web_failure("Web dependency installation failed.")
         return 1
+
+    if args.setup_only:
+        # Provision the optional browser model before the daily runtime.
+        if (
+            run(
+                ["node", "scripts/ensure-face-landmarker.mjs", "--allow-missing"],
+                cwd=WEB_ROOT,
+            )
+            != 0
+        ):
+            report_web_failure("Browser model preparation failed.")
+            return 1
+        print(
+            "Windows Edge setup ready; use the managed runtime to start Web and camera."
+        )
+        return 0
 
     print("Starting Vite. Open the URL printed by Vite only after it reports ready.")
     print("Press Ctrl+C to stop Vite.")

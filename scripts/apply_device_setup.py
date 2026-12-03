@@ -18,6 +18,7 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import yaml
 
@@ -246,6 +247,9 @@ def _recover_files(config: Path, token: Path) -> str | None:
     if archive_flag is not None and archive_flag is not True:
         raise ValueError("Invalid replacement archive metadata.")
     archive = token.parent / f"state-archive-{key}" if archive_flag else None
+    state_name = meta.get("state_name", "state")
+    if state_name not in ("state", "camera-state"):
+        raise ValueError("Invalid replacement state directory metadata.")
 
     staged_config, staged_token, backup = _staged_paths(config, token, key)
     config_digest = _digest(_read_if_present(config))
@@ -277,7 +281,7 @@ def _recover_files(config: Path, token: Path) -> str | None:
                 os.replace(staged_config, config)
             _sync_parent(config)
         if archive is not None:
-            state = token.parent / "state"
+            state = token.parent / state_name
             if os.path.lexists(archive):
                 _ordinary_directory_chain(archive)
                 if os.path.lexists(state):
@@ -313,6 +317,7 @@ def _apply_files(
     *,
     replace_queue: tuple[Path, ...] | None = None,
     reviewed_queue: QueueSnapshot | None = None,
+    replacement_state_name: str = "state",
 ) -> None:
     """Make config + token recoverable without keeping a copy of the old token."""
     change_config = config_bytes != previous_config
@@ -337,8 +342,11 @@ def _apply_files(
         "old_token": _digest(previous_token),
         "new_token": _digest(previous_token if token_bytes is None else token_bytes),
     }
+    if replacement_state_name not in ("state", "camera-state"):
+        raise ValueError("Invalid replacement state directory.")
     if replace_queue:
         meta["archive_queue"] = True
+        meta["state_name"] = replacement_state_name
     marker = _stage_file(journal, json.dumps(meta).encode("ascii"), mode=0o600)
     try:
         os.replace(marker, journal)
@@ -348,7 +356,7 @@ def _apply_files(
     archive = token_path.parent / f"state-archive-{key}"
     try:
         if replace_queue is not None:
-            state = token_path.parent / "state"
+            state = token_path.parent / replacement_state_name
             _archive_queue(state, replace_queue, archive)
             if reviewed_queue is not None:
                 moved = tuple(archive / path.name for path in replace_queue)
@@ -777,6 +785,7 @@ def _replacement_preflight(
     expected_old_id: str,
     expected_origin: str,
     local_appdata: Path,
+    local_kind: str | None = None,
 ) -> tuple[Path, ...]:
     try:
         old_id = str(uuid.UUID(expected_old_id))
@@ -790,15 +799,25 @@ def _replacement_preflight(
         raise ValueError("Replacement is limited to an installed Windows AI Edge.")
     api = current.get("api")
     approved = _core_origin(expected_origin)
+    if local_kind not in (None, "docker", "native"):
+        raise ValueError("Unknown replacement installation kind.")
+    approved_local = (
+        local_kind is not None
+        and approved is not None
+        and approved[0:2] == ("http", "127.0.0.1")
+        and 1024 <= approved[2] <= 65535
+    )
     if (
         not isinstance(api, dict)
         or approved is None
-        or approved[0] != "https"
+        or not (approved_local if local_kind else approved[0] == "https")
         or approved != _core_origin(api.get("base_url"))
         or approved != _core_origin(bundle["core_api_url"])
     ):
         raise ValueError(
-            "Current and replacement device must use the approved HTTPS Core."
+            "Current and replacement device must use the approved loopback Core."
+            if local_kind
+            else "Current and replacement device must use the approved HTTPS Core."
         )
     allowed_root = local_appdata / "Presensi"
     if not local_appdata.is_absolute() or local_appdata.drive.startswith("\\"):
@@ -806,7 +825,17 @@ def _replacement_preflight(
             "Replacement requires a local Windows application-data directory."
         )
     expected_config = ROOT / "apps" / "edge-agent" / "config" / "edge-agent.yaml"
-    expected_queue = allowed_root / "state" / "edge-events.sqlite3"
+    state_name = "state"
+    if local_kind == "docker":
+        key = hashlib.sha256(str(ROOT).lower().encode()).hexdigest()[:16]
+        allowed_root = local_appdata / "PresensiLocalDev" / key
+        expected_config = allowed_root / "edge-agent.yaml"
+    elif local_kind == "native":
+        key = hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:20]
+        allowed_root = local_appdata / "PresensiNativeEdge" / key
+        expected_config = allowed_root / "edge-agent.yaml"
+        state_name = "camera-state"
+    expected_queue = allowed_root / state_name / "edge-events.sqlite3"
     if (
         config_path != expected_config
         or token_path != allowed_root / "device.token"
@@ -936,6 +965,36 @@ def _build_config(
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _verify_local_replacement_credential(bundle: dict[str, Any]) -> None:
+    origin = _core_origin(bundle["core_api_url"])
+    if origin is None or origin[:2] != ("http", "127.0.0.1"):
+        raise ValueError("Local replacement requires loopback Core.")
+    device = bundle["device_id"]
+    request = Request(
+        f"http://127.0.0.1:{origin[2]}/api/v1/devices/{device}/device-status",
+        headers={"Authorization": f"Bearer {bundle['token']}", "X-Device-ID": device},
+    )
+    try:
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=15) as response:
+            status = json.loads(response.read(65536))
+        if (
+            not isinstance(status, dict)
+            or status.get("device_id") != device
+            or status.get("deployment_profile") != "AI_EDGE"
+        ):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError(
+            "New credential was not verified with the local Core; old state retained."
+        ) from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Apply a one-time Presensi device setup bundle."
@@ -950,6 +1009,7 @@ def main() -> int:
     parser.add_argument("--expected-old-core-origin")
     parser.add_argument("--review-replacement-queue", action="store_true")
     parser.add_argument("--local-preview-web-port", type=int)
+    parser.add_argument("--local-replacement-kind", choices=("docker", "native"))
     args = parser.parse_args()
 
     if not args.recover_only and (args.bundle is None or args.state_dir is None):
@@ -960,13 +1020,21 @@ def main() -> int:
         )
     if args.review_replacement_queue and args.replace_revoked_device is None:
         parser.error("Queue review requires explicit Windows device replacement.")
+    if args.local_replacement_kind and (
+        not args.replace_revoked_device
+        or args.local_preview_web_port is None
+        or not args.review_replacement_queue
+    ):
+        parser.error(
+            "Local replacement requires explicit archive review and preview port."
+        )
     if args.replace_revoked_device is not None and (
         sys.platform != "win32"
         or args.recover_only
         or not args.replace_token
-        or args.local_preview_web_port is not None
+        or (args.local_preview_web_port is not None and not args.local_replacement_kind)
     ):
-        parser.error("Replacement is available only during Windows lab AI Edge setup.")
+        parser.error("Replacement is available only during Windows AI Edge setup.")
     try:
         if args.config.name not in {"edge-agent.yaml", "stb-gateway.yaml"}:
             raise ValueError(
@@ -1024,7 +1092,10 @@ def main() -> int:
                     expected_old_id=args.replace_revoked_device,
                     expected_origin=args.expected_old_core_origin,
                     local_appdata=Path(os.environ.get("LOCALAPPDATA", ".")),
+                    local_kind=args.local_replacement_kind,
                 )
+                if args.local_replacement_kind:
+                    _verify_local_replacement_credential(bundle)
                 outbox_path = state_dir / "edge-events.sqlite3"
                 same_binding = False
             else:
@@ -1063,6 +1134,11 @@ def main() -> int:
                     files if args.replace_revoked_device is not None else None
                 ),
                 reviewed_queue=reviewed,
+                replacement_state_name=(
+                    "camera-state"
+                    if args.local_replacement_kind == "native"
+                    else "state"
+                ),
             )
     except (FileExistsError, OSError, ValueError) as exc:
         print(f"Device setup failed: {exc}", file=sys.stderr)

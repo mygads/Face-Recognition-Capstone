@@ -10,6 +10,7 @@ import {
   captureKioskStreamTokenFromQuery,
 } from '../utils/agentPreview'
 import { timeFormatterFor } from '../utils/dateFormat'
+import { FACE_MESH_TESSELLATION } from '../utils/faceMeshTopology'
 import {
   ApiError,
   getKioskDisplay,
@@ -398,7 +399,7 @@ const kioskFaces = computed(() => {
   const { x, y, width, height, acceptable } = face
   return [{ x, y, width, height, acceptable }]
 })
-// Optional display-only dots from the already visible frame. Do not read new
+// Optional display-only mesh from the already visible frame. Do not read new
 // camera sources, use worker output for attendance, or retain it across sessions.
 const kioskLandmarksRequested = ref(true)
 const kioskLandmarksAvailable = computed(
@@ -423,7 +424,7 @@ watch(
   },
   { flush: 'sync' },
 )
-const KIOSK_GUIDE_INDICES = [33, 263, 1, 61, 291] as const
+const KIOSK_LANDMARK_COUNT = 478
 const kioskLandmarkDots = computed(() => {
   const [coarse] = kioskFaces.value
   const [visualFace] = kioskLandmarks.faces.value
@@ -453,7 +454,8 @@ const kioskLandmarkDots = computed(() => {
 
   const width = agentFrameSize.value.width
   const height = agentFrameSize.value.height
-  const dots = KIOSK_GUIDE_INDICES.map((index) => visualFace.landmarks?.[index])
+  const dots = visualFace.landmarks
+  if (!dots || dots.length !== KIOSK_LANDMARK_COUNT) return []
   if (
     dots.some(
       (point) =>
@@ -468,7 +470,18 @@ const kioskLandmarkDots = computed(() => {
   ) {
     return []
   }
-  return dots.flatMap((point) => (point ? [{ x: point[0] * width, y: point[1] * height }] : []))
+  return dots.map((point) => ({ x: point[0] * width, y: point[1] * height }))
+})
+const kioskMeshPath = computed(() => {
+  const points = kioskLandmarkDots.value
+  if (points.length !== KIOSK_LANDMARK_COUNT) return ''
+  let path = ''
+  for (let i = 0; i < FACE_MESH_TESSELLATION.length; i += 2) {
+    const a = points[FACE_MESH_TESSELLATION[i]]
+    const b = points[FACE_MESH_TESSELLATION[i + 1]]
+    if (a && b) path += `M${a.x.toFixed(2)} ${a.y.toFixed(2)}L${b.x.toFixed(2)} ${b.y.toFixed(2)}`
+  }
+  return path
 })
 const kioskLandmarkStatus = computed(() => {
   if (!deviceId.value) return 'Pilih layar yang dipasangkan ke kamera lab untuk menampilkan titik.'
@@ -1837,12 +1850,13 @@ onBeforeUnmount(() => {
               aria-hidden="true"
               data-testid="display-guide-dots"
             >
+              <path class="kiosk__mesh-lines" :d="kioskMeshPath" />
               <circle
                 v-for="(point, index) in kioskLandmarkDots"
                 :key="index"
                 :cx="point.x"
                 :cy="point.y"
-                :r="Math.max(agentFrameSize.width * 0.005, 2)"
+                :r="Math.max(agentFrameSize.width * 0.0015, 0.65)"
               />
             </svg>
             <span
@@ -2431,9 +2445,14 @@ onBeforeUnmount(() => {
   width: 100%;
   height: 100%;
   fill: #68f4d5;
-  stroke: #0b1724;
-  stroke-width: 1px;
   pointer-events: none;
+}
+.kiosk__mesh-lines {
+  fill: none;
+  stroke: #68f4d5;
+  stroke-opacity: 0.42;
+  stroke-width: 0.55px;
+  vector-effect: non-scaling-stroke;
 }
 .kiosk__camera-badge {
   display: inline-flex;

@@ -1393,7 +1393,7 @@ describe('DisplayView sinyal agent lokal', () => {
     }
   })
 
-  it('starts five guide points by default only over a matching live face', async () => {
+  it('starts all 478 guide points by default only over a matching live face', async () => {
     vi.useFakeTimers()
     const box = { x: 0.2, y: 0.1, width: 0.6, height: 0.75, acceptable: true, role: 'primary' }
     const hint = {
@@ -1419,8 +1419,17 @@ describe('DisplayView sinyal agent lokal', () => {
       expect(w.get('[data-testid="display-guide-status"]').text()).toContain('tengah bingkai')
       publishVisualFaces([visualFace])
       await flushPromises()
-      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      expect(w.get(dots).findAll('circle')).toHaveLength(478)
       expect(w.find('canvas').exists()).toBe(false)
+      expect(w.get(dots).get('path').attributes('d')).not.toBe('')
+      publishVisualFaces([{ ...visualFace, landmarks: visualFace.landmarks.slice(0, 5) }])
+      await flushPromises()
+      expect(w.find(dots).exists()).toBe(false)
+      publishVisualFaces([
+        { ...visualFace, landmarks: [[NaN, 0.5], ...visualFace.landmarks.slice(1)] },
+      ])
+      await flushPromises()
+      expect(w.find(dots).exists()).toBe(false)
 
       publishVisualFaces([{ ...visualFace, x: 0, width: 0.1 }])
       await flushPromises()
@@ -1431,7 +1440,7 @@ describe('DisplayView sinyal agent lokal', () => {
 
       publishVisualFaces([visualFace])
       await flushPromises()
-      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      expect(w.get(dots).findAll('circle')).toHaveLength(478)
       hint.face_count = 2
       hint.faces = [box, box]
       await vi.advanceTimersByTimeAsync(1_000)
@@ -1447,7 +1456,7 @@ describe('DisplayView sinyal agent lokal', () => {
       expect(w.find(dots).exists()).toBe(false)
       publishVisualFaces([visualFace])
       await flushPromises()
-      expect(w.get(dots).findAll('circle')).toHaveLength(5)
+      expect(w.get(dots).findAll('circle')).toHaveLength(478)
       failVisualWorker()
       await flushPromises()
       expect(w.text()).toContain('Titik tidak tersedia. Bingkai kamera tetap digunakan.')

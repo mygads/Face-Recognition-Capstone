@@ -18,7 +18,7 @@ fisik tidak dibuka oleh dua proses sekaligus. Perangkat operator yang berbeda
 bisa memilih kamera browsernya sendiri saat enrollment.
 
 - **Kiosk siswa:** kotak panduan berasal dari observasi agent. Pada layar
-  yang dipasangkan ke kamera lokal dengan sesi aktif, lima titik panduan aktif
+  yang dipasangkan ke kamera lokal dengan sesi aktif, mesh 478 titik panduan aktif
   otomatis bila video serta observasi agent segar dan satu wajah cocok dengan
   kotak agent. Browser hanya memakai frame yang sudah tampil, maksimal 4 FPS,
   tanpa menyimpan atau mengirim titik. Operator bisa mematikannya untuk sesi

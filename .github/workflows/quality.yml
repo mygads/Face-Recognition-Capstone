@@ -176,7 +176,7 @@ jobs:
       - name: Install launcher test tooling
         run: python -m pip install pytest pyyaml
       - name: Test Windows restart and native runtime guards
-        run: python -m pytest -q tests/test_windows_edge_restart.py tests/test_windows_native_edge.py
+        run: python -m pytest -q tests/test_windows_edge_restart.py tests/test_windows_native_edge.py tests/test_windows_docker_edge.py tests/test_windows_outbox_replacement.py
       - name: Test autostart wrapper without installing a task
         shell: powershell
         run: .\tests\test_windows_native_edge_autostart.ps1

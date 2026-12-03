@@ -17,17 +17,23 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.error import URLError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener, urlopen
 from uuid import UUID
+from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER = re.compile(r"[A-Za-z0-9._-]{1,100}\Z")
 NAME = "presensi_native"
 WINDOWS_REPARSE_POINT = 0x400
 HEALTH_TIMEOUT = 60
+PG_VENDOR_URL = (
+    "https://get.enterprisedb.com/postgresql/"
+    "postgresql-16.16-2-windows-x64-binaries.zip"
+)
+PG_VENDOR_SHA256 = "add1de261b150e6923266abee293f05050795e73f5356158aee4221a2170c073"
 
 
 class LaunchError(Exception):
@@ -311,6 +317,70 @@ def resolve_pg(value: str | None) -> Path:
     return directory
 
 
+def extract_vendor_postgres(archive: Path, target: Path) -> None:
+    with archive.open("rb") as source:
+        if hashlib.file_digest(source, "sha256").hexdigest() != PG_VENDOR_SHA256:
+            raise LaunchError(
+                "PostgreSQL archive checksum mismatch; nothing was installed."
+            )
+    try:
+        with ZipFile(archive) as bundle:
+            for info in bundle.infolist():
+                name = info.filename
+                path = PurePosixPath(name)
+                if (
+                    path.is_absolute()
+                    or ".." in path.parts
+                    or "\\" in name
+                    or ":" in name
+                    or stat.S_ISLNK(info.external_attr >> 16)
+                ):
+                    raise LaunchError("Unsafe PostgreSQL archive entry.")
+            bundle.extractall(target)
+    except BadZipFile:
+        raise LaunchError("Invalid PostgreSQL vendor archive.") from None
+
+
+def provision_postgres(directory: Path, archive: Path | None = None) -> Path:
+    # Never replace a system installation or a previously provisioned binary set.
+    target = directory / "postgres-vendor"
+    if safe_path(target, directory=True):
+        return resolve_pg(str(target / "pgsql" / "bin"))
+    default = (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "PostgreSQL"
+        / "16"
+        / "bin"
+    )
+    if archive is None and default.is_dir():
+        return resolve_pg(str(default))
+    print(
+        "Preparing checksum-verified PostgreSQL 16 binaries (no Windows service).",
+        flush=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="postgres-setup-", dir=directory) as raw:
+        staging = Path(raw)
+        lock_acl(staging, directory=True)
+        downloaded = staging / "postgres.zip"
+        if archive is None:
+            with (
+                urlopen(PG_VENDOR_URL, timeout=60) as source,
+                downloaded.open("xb") as output,
+            ):
+                import shutil
+
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+        else:
+            downloaded = archive
+        extracted = staging / "vendor"
+        extract_vendor_postgres(downloaded, extracted)
+        resolve_pg(str(extracted / "pgsql" / "bin"))
+        if safe_path(target, directory=True):
+            raise LaunchError("PostgreSQL binary directory already exists.")
+        os.replace(extracted, target)
+    return resolve_pg(str(target / "pgsql" / "bin"))
+
+
 def cfg_read(directory: Path) -> dict[str, Any]:
     cfg = json_read(directory / "settings.json")
     if not isinstance(cfg, dict) or cfg.get("version") != 1:
@@ -533,7 +603,11 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
                     "Existing data without settings; restore settings first."
                 )
             setup_stage("postgres-binary-check")
-            pg_bin = resolve_pg(args.pg_bin)
+            pg_bin = (
+                provision_postgres(directory, args.pg_archive)
+                if args.auto_postgres
+                else resolve_pg(args.pg_bin)
+            )
             cfg = {
                 "version": 1,
                 "checkout": str(ROOT),
@@ -719,7 +793,12 @@ def camera_args(directory: Path, command: str) -> list[str]:
     ]
 
 
-def camera_setup(directory: Path, cfg: dict[str, Any], bundle: Path) -> int:
+def camera_setup(
+    directory: Path,
+    cfg: dict[str, Any],
+    bundle: Path,
+    replace_old: str | None = None,
+) -> int:
     with lock(directory / "commission.lock"):
         if not safe_path(directory / "setup-ready.json"):
             raise LaunchError("Complete native setup first.")
@@ -731,8 +810,18 @@ def camera_setup(directory: Path, cfg: dict[str, Any], bundle: Path) -> int:
             raise LaunchError(
                 "Camera first pairing requires a ready native runtime without a camera."
             )
-        if camera_identity(directory, cfg) is not None:
-            raise LaunchError("A camera is already paired; no token was replaced.")
+        existing = camera_identity(directory, cfg)
+        if replace_old is not None:
+            if existing is None or existing != replace_old:
+                raise LaunchError(
+                    "Typed old device UUID does not match native pairing."
+                )
+            if not active.get("camera_bypassed"):
+                raise LaunchError("Restart with --without-camera before replacement.")
+        elif existing is not None:
+            raise LaunchError(
+                "Camera already paired. Use explicit replacement for revoked devices."
+            )
         raw = json_read(bundle)
         if (
             not isinstance(raw, dict)
@@ -741,6 +830,20 @@ def camera_setup(directory: Path, cfg: dict[str, Any], bundle: Path) -> int:
         ):
             raise LaunchError(f"Use an AI_EDGE bundle for {core}.")
         config, token = camera_paths(directory)
+        replacement_args = (
+            [
+                "--replace-token",
+                "--replace-revoked-device",
+                replace_old,
+                "--expected-old-core-origin",
+                core,
+                "--review-replacement-queue",
+                "--local-replacement-kind",
+                "native",
+            ]
+            if replace_old is not None
+            else []
+        )
         checked(
             [
                 str(python_exe(directory)),
@@ -756,8 +859,9 @@ def camera_setup(directory: Path, cfg: dict[str, Any], bundle: Path) -> int:
                 str(directory / "camera-state"),
                 "--local-preview-web-port",
                 str(cfg["web"]),
+                *replacement_args,
             ],
-            timeout=45,
+            timeout=300 if replace_old is not None else 45,
             show=True,
             label="Pair local AI Edge device",
         )
@@ -1130,7 +1234,18 @@ def main() -> int:
     install = actions.add_parser(
         "setup", help="Install/init only this clone's native stack."
     )
-    install.add_argument("--pg-bin", help="Absolute path to native PostgreSQL 16 bin.")
+    pg_mode = install.add_mutually_exclusive_group()
+    pg_mode.add_argument("--pg-bin", help="Absolute path to native PostgreSQL 16 bin.")
+    pg_mode.add_argument(
+        "--auto-postgres",
+        action="store_true",
+        help="Install a checksum-verified private PostgreSQL 16 binary set.",
+    )
+    install.add_argument(
+        "--pg-archive",
+        type=Path,
+        help="Use a local copy of the pinned vendor ZIP instead of downloading.",
+    )
     install.add_argument("--pg-port", dest="pg", type=int)
     install.add_argument("--api-port", dest="api", type=int)
     install.add_argument("--web-port", dest="web", type=int)
@@ -1147,8 +1262,15 @@ def main() -> int:
         action.add_argument("--owner", default=None)
     commission = actions.add_parser("camera-setup", help="Pair a local AI Edge device.")
     commission.add_argument("--bundle", type=Path, required=True)
+    commission.add_argument("--replace-revoked-device", metavar="TYPED_OLD_UUID")
     actions.add_parser("camera-configure", help="Tune the paired camera while stopped.")
     args = parser.parse_args()
+    if (
+        args.action == "setup"
+        and args.pg_archive is not None
+        and not args.auto_postgres
+    ):
+        parser.error("--pg-archive requires --auto-postgres")
     if sys.platform != "win32":
         parser.error("Native launcher is for Windows only.")
     if getattr(args, "owner", None) and not OWNER.fullmatch(args.owner):
@@ -1179,7 +1301,12 @@ def main() -> int:
         if args.action == "status":
             return status(directory, cfg, args.owner)
         if args.action == "camera-setup":
-            return camera_setup(directory, cfg, args.bundle.resolve(strict=True))
+            return camera_setup(
+                directory,
+                cfg,
+                args.bundle.resolve(strict=True),
+                args.replace_revoked_device,
+            )
         with lock(directory / "runtime.lock"), lock(directory / "commission.lock"):
             if not camera_identity(directory, cfg):
                 raise LaunchError("Pair the local camera first.")

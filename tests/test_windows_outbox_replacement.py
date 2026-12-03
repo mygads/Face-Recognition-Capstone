@@ -381,3 +381,84 @@ def test_windows_count_includes_copied_wal_without_opening_source(
     assert (db.read_bytes(), wal.read_bytes()) == original
     assert sorted(path.name for path in staged.iterdir()) == sorted((db.name, wal.name))
     assert [path.name for path in private.iterdir()] == ["state"]
+
+
+@pytest.mark.parametrize("kind", ["docker", "native"])
+def test_local_replacement_scopes_queue_and_rolls_back(
+    installation: dict[str, Any], monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    import hashlib
+
+    root = setup.ROOT
+    namespace = "PresensiLocalDev" if kind == "docker" else "PresensiNativeEdge"
+    normalized = str(root).lower() if kind == "docker" else os.path.normcase(str(root))
+    key = hashlib.sha256(normalized.encode()).hexdigest()[
+        : 16 if kind == "docker" else 20
+    ]
+    home = installation["local_appdata"] / namespace / key
+    home.mkdir(parents=True)
+    state = home / ("state" if kind == "docker" else "camera-state")
+    state.mkdir()
+    config, token = home / "edge-agent.yaml", home / "device.token"
+    outbox = state / "edge-events.sqlite3"
+    config.write_bytes(b"old config")
+    token.write_bytes(b"old token")
+    outbox.write_bytes(b"pending events")
+    origin = "http://127.0.0.1:18000"
+    installation.update(
+        config_path=config,
+        token_path=token,
+        state_dir=state,
+        expected_origin=origin,
+        local_kind=kind,
+    )
+    installation["bundle"]["core_api_url"] = origin
+    installation["current"]["api"] = {"base_url": origin, "token_file": str(token)}
+    installation["current"]["runtime"]["outbox_path"] = str(outbox)
+    monkeypatch.setattr(setup, "_verify_windows_outbox_idle", lambda _: None)
+    allowed = setup._replacement_preflight(**installation)
+    with pytest.raises(ValueError, match="approved HTTPS"):
+        setup._replacement_preflight(**{**installation, "local_kind": None})
+    real_replace = setup.os.replace
+
+    def fail_token(source: Path, destination: Path) -> None:
+        if destination == token:
+            raise OSError("write failed")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(setup.os, "replace", fail_token)
+    with pytest.raises(OSError, match="write failed"):
+        setup._apply_files(
+            config,
+            b"new config",
+            config.read_bytes(),
+            token,
+            b"new token",
+            replace_queue=allowed,
+            replacement_state_name=state.name,
+        )
+    assert outbox.read_bytes() == b"pending events"
+    assert config.read_bytes() == b"old config"
+    assert token.read_bytes() == b"old token"
+    monkeypatch.setattr(setup.os, "replace", real_replace)
+    setup._apply_files(
+        config,
+        b"new config",
+        config.read_bytes(),
+        token,
+        b"new token",
+        replace_queue=allowed,
+        replacement_state_name=state.name,
+    )
+    assert token.read_bytes() == b"new token"
+    assert not state.exists()
+    assert (
+        next(home.glob("state-archive-*")) / outbox.name
+    ).read_bytes() == b"pending events"
+
+
+def test_local_replacement_credential_never_calls_non_loopback() -> None:
+    with pytest.raises(ValueError, match="loopback"):
+        setup._verify_local_replacement_credential(
+            {"core_api_url": ORIGIN, "device_id": NEW_ID, "token": "fixture"}
+        )
