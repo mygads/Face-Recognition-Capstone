@@ -8,6 +8,12 @@ Docker, PostgreSQL, dan web tidak diperlukan di PC kamera.
 
 ## Setup pertama
 
+Untuk instalasi satu klik, jalankan **Setup-Presensi-Tanpa-Docker.cmd** atau
+menu native di **Presensi.cmd**. Jalur ini mengunduh distribusi PostgreSQL 16
+portable dengan checksum terverifikasi jika PostgreSQL 16 lokal belum tersedia.
+Ikuti [panduan operator](windows-operator.md). Langkah manual berikut tetap
+didukung bila ingin memilih lokasi binary PostgreSQL sendiri.
+
 1. Pasang Git, Python 3.11+ dengan launcher `py`, dan Node.js/npm sesuai
    [`package.json`](../apps/web/package.json). Siapkan [PostgreSQL 16 untuk
    Windows](https://www.postgresql.org/download/windows/) dari distribusi

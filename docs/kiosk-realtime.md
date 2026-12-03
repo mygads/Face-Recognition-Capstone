@@ -7,7 +7,7 @@ inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
    (`OpenCVCamera`) memegang kamera fisik untuk inference; browser kiosk
    TIDAK membuka kamera. Video tampil dari `GET /v1/kiosk-stream` (MJPEG
    multipart agent, loopback-only) — frame yang sama dengan inference,
-   plus `FaceOverlay` (box + skeleton 5 titik). `getUserMedia` hanya
+   plus kotak agent dan mesh lokal 478 titik pada kiosk berpasangan. `getUserMedia` hanya
    fallback diagnostik bila stream agent gagal ("Pakai kamera perangkat").
    Split webcam via `v4l2loopback` DITOLAK: justru dihindari dengan
    single-owner; tidak ada rencana overlay browser + inference bersamaan
@@ -158,9 +158,9 @@ Frame JPEG dari agent yang berumur 3 detik atau lebih tidak dilayani sebagai gam
   fisik untuk inference. Browser kiosk TIDAK memanggil `getUserMedia`; video
   tampil dari `GET /v1/kiosk-stream` (MJPEG multipart, bind loopback-only,
   token opsional, 403 untuk Host non-loopback) yang menyajikan frame agent yang
-  sama dengan inference. `<img>` + `FaceOverlay` (box + skeleton 5 titik,
-  wajah terbesar disorot hijau) memberi rasa realtime tanpa inference pindah
-  ke browser. Tombol "Pakai kamera perangkat (diagnostik)" hanya fallback
+  sama dengan inference. `<img>` + kotak agent dan mesh 478 titik (maksimal 4 FPS,
+  hanya satu wajah cocok pada sesi aktif). Mesh visual tidak disimpan, dikirim,
+  atau dipakai untuk keputusan presensi. Tombol "Pakai kamera perangkat (diagnostik)" hanya fallback
   saat stream lab gagal.
 - Hint `faces` + `face_count` menggerakkan overlay dan badge "1 wajah / N
   wajah" di kiosk; bila N > 1 tampil imbauan "Satu siswa di depan kamera".

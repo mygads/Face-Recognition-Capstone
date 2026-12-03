@@ -215,3 +215,33 @@ def test_initdb_password_file_grants_exact_user_and_system_then_cleans_up(
             ],
         ]
     assert not password_file.exists()
+
+
+def test_vendor_archive_checksum_and_path_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    from zipfile import ZipFile
+
+    archive = tmp_path / "vendor.zip"
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("pgsql/bin/postgres.exe", b"synthetic")
+    target = tmp_path / "extracted"
+    monkeypatch.setattr(launcher, "PG_VENDOR_SHA256", "0" * 64)
+    with pytest.raises(launcher.LaunchError, match="checksum"):
+        launcher.extract_vendor_postgres(archive, target)
+    assert not target.exists()
+    monkeypatch.setattr(
+        launcher, "PG_VENDOR_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest()
+    )
+    launcher.extract_vendor_postgres(archive, target)
+    assert (target / "pgsql" / "bin" / "postgres.exe").read_bytes() == b"synthetic"
+
+    with ZipFile(archive, "w") as bundle:
+        bundle.writestr("../escape.exe", b"synthetic")
+    monkeypatch.setattr(
+        launcher, "PG_VENDOR_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest()
+    )
+    with pytest.raises(launcher.LaunchError, match="Unsafe"):
+        launcher.extract_vendor_postgres(archive, tmp_path / "bad")
+    assert not (tmp_path / "escape.exe").exists()

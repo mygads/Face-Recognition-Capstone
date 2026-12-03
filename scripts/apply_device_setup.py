@@ -18,6 +18,7 @@ from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import yaml
 
@@ -246,6 +247,9 @@ def _recover_files(config: Path, token: Path) -> str | None:
     if archive_flag is not None and archive_flag is not True:
         raise ValueError("Invalid replacement archive metadata.")
     archive = token.parent / f"state-archive-{key}" if archive_flag else None
+    state_name = meta.get("state_name", "state")
+    if state_name not in ("state", "camera-state"):
+        raise ValueError("Invalid replacement state directory metadata.")
 
     staged_config, staged_token, backup = _staged_paths(config, token, key)
     config_digest = _digest(_read_if_present(config))
@@ -277,7 +281,7 @@ def _recover_files(config: Path, token: Path) -> str | None:
                 os.replace(staged_config, config)
             _sync_parent(config)
         if archive is not None:
-            state = token.parent / "state"
+            state = token.parent / state_name
             if os.path.lexists(archive):
                 _ordinary_directory_chain(archive)
                 if os.path.lexists(state):
@@ -313,6 +317,7 @@ def _apply_files(
     *,
     replace_queue: tuple[Path, ...] | None = None,
     reviewed_queue: QueueSnapshot | None = None,
+    replacement_state_name: str = "state",
 ) -> None:
     """Make config + token recoverable without keeping a copy of the old token."""
     change_config = config_bytes != previous_config
@@ -337,8 +342,11 @@ def _apply_files(
         "old_token": _digest(previous_token),
         "new_token": _digest(previous_token if token_bytes is None else token_bytes),
     }
+    if replacement_state_name not in ("state", "camera-state"):
+        raise ValueError("Invalid replacement state directory.")
     if replace_queue:
         meta["archive_queue"] = True
+        meta["state_name"] = replacement_state_name
     marker = _stage_file(journal, json.dumps(meta).encode("ascii"), mode=0o600)
     try:
         os.replace(marker, journal)
@@ -348,7 +356,7 @@ def _apply_files(
     archive = token_path.parent / f"state-archive-{key}"
     try:
         if replace_queue is not None:
-            state = token_path.parent / "state"
+            state = token_path.parent / replacement_state_name
             _archive_queue(state, replace_queue, archive)
             if reviewed_queue is not None:
                 moved = tuple(archive / path.name for path in replace_queue)
@@ -577,32 +585,27 @@ $ErrorActionPreference = 'Stop'
 $names = @($env:PRESENSI_COUNT_NAMES -split '\|')
 $opened = @{}
 $ident = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-& $icacls $env:PRESENSI_COUNT_DESTINATION '/inheritance:r' '/grant:r' (
-    '*' + $ident + ':(OI)(CI)F'
-) '*S-1-5-18:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { exit 12 }
-$acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
-$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-$allow = [Security.AccessControl.AccessControlType]::Allow
-# Some Python/Windows versions give new private directories an explicit
-# Administrators ACE. Remove other grants only on this empty snapshot dir.
-$extra = @($rules | Where-Object {
-    $_.AccessControlType -eq $allow -and
-    $_.IdentityReference.Value -notin @($ident, 'S-1-5-18')
-} | ForEach-Object { '*' + $_.IdentityReference.Value } | Select-Object -Unique)
-if ($extra.Count -gt 0) {
-    & $icacls $env:PRESENSI_COUNT_DESTINATION '/remove:g' @extra | Out-Null
-    if ($LASTEXITCODE -ne 0) { exit 12 }
-    $acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
+# Construct the exact protected DACL on this empty disposable directory.
+# Windows Python 3.12 may inherit different ACLs from newer Python releases.
+# Replacing the DACL (rather than editing inherited and explicit ACEs via
+# icacls in multiple calls) avoids partial/ambiguous permissions.
+try {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $section = [Security.AccessControl.AccessControlSections]::Access
+    $sddl = "D:P(A;OICI;FA;;;$ident)(A;OICI;FA;;;SY)"
+    $acl.SetSecurityDescriptorSddlForm($sddl, $section)
+    [IO.Directory]::SetAccessControl($env:PRESENSI_COUNT_DESTINATION, $acl)
+    $acl = [IO.Directory]::GetAccessControl($env:PRESENSI_COUNT_DESTINATION, $section)
     $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-}
-foreach ($rule in $rules) {
-    if (
-        $rule.AccessControlType -eq $allow -and
-        $rule.IdentityReference.Value -notin @($ident, 'S-1-5-18')
-    ) { exit 12 }
-}
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $granted = @($rules | Where-Object { $_.AccessControlType -eq $allow } |
+        ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+    $extra = @($granted | Where-Object { $_ -notin @($ident, 'S-1-5-18') })
+    if (-not $acl.AreAccessRulesProtected -or
+        $ident -notin $granted -or 'S-1-5-18' -notin $granted -or
+        $extra.Count) { exit 21 }
+} catch { exit 21 }
+$stage = 22
 try {
     foreach ($name in $names) {
         $path = Join-Path $env:PRESENSI_COUNT_SOURCE $name
@@ -617,10 +620,11 @@ try {
     $actual = @([IO.Directory]::EnumerateFiles($env:PRESENSI_COUNT_SOURCE) |
         ForEach-Object { [IO.Path]::GetFileName($_) } |
         Where-Object { $_ -cin $sqliteNames })
-    if (Compare-Object ($names | Sort-Object) ($actual | Sort-Object)) { exit 12 }
+    if (Compare-Object @($names | Sort-Object) @($actual | Sort-Object)) { exit 23 }
     [long]$size = 0
     foreach ($stream in $opened.Values) { $size += $stream.Length }
-    if ($size -gt [long]$env:PRESENSI_COUNT_SIZE_LIMIT) { exit 12 }
+    if ($size -gt [long]$env:PRESENSI_COUNT_SIZE_LIMIT) { exit 24 }
+    $stage = 25
     foreach ($name in $names) {
         $destination = Join-Path $env:PRESENSI_COUNT_DESTINATION $name
         $output = [IO.File]::Open(
@@ -629,7 +633,7 @@ try {
         )
         try { $opened[$name].CopyTo($output) } finally { $output.Dispose() }
     }
-} finally {
+} catch { exit $stage } finally {
     foreach ($stream in $opened.Values) { $stream.Dispose() }
 }
 """
@@ -670,7 +674,14 @@ def _windows_copy_queue(files: tuple[Path, ...], copy: Path) -> None:
         timeout=30,
     )
     if result.returncode != 0:
-        raise ValueError("A stable queue snapshot could not be made.")
+        reason = {
+            21: "private copy permissions",
+            22: "exclusive source access",
+            23: "source inventory changed",
+            24: "copy size limit",
+            25: "copy write",
+        }.get(result.returncode, "Windows copy process")
+        raise ValueError(f"A stable queue snapshot could not be made: {reason}.")
 
 
 def _count_queue_copy(db: Path) -> tuple[int, int]:
@@ -681,12 +692,14 @@ def _count_queue_copy(db: Path) -> tuple[int, int]:
         deadline = time.monotonic() + 5
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 5000)
         conn.execute("PRAGMA trusted_schema=OFF")
-        conn.execute("PRAGMA query_only=ON")
+        # Reading sqlite_schema opens the disposable copy and lets older SQLite
+        # releases recover its WAL before enabling query-only mode.
         kind = conn.execute(
             "SELECT type FROM sqlite_schema WHERE name = 'edge_event_outbox'"
         ).fetchone()
         if kind != ("table",):
             raise ValueError("Unrecognized queue schema.")
+        conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(
             """SELECT
                 coalesce(sum(status COLLATE BINARY = 'pending'), 0),
@@ -704,7 +717,7 @@ def _count_queue_copy(db: Path) -> tuple[int, int]:
 
 
 def _snapshot_queue(
-    files: tuple[Path, ...], private_root: Path
+    files: tuple[Path, ...], private_root: Path, *, diagnose: bool = False
 ) -> QueueSnapshot | None:
     names = {_SQLITE_QUEUE_NAME + suffix for suffix in ("", "-wal", "-shm", "-journal")}
     source = tuple(sorted(path for path in files if path.name in names))
@@ -731,7 +744,11 @@ def _snapshot_queue(
             (copy / f"{_SQLITE_QUEUE_NAME}-shm").unlink(missing_ok=True)
             pending, dead_letter = _count_queue_copy(copy / _SQLITE_QUEUE_NAME)
             return QueueSnapshot(pending, dead_letter, digest.hexdigest())
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        if diagnose:
+            raise ValueError(
+                f"Queue snapshot diagnostic: {type(exc).__name__}"
+            ) from exc
         return None
 
 
@@ -777,6 +794,7 @@ def _replacement_preflight(
     expected_old_id: str,
     expected_origin: str,
     local_appdata: Path,
+    local_kind: str | None = None,
 ) -> tuple[Path, ...]:
     try:
         old_id = str(uuid.UUID(expected_old_id))
@@ -790,15 +808,25 @@ def _replacement_preflight(
         raise ValueError("Replacement is limited to an installed Windows AI Edge.")
     api = current.get("api")
     approved = _core_origin(expected_origin)
+    if local_kind not in (None, "docker", "native"):
+        raise ValueError("Unknown replacement installation kind.")
+    approved_local = (
+        local_kind is not None
+        and approved is not None
+        and approved[0:2] == ("http", "127.0.0.1")
+        and 1024 <= approved[2] <= 65535
+    )
     if (
         not isinstance(api, dict)
         or approved is None
-        or approved[0] != "https"
+        or not (approved_local if local_kind else approved[0] == "https")
         or approved != _core_origin(api.get("base_url"))
         or approved != _core_origin(bundle["core_api_url"])
     ):
         raise ValueError(
-            "Current and replacement device must use the approved HTTPS Core."
+            "Current and replacement device must use the approved loopback Core."
+            if local_kind
+            else "Current and replacement device must use the approved HTTPS Core."
         )
     allowed_root = local_appdata / "Presensi"
     if not local_appdata.is_absolute() or local_appdata.drive.startswith("\\"):
@@ -806,7 +834,17 @@ def _replacement_preflight(
             "Replacement requires a local Windows application-data directory."
         )
     expected_config = ROOT / "apps" / "edge-agent" / "config" / "edge-agent.yaml"
-    expected_queue = allowed_root / "state" / "edge-events.sqlite3"
+    state_name = "state"
+    if local_kind == "docker":
+        key = hashlib.sha256(str(ROOT).lower().encode()).hexdigest()[:16]
+        allowed_root = local_appdata / "PresensiLocalDev" / key
+        expected_config = allowed_root / "edge-agent.yaml"
+    elif local_kind == "native":
+        key = hashlib.sha256(os.path.normcase(str(ROOT)).encode()).hexdigest()[:20]
+        allowed_root = local_appdata / "PresensiNativeEdge" / key
+        expected_config = allowed_root / "edge-agent.yaml"
+        state_name = "camera-state"
+    expected_queue = allowed_root / state_name / "edge-events.sqlite3"
     if (
         config_path != expected_config
         or token_path != allowed_root / "device.token"
@@ -936,6 +974,36 @@ def _build_config(
     return yaml.safe_dump(config, sort_keys=False, allow_unicode=True).encode("utf-8")
 
 
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _verify_local_replacement_credential(bundle: dict[str, Any]) -> None:
+    origin = _core_origin(bundle["core_api_url"])
+    if origin is None or origin[:2] != ("http", "127.0.0.1"):
+        raise ValueError("Local replacement requires loopback Core.")
+    device = bundle["device_id"]
+    request = Request(
+        f"http://127.0.0.1:{origin[2]}/api/v1/devices/{device}/device-status",
+        headers={"Authorization": f"Bearer {bundle['token']}", "X-Device-ID": device},
+    )
+    try:
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        with opener.open(request, timeout=15) as response:
+            status = json.loads(response.read(65536))
+        if (
+            not isinstance(status, dict)
+            or status.get("device_id") != device
+            or status.get("deployment_profile") != "AI_EDGE"
+        ):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError(
+            "New credential was not verified with the local Core; old state retained."
+        ) from None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Apply a one-time Presensi device setup bundle."
@@ -950,6 +1018,7 @@ def main() -> int:
     parser.add_argument("--expected-old-core-origin")
     parser.add_argument("--review-replacement-queue", action="store_true")
     parser.add_argument("--local-preview-web-port", type=int)
+    parser.add_argument("--local-replacement-kind", choices=("docker", "native"))
     args = parser.parse_args()
 
     if not args.recover_only and (args.bundle is None or args.state_dir is None):
@@ -960,13 +1029,21 @@ def main() -> int:
         )
     if args.review_replacement_queue and args.replace_revoked_device is None:
         parser.error("Queue review requires explicit Windows device replacement.")
+    if args.local_replacement_kind and (
+        not args.replace_revoked_device
+        or args.local_preview_web_port is None
+        or not args.review_replacement_queue
+    ):
+        parser.error(
+            "Local replacement requires explicit archive review and preview port."
+        )
     if args.replace_revoked_device is not None and (
         sys.platform != "win32"
         or args.recover_only
         or not args.replace_token
-        or args.local_preview_web_port is not None
+        or (args.local_preview_web_port is not None and not args.local_replacement_kind)
     ):
-        parser.error("Replacement is available only during Windows lab AI Edge setup.")
+        parser.error("Replacement is available only during Windows AI Edge setup.")
     try:
         if args.config.name not in {"edge-agent.yaml", "stb-gateway.yaml"}:
             raise ValueError(
@@ -1024,7 +1101,10 @@ def main() -> int:
                     expected_old_id=args.replace_revoked_device,
                     expected_origin=args.expected_old_core_origin,
                     local_appdata=Path(os.environ.get("LOCALAPPDATA", ".")),
+                    local_kind=args.local_replacement_kind,
                 )
+                if args.local_replacement_kind:
+                    _verify_local_replacement_credential(bundle)
                 outbox_path = state_dir / "edge-events.sqlite3"
                 same_binding = False
             else:
@@ -1063,6 +1143,11 @@ def main() -> int:
                     files if args.replace_revoked_device is not None else None
                 ),
                 reviewed_queue=reviewed,
+                replacement_state_name=(
+                    "camera-state"
+                    if args.local_replacement_kind == "native"
+                    else "state"
+                ),
             )
     except (FileExistsError, OSError, ValueError) as exc:
         print(f"Device setup failed: {exc}", file=sys.stderr)

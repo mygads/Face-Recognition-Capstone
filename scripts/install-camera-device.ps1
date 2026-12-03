@@ -7,6 +7,7 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$LocalWebPort = 5173,
     [switch]$UseCameraDefaults,
+    [switch]$CommissionOnly,
     [switch]$ReplaceRevokedDevice,
     [string]$ExpectedOldCoreOrigin
 )
@@ -21,8 +22,8 @@ if ($UseCameraDefaults -and (-not $LocalDevelopment -or -not $BundlePath)) {
 if ([bool]$ExpectedOldCoreOrigin -ne [bool]$ReplaceRevokedDevice) {
     throw 'ReplaceRevokedDevice and ExpectedOldCoreOrigin must be used together.'
 }
-if ($ReplaceRevokedDevice -and ($LocalDevelopment -or $UseCameraDefaults -or -not $BundlePath)) {
-    throw 'Replacement requires an explicit school AI Edge bundle; no development or unattended mode.'
+if ($ReplaceRevokedDevice -and ($UseCameraDefaults -or -not $BundlePath)) {
+    throw 'Replacement requires an explicit AI Edge bundle; no unattended mode.'
 }
 if ($ReplaceRevokedDevice -and (Get-ChildItem Env:PRESENSI_EDGE_* -ErrorAction SilentlyContinue)) {
     throw 'Clear the PRESENSI_EDGE_* environment before replacing the device.'
@@ -62,17 +63,20 @@ if ($ReplaceRevokedDevice) {
         -not [Uri]::TryCreate($ExpectedOldCoreOrigin, [UriKind]::Absolute, [ref]$expectedUri) -or
         -not [Uri]::TryCreate([string]$bundle.core_api_url, [UriKind]::Absolute, [ref]$newUri)
     ) {
-        throw 'Replacement requires valid school Core HTTPS origins.'
+        throw 'Replacement requires valid Core origins.'
     }
     foreach ($origin in @($expectedUri, $newUri)) {
-        if ($origin.Scheme -ne 'https' -or $origin.UserInfo -or $origin.Query -or
+        $schemeValid = if ($LocalDevelopment) {
+            $origin.GetLeftPart([UriPartial]::Authority) -ceq "http://127.0.0.1:$LocalApiPort"
+        } else { $origin.Scheme -eq 'https' }
+        if (-not $schemeValid -or $origin.UserInfo -or $origin.Query -or
             $origin.Fragment -or $origin.AbsolutePath -ne '/') {
-            throw 'ExpectedOldCoreOrigin and bundle API must be HTTPS origins without credentials or paths.'
+            throw 'ExpectedOldCoreOrigin and bundle API must use approved origins without credentials or paths.'
         }
     }
     if ($expectedUri.GetLeftPart([UriPartial]::Authority) -cne
         $newUri.GetLeftPart([UriPartial]::Authority)) {
-        throw 'The replacement bundle is not for the approved school Core.'
+        throw 'The replacement bundle is not for the approved Core.'
     }
     $newId = ([Guid]$bundle.device_id).ToString()
     if ([string]$bundle.token -cnotmatch '^[A-Za-z0-9_-]{40,}$') {
@@ -98,7 +102,7 @@ if ($ReplaceRevokedDevice) {
             throw 'Unexpected device status.'
         }
     } catch {
-        throw 'New credential was not verified with the approved school Core. Old state was not archived.'
+        throw 'New credential was not verified with the approved Core. Old state was not archived.'
     } finally {
         $headers = $null
     }
@@ -208,7 +212,10 @@ if ($ReplaceRevokedDevice) {
         '--review-replacement-queue'
     )
 }
-if ($LocalDevelopment) { $helperArgs += @('--local-preview-web-port', [string]$LocalWebPort) }
+if ($LocalDevelopment) {
+    $helperArgs += @('--local-preview-web-port', [string]$LocalWebPort)
+    if ($ReplaceRevokedDevice) { $helperArgs += @('--local-replacement-kind', 'docker') }
+}
 & $venvPython @helperArgs
 if ($LASTEXITCODE -ne 0) { throw 'Could not apply the device setup bundle.' }
 if (Test-Path -LiteralPath $tokenPath) {
@@ -262,7 +269,7 @@ Write-Host 'Without calibrated thresholds, AI_EDGE can still run camera, heartbe
 & $agent --config $configPath status
 $runtimeStatus = $LASTEXITCODE
 if ($runtimeStatus -eq 0) {
-    if ($UseCameraDefaults) {
+    if ($UseCameraDefaults -or $CommissionOnly) {
         Write-Host 'Readiness check passed. Agent not started.'
         Write-Host "Run later: `"$agent`" --config `"$configPath`" run"
         return

@@ -32,6 +32,15 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
 ## 3. Mulai dari clone GitHub
 
+### Windows: mulai dengan satu klik
+
+Untuk instalasi AI Edge lokal pada satu PC, buka **Presensi.cmd** dan pilih
+Docker atau native. Setup native dapat menyiapkan PostgreSQL 16 portable
+(checksum vendor diverifikasi), migrasi, dependensi, admin dan runtime.
+Ada shortcut start, stop dan status untuk kedua mode serta autostart opsional
+setelah login Windows. Gunakan [panduan cepat operator Windows](docs/windows-operator.md).
+Launcher lokal bukan deployment production dan tidak membuka akses LAN.
+
 ### Pilih cara menjalankan AI Edge di Windows
 
 | Lokasi | Cara menjalankan |

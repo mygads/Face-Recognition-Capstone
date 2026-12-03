@@ -5,6 +5,9 @@ param(
     [ValidateSet('Install', 'Start', 'Stop', 'Status', 'Remove', 'RunTask')]
     [string]$Action,
 
+    [ValidateSet('Native', 'Docker')]
+    [string]$Mode = 'Native',
+
     [switch]$RequireCamera
 )
 
@@ -12,7 +15,8 @@ $ErrorActionPreference = 'Stop'
 $taskPath = '\'
 $repoRoot = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $scriptPath = Join-Path $repoRoot 'scripts\windows-native-edge-autostart.ps1'
-$runtimePath = Join-Path $repoRoot 'scripts\windows-native-edge.py'
+$runtimeFile = if ($Mode -eq 'Docker') { 'windows-docker-edge.py' } else { 'windows-native-edge.py' }
+$runtimePath = Join-Path $repoRoot (Join-Path 'scripts' $runtimeFile)
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 $sha = [Security.Cryptography.SHA256]::Create()
@@ -23,15 +27,18 @@ try {
     $sha.Dispose()
     $identity.Dispose()
 }
-$taskName = "Presensi-Edge-Native-$key"
-$description = "Capstone native AI Edge startup ($key). Configure with the checkout's own autostart script."
-$stateFolder = Join-Path $env:LOCALAPPDATA "PresensiEdge\NativeAutostart\$key"
+$taskName = "Presensi-Edge-$Mode-$key"
+$description = if ($Mode -eq 'Native') {
+    "Capstone native AI Edge startup ($key). Configure with the checkout's own autostart script."
+} else { "Capstone Docker AI Edge startup ($key). Configure with the checkout's own autostart script." }
+$stateFolder = Join-Path $env:LOCALAPPDATA "PresensiEdge\${Mode}Autostart\$key"
 $stdout = Join-Path $stateFolder 'stdout.log'
 $stderr = Join-Path $stateFolder 'stderr.log'
 $launcherLog = Join-Path $stateFolder 'launcher.log'
 # Windows PowerShell 5.1 is used consistently, even if management is invoked from PowerShell 7.
 $powerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 $arguments = '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Action RunTask' -f $scriptPath
+if ($Mode -eq 'Docker') { $arguments += " -Mode Docker" }
 $cameraArguments = "$arguments -RequireCamera"
 
 function Get-OwnedTask {
@@ -176,7 +183,7 @@ switch ($Action) {
                     Move-Item -LiteralPath $log -Destination "$log.previous" -Force
                 }
             }
-            Write-LaunchLog 'Memulai runtime AI Edge native.'
+            Write-LaunchLog "Memulai runtime AI Edge ($Mode)."
             $python = Get-Launcher
             $pythonArguments = @('-3', '-u', ('"{0}"' -f $runtimePath), 'start', '--owner', $taskName)
             if ($RequireCamera) { $pythonArguments += '--require-camera' }
