@@ -585,32 +585,27 @@ $ErrorActionPreference = 'Stop'
 $names = @($env:PRESENSI_COUNT_NAMES -split '\|')
 $opened = @{}
 $ident = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$icacls = Join-Path $env:SystemRoot 'System32\icacls.exe'
-& $icacls $env:PRESENSI_COUNT_DESTINATION '/inheritance:r' '/grant:r' (
-    '*' + $ident + ':(OI)(CI)F'
-) '*S-1-5-18:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { exit 12 }
-$acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
-$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-$allow = [Security.AccessControl.AccessControlType]::Allow
-# Some Python/Windows versions give new private directories an explicit
-# Administrators ACE. Remove other grants only on this empty snapshot dir.
-$extra = @($rules | Where-Object {
-    $_.AccessControlType -eq $allow -and
-    $_.IdentityReference.Value -notin @($ident, 'S-1-5-18')
-} | ForEach-Object { '*' + $_.IdentityReference.Value } | Select-Object -Unique)
-if ($extra.Count -gt 0) {
-    & $icacls $env:PRESENSI_COUNT_DESTINATION '/remove:g' @extra | Out-Null
-    if ($LASTEXITCODE -ne 0) { exit 12 }
-    $acl = Get-Acl -LiteralPath $env:PRESENSI_COUNT_DESTINATION
+# Construct the exact protected DACL on this empty disposable directory.
+# Windows Python 3.12 may inherit different ACLs from newer Python releases.
+# Replacing the DACL (rather than editing inherited and explicit ACEs via
+# icacls in multiple calls) avoids partial/ambiguous permissions.
+try {
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $section = [Security.AccessControl.AccessControlSections]::Access
+    $sddl = "D:P(A;OICI;FA;;;$ident)(A;OICI;FA;;;SY)"
+    $acl.SetSecurityDescriptorSddlForm($sddl, $section)
+    [IO.Directory]::SetAccessControl($env:PRESENSI_COUNT_DESTINATION, $acl)
+    $acl = [IO.Directory]::GetAccessControl($env:PRESENSI_COUNT_DESTINATION, $section)
     $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-}
-foreach ($rule in $rules) {
-    if (
-        $rule.AccessControlType -eq $allow -and
-        $rule.IdentityReference.Value -notin @($ident, 'S-1-5-18')
-    ) { exit 12 }
-}
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $granted = @($rules | Where-Object { $_.AccessControlType -eq $allow } |
+        ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+    $extra = @($granted | Where-Object { $_ -notin @($ident, 'S-1-5-18') })
+    if (-not $acl.AreAccessRulesProtected -or
+        $ident -notin $granted -or 'S-1-5-18' -notin $granted -or
+        $extra.Count) { exit 21 }
+} catch { exit 21 }
+$stage = 22
 try {
     foreach ($name in $names) {
         $path = Join-Path $env:PRESENSI_COUNT_SOURCE $name
@@ -625,10 +620,11 @@ try {
     $actual = @([IO.Directory]::EnumerateFiles($env:PRESENSI_COUNT_SOURCE) |
         ForEach-Object { [IO.Path]::GetFileName($_) } |
         Where-Object { $_ -cin $sqliteNames })
-    if (Compare-Object ($names | Sort-Object) ($actual | Sort-Object)) { exit 12 }
+    if (Compare-Object @($names | Sort-Object) @($actual | Sort-Object)) { exit 23 }
     [long]$size = 0
     foreach ($stream in $opened.Values) { $size += $stream.Length }
-    if ($size -gt [long]$env:PRESENSI_COUNT_SIZE_LIMIT) { exit 12 }
+    if ($size -gt [long]$env:PRESENSI_COUNT_SIZE_LIMIT) { exit 24 }
+    $stage = 25
     foreach ($name in $names) {
         $destination = Join-Path $env:PRESENSI_COUNT_DESTINATION $name
         $output = [IO.File]::Open(
@@ -637,7 +633,7 @@ try {
         )
         try { $opened[$name].CopyTo($output) } finally { $output.Dispose() }
     }
-} finally {
+} catch { exit $stage } finally {
     foreach ($stream in $opened.Values) { $stream.Dispose() }
 }
 """
@@ -678,7 +674,14 @@ def _windows_copy_queue(files: tuple[Path, ...], copy: Path) -> None:
         timeout=30,
     )
     if result.returncode != 0:
-        raise ValueError("A stable queue snapshot could not be made.")
+        reason = {
+            21: "private copy permissions",
+            22: "exclusive source access",
+            23: "source inventory changed",
+            24: "copy size limit",
+            25: "copy write",
+        }.get(result.returncode, "Windows copy process")
+        raise ValueError(f"A stable queue snapshot could not be made: {reason}.")
 
 
 def _count_queue_copy(db: Path) -> tuple[int, int]:
