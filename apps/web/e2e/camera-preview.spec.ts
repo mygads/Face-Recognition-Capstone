@@ -12,6 +12,9 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
       json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } },
     }),
   )
+  await page.route('**/api/v1/browser-capture/capabilities', (route) =>
+    route.fulfill({ json: { deployment_profile: 'AI_EDGE', enabled: false } }),
+  )
   await stubNoActiveBrowserSession(page)
   await page.route('**/api/v1/auth/login', (route) =>
     route.fulfill({

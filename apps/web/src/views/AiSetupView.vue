@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { getCaptureCapabilities } from '../api/browserCapture'
 import { shouldPausePolling } from '../utils/visibility'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { UiButton, UiInput, UiModal, UiPageHeader, UiSelect } from '../components/ui'
@@ -37,6 +38,8 @@ import { createRefreshEpoch } from '../utils/refresh'
 
 type SettingsTab = 'enrollment' | 'devices' | 'central'
 const readiness = ref<AiReadiness | null>(null)
+const webCaptureEnabled = ref<boolean | null>(null)
+const readinessStale = ref(false)
 const devices = ref<Device[]>([])
 const selectedDeviceId = ref('')
 const deviceConfiguration = ref<DeviceRuntimeConfiguration | null>(null)
@@ -251,25 +254,34 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
         : nextReadiness.deployment_profile === 'AI_WEB_CENTRAL'
           ? 'WEB_CAPTURE'
           : 'STB_GATEWAY'
-    const [nextDevices, enrollment, central] = await Promise.all([
-      listDevices({
-        limit: 100,
-        offset: 0,
-        deployment_profile: expectedDeviceProfile,
-        is_active: true,
-      }),
+    const [nextDevices, enrollment, central, capture] = await Promise.all([
+      nextReadiness.deployment_profile === 'AI_WEB_CENTRAL'
+        ? null
+        : listDevices({
+            limit: 100,
+            offset: 0,
+            deployment_profile: expectedDeviceProfile,
+            is_active: true,
+          }),
       !loadedEnrollmentSettings || forceSettings ? getEnrollmentQualityConfiguration() : null,
       nextReadiness.deployment_profile !== 'AI_EDGE' && (!loadedCentralSettings || forceSettings)
         ? getCentralRecognitionConfiguration()
         : null,
+      nextReadiness.deployment_profile === 'AI_WEB_CENTRAL'
+        ? getCaptureCapabilities().catch(() => null)
+        : null,
     ])
     if (!readinessEpoch.isCurrent(epoch)) return
     readiness.value = nextReadiness
-    devices.value = nextDevices.items.filter(
-      (device) => device.is_active && device.deployment_profile === expectedDeviceProfile,
-    )
-    if (nextReadiness.deployment_profile === 'AI_EDGE' && activeTab.value === 'central') {
-      activeTab.value = 'devices'
+    readinessStale.value = false
+    webCaptureEnabled.value =
+      capture?.deployment_profile === 'AI_WEB_CENTRAL' ? capture.enabled : null
+    devices.value =
+      nextDevices?.items.filter(
+        (device) => device.is_active && device.deployment_profile === expectedDeviceProfile,
+      ) ?? []
+    if (!settingsTabs.value.some((tab) => tab.id === activeTab.value)) {
+      activeTab.value = settingsTabs.value[0]?.id ?? 'enrollment'
     }
     if (enrollment) {
       const enrollmentSettings = enrollment.settings as UnknownSettings
@@ -302,6 +314,8 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
     }
   } catch (error) {
     if (readinessEpoch.isCurrent(epoch)) {
+      readinessStale.value = true
+      webCaptureEnabled.value = null
       errorMessage.value =
         error instanceof ApiError
           ? error.message
@@ -544,11 +558,42 @@ onBeforeUnmount(() => {
               readiness.deployment_profile === 'AI_WEB_CENTRAL' ? 'AI Web Central' : 'AI Central'
             }}
           </p>
-          <h2>{{ serviceLabel(readiness.central_ai_status) }}</h2>
+          <h2>
+            {{
+              readinessStale
+                ? 'Status terakhir (belum terverifikasi)'
+                : serviceLabel(readiness.central_ai_status)
+            }}
+          </h2>
+          <p
+            v-if="
+              readiness.deployment_profile === 'AI_WEB_CENTRAL' &&
+              (readinessStale ||
+                webCaptureEnabled !== true ||
+                readiness.central_ai_recognition_ready !== true)
+            "
+            class="st-alert"
+            role="status"
+          >
+            Presensi wajah otomatis belum siap. Gunakan presensi manual sampai status AI dan izin
+            capture siap.
+          </p>
           <dl class="ai-setup-view__checks">
             <div>
               <dt>Versi model</dt>
               <dd>{{ readiness.central_ai_model_version ?? '-' }}</dd>
+            </div>
+            <div>
+              <dt>File model tersedia</dt>
+              <dd>{{ statusLabel(readiness.central_ai_models_ready) }}</dd>
+            </div>
+            <div>
+              <dt>Inferensi siap</dt>
+              <dd>{{ statusLabel(readiness.central_ai_recognition_ready) }}</dd>
+            </div>
+            <div v-if="readiness.deployment_profile === 'AI_WEB_CENTRAL'">
+              <dt>Izin capture operator</dt>
+              <dd>{{ statusLabel(webCaptureEnabled) }}</dd>
             </div>
             <div>
               <dt>Threshold tersedia</dt>

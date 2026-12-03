@@ -62,10 +62,16 @@ async function waitForFreshFrame(video: HTMLVideoElement, previous: number, sign
   throw new Error('Kamera tidak mengirim frame baru.')
 }
 
+export function ensureCaptureEligible(signal: AbortSignal, eligible: () => boolean): void {
+  signal.throwIfAborted()
+  if (!eligible()) throw new Error('Posisi wajah berubah. Ulangi pemindaian tanpa mengirim gambar.')
+}
+
 export async function captureFrameBurst(
   video: HTMLVideoElement,
   count: number,
   signal: AbortSignal,
+  eligible: () => boolean = () => true,
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
@@ -76,7 +82,9 @@ export async function captureFrameBurst(
   try {
     for (let index = 0; index < count; index++) {
       if (index) await delay(140, signal)
+      ensureCaptureEligible(signal, eligible)
       previous = await waitForFreshFrame(video, previous, signal)
+      ensureCaptureEligible(signal, eligible)
       const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight))
       canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
       canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
@@ -89,6 +97,7 @@ export async function captureFrameBurst(
         throw new Error('Ukuran gambar kamera terlalu besar.')
       frames.push(await blob.arrayBuffer())
     }
+    ensureCaptureEligible(signal, eligible)
     return packCaptureFrames(frames)
   } finally {
     canvas.width = 0

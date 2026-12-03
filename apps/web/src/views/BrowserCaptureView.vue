@@ -15,9 +15,10 @@ import {
   type CaptureLease,
   type CaptureReceipt,
 } from '../api/browserCapture'
-import { captureFrameBurst, delay } from '../utils/browserCaptureFrames'
+import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
+const props = defineProps<{ previewOnly?: boolean }>()
 const route = useRoute()
 const auth = useAuthStore()
 const sessionId = computed(() => String(route.params.sessionId ?? ''))
@@ -28,7 +29,7 @@ const lease = shallowRef<CaptureLease | null>(null)
 const enabled = ref(false)
 const agreed = ref(false)
 const diagnosticMode = ref(false)
-const diagnosticOnly = computed(() => route.name === 'browser-camera-test')
+const diagnosticOnly = computed(() => props.previewOnly || route.name === 'browser-camera-test')
 const needsManualRetry = ref(false)
 let retryInterrupted = false
 const starting = ref(false)
@@ -43,7 +44,9 @@ const autoScan = ref(true)
 const armed = ref(true)
 const stable = ref(0)
 const absent = ref(0)
-const landmarks = useFaceLandmarks(video, enabled, { frameIntervalMs: 250 })
+// The worker already bounds its rate and keeps a single frame in flight.
+// Use the shared visual budget rather than forcing four landmark updates per second.
+const landmarks = useFaceLandmarks(video, enabled)
 let generation = 0
 let controller = new AbortController()
 let renewTimer: ReturnType<typeof setInterval> | undefined
@@ -240,8 +243,17 @@ async function scan() {
   if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
   const active = generation
   const signal = controller.signal
+  let receiptUnresolved = false
   scanning.value = true
   retryInterrupted = false
+  const requiresLocalGuidance = landmarks.state.value === 'ready'
+  const eligible = () =>
+    active === generation &&
+    enabled.value &&
+    lease.value?.id === current.id &&
+    !document.hidden &&
+    (!requiresLocalGuidance ||
+      (!retryInterrupted && landmarks.state.value === 'ready' && faceCount.value === 1))
   needsManualRetry.value = false
   armed.value = false
   error.value = ''
@@ -252,19 +264,26 @@ async function scan() {
       async () => {
         const attempt = crypto.randomUUID()
         if (!video.value) throw new Error('Kamera tidak tersedia.')
-        const bytes = await captureFrameBurst(video.value, current.frames_per_attempt ?? 5, signal)
-        signal.throwIfAborted()
+        const bytes = await captureFrameBurst(
+          video.value,
+          current.frames_per_attempt ?? 5,
+          signal,
+          eligible,
+        )
+        ensureCaptureEligible(signal, eligible)
         let result: CaptureReceipt
         try {
+          receiptUnresolved = true
           result = await sendCaptureAttempt(current.id, attempt, bytes, signal)
         } catch (err) {
           signal.throwIfAborted()
           if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
           result = await resolveReceipt(current.id, attempt, signal)
         }
-        return result.outcome === 'checking'
-          ? await resolveReceipt(current.id, attempt, signal)
-          : result
+        if (result.outcome === 'checking')
+          result = await resolveReceipt(current.id, attempt, signal)
+        receiptUnresolved = false
+        return result
       },
       signal,
       () =>
@@ -300,6 +319,8 @@ async function scan() {
   } catch (err) {
     if (active === generation) {
       error.value = message(err)
+      // Re-arm only if no unresolved submission could have committed attendance.
+      needsManualRetry.value = !receiptUnresolved
       if (err instanceof ApiError && [401, 403, 409].includes(err.status))
         await stop('Izin kamera atau sesi tidak aktif.')
     }
@@ -394,6 +415,9 @@ onBeforeUnmount(() => {
       </div>
       <RouterLink v-if="!diagnosticOnly" :to="{ name: 'session-detail', params: { sessionId } }"
         >Kembali ke sesi / presensi manual</RouterLink
+      >
+      <RouterLink v-else-if="props.previewOnly" :to="{ name: 'dashboard' }"
+        >Kembali ke dashboard</RouterLink
       >
       <RouterLink v-else :to="{ name: 'sessions' }">Kembali ke sesi</RouterLink>
     </header>

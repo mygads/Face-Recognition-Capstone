@@ -77,7 +77,7 @@ type MockDevice = {
 
 async function stubSettingsApi(
   page: Page,
-  profile: 'AI_EDGE' | 'AI_CENTRAL' = 'AI_CENTRAL',
+  profile: 'AI_EDGE' | 'AI_CENTRAL' | 'AI_WEB_CENTRAL' = 'AI_CENTRAL',
   deviceItems: MockDevice[] = [],
 ): Promise<void> {
   const recognitionSettings = {
@@ -106,6 +106,9 @@ async function stubSettingsApi(
       json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } },
     }),
   )
+  await page.route('**/api/v1/browser-capture/capabilities', (route) =>
+    route.fulfill({ json: { deployment_profile: profile, enabled: false } }),
+  )
   await page.route('**/api/v1/admin/system/ai-readiness', (route) =>
     route.fulfill({
       status: 200,
@@ -113,14 +116,14 @@ async function stubSettingsApi(
         deployment_profile: profile,
         enrollment_models_ready: true,
         enrollment_quality_revision: 0,
-        central_ai_status: profile === 'AI_CENTRAL' ? 'degraded' : 'disabled',
-        central_ai_models_ready: profile === 'AI_CENTRAL' ? true : null,
-        central_ai_model_version: profile === 'AI_CENTRAL' ? 'synthetic-model-v1' : null,
-        central_ai_thresholds_configured: profile === 'AI_CENTRAL' ? false : null,
-        central_ai_recognition_ready: profile === 'AI_CENTRAL' ? false : null,
-        central_ai_config_desired_revision: profile === 'AI_CENTRAL' ? 0 : null,
-        central_ai_config_applied_revision: profile === 'AI_CENTRAL' ? 0 : null,
-        central_ai_config_sync_status: profile === 'AI_CENTRAL' ? 'pending' : null,
+        central_ai_status: profile !== 'AI_EDGE' ? 'degraded' : 'disabled',
+        central_ai_models_ready: profile !== 'AI_EDGE' ? true : null,
+        central_ai_model_version: profile !== 'AI_EDGE' ? 'synthetic-model-v1' : null,
+        central_ai_thresholds_configured: profile !== 'AI_EDGE' ? false : null,
+        central_ai_recognition_ready: profile !== 'AI_EDGE' ? false : null,
+        central_ai_config_desired_revision: profile !== 'AI_EDGE' ? 0 : null,
+        central_ai_config_applied_revision: profile !== 'AI_EDGE' ? 0 : null,
+        central_ai_config_sync_status: profile !== 'AI_EDGE' ? 'pending' : null,
       },
     }),
   )
@@ -327,4 +330,28 @@ test('edge profile hides central settings and lists only active edge devices', a
     page.getByText('Konfigurasi perangkat diterbitkan. Perangkat menerapkannya saat tersambung.'),
   ).toBeVisible()
   await expect(page.getByText('Mode uji')).toBeVisible()
+})
+
+test('Web Central distinguishes model files from inference and capture approval', async ({
+  page,
+}) => {
+  await stubSettingsApi(page, 'AI_WEB_CENTRAL')
+  const inventoryCalls: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (
+      url.searchParams.get('deployment_profile') === 'WEB_CAPTURE' ||
+      url.pathname.includes('/admin/settings/devices/')
+    )
+      inventoryCalls.push(request.url())
+  })
+  await loginAsAdmin(page)
+  await expect(
+    page.getByText('Presensi wajah otomatis belum siap.', { exact: false }),
+  ).toBeVisible()
+  await expect(page.getByText('File model tersedia', { exact: true })).toBeVisible()
+  await expect(page.getByText('Inferensi siap', { exact: true })).toBeVisible()
+  await expect(page.getByText('Izin capture operator', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'STB gateway' })).toHaveCount(0)
+  expect(inventoryCalls).toEqual([])
 })
