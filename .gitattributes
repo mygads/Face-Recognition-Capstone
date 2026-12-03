@@ -1,0 +1,2 @@
+# POSIX deployment scripts must remain LF even on Windows.
+*.sh text eol=lf
