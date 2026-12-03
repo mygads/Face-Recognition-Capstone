@@ -1,7 +1,15 @@
 # Optional attachment to an existing Cloudflare connector network.
 # Only the web origin joins this network, never Core, AI or PostgreSQL.
 services:
+  api:
+    environment:
+      # Explicit private proxy CIDR only; never trust all forwarded headers.
+      FORWARDED_ALLOW_IPS: ${PRESENSI_TRUSTED_PROXY_CIDR:-127.0.0.1}
   web:
+    environment:
+      PRESENSI_CLOUDFLARED_PROXY_HOST: ${PRESENSI_CLOUDFLARED_PROXY_HOST:-cloudflared}
+    volumes:
+      - "./infra/deployment/nginx/00-cloudflare-realip.conf.template:/etc/nginx/templates/00-cloudflare-realip.conf.template:ro"
     networks:
       default: {}
       tunnel_origin:

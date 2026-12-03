@@ -83,6 +83,28 @@ fi
 # Run migration and role seed with only the database active. No build or
 # concurrent application containers can exceed the runtime resource budget.
 dc up --no-build -d --wait --wait-timeout 90 db
+# Trust only the actual private project network for Nginx-to-Core forwarded IP.
+# The Cloudflare network is not trusted by Core, and web rewrites X-Forwarded-For.
+python3 - "$envfile" <<'PY_PROXY'
+import ipaddress,json,os,subprocess,sys,tempfile
+from pathlib import Path
+p=Path(sys.argv[1])
+network=json.loads(subprocess.check_output(
+    ["docker","network","inspect","presensi-web-central_default"],text=True
+))[0]
+assert network["Labels"]["com.docker.compose.project"] == "presensi-web-central"
+cidrs=[ipaddress.ip_network(item["Subnet"]) for item in network["IPAM"]["Config"]]
+assert cidrs and all(c.is_private and c.version==4 and c.prefixlen>=16 for c in cidrs)
+lines=[line for line in p.read_text().splitlines()
+       if not line.startswith("PRESENSI_TRUSTED_PROXY_CIDR=")]
+lines.append("PRESENSI_TRUSTED_PROXY_CIDR="+",".join(map(str,cidrs)))
+fd,temp=tempfile.mkstemp(dir=p.parent)
+with os.fdopen(fd,"w") as f:
+    f.write("\n".join(lines)+"\n")
+os.replace(temp,p)
+print("Private project proxy subnet verified.")
+PY_PROXY
+dc config --quiet
 dc --profile ops run --rm migrate
 dc run --rm api python -m presensi_api.db.seed_roles
 dc up --no-build -d --wait --wait-timeout 120 api ai-service web
@@ -106,4 +128,4 @@ for service in ("db","ai-service"):
     assert not services[service]["HostConfig"]["PortBindings"]
 print("Verified Docker runtime caps: 4 vCPU, 6144 MiB, no extra swap.")
 PY
-echo "Guarded pilot ready. Create the first admin with the documented interactive create_user command; configure Cloudflare Access before publishing."
+echo "Guarded pilot ready. Create the first admin with the documented interactive create_user command; verify public authentication and HTTPS before publishing."

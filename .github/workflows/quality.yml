@@ -75,6 +75,9 @@ jobs:
           PRESENSI_TEST_ENROLLMENT_POSTGRES_URL: postgresql+psycopg://presensi_ci:presensi_ci@localhost:5432/presensi_ci
         run: python scripts/check.py
 
+      - name: Test hardened Nginx origin with disposable Docker services
+        run: python scripts/test-web-origin.py
+
       - name: Build deployable frontend
         run: npm run build
         working-directory: apps/web
