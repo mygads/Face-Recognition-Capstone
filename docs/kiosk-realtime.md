@@ -272,3 +272,19 @@ Frame JPEG dari agent yang berumur 3 detik atau lebih tidak dilayani sebagai gam
   `KioskSpotlight`/`KioskLiveUpdate` ke components dan memberi kedua endpoint
   stream `responses[200]` content `text/event-stream` `$ref KioskLiveUpdate`.
   `schema.d.ts` diregen via openapi-typescript dari `app.openapi()` langsung.
+
+
+## Kartu konfirmasi presensi pertama dan deteksi kembali
+
+SSE dan polling pada kiosk berpasangan memakai pemilihan sorotan yang sama.
+Kartu baru tampil untuk hasil hadir/terlambat dari Core yang masih segar
+(empat detik). Nama dan nomor siswa berasal dari snapshot roster, bukan
+master data yang mungkin telah berubah. attendance_at menampilkan waktu
+presensi awal (occurred_at, atau recorded_at jika tidak tersedia), sedangkan
+recorded_at dan observed_at digunakan untuk menentukan kesegaran sorotan.
+Deteksi kembali oleh kamera yang sama dengan event baru yang sah menunjukkan
+bahwa siswa telah melakukan presensi, tanggal/waktu awal dan status awal;
+tidak memperbarui catatan kehadiran atau menambah hitungan. Layar tidak
+memuat roster tambahan. Nama dan nomor lengkap hanya dipakai pada kartu
+kiosk yang berpasangan dan perlu kebijakan privasi sekolah. Polling cadangan
+dapat melewatkan kartu empat detik ketika jaringan terlambat.

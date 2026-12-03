@@ -29,7 +29,8 @@ vi.mock('vue-router', async (importOriginal) => {
   return {
     ...actual,
     RouterLink: { template: '<a><slot /></a>' },
-    useRoute: () => (realRouter.enabled ? actual.useRoute() : { query: mockRouteQuery.value }),
+    useRoute: () =>
+      realRouter.enabled ? actual.useRoute() : { query: { mode: 'test', ...mockRouteQuery.value } },
     useRouter: () => (realRouter.enabled ? actual.useRouter() : { replace: replaceRoute }),
   }
 })
@@ -110,7 +111,7 @@ describe('camera preview confidence companion', () => {
         wrapper.get<HTMLSelectElement>('[data-testid="preview-device-select"]').element.value,
       ).toBe('00000000-0000-4000-8000-000000000101')
       expect(replaceRoute).toHaveBeenCalledExactlyOnceWith({
-        query: { device: '00000000-0000-4000-8000-000000000101', lab: 'lab-last' },
+        query: { mode: 'test', device: '00000000-0000-4000-8000-000000000101', lab: 'lab-last' },
       })
       expect(vi.mocked(listDevices).mock.calls.map(([query]) => query)).toEqual([
         { limit: 100, offset: 0, is_active: true, deployment_profile: 'AI_EDGE' },
@@ -145,7 +146,7 @@ describe('camera preview confidence companion', () => {
         false,
       )
       expect(replaceRoute).toHaveBeenCalledExactlyOnceWith({
-        query: { device: '00000000-0000-4000-8000-000000000002', lab: 'lab-1' },
+        query: { mode: 'test', device: '00000000-0000-4000-8000-000000000002', lab: 'lab-1' },
       })
     } finally {
       wrapper.unmount()
@@ -158,7 +159,7 @@ describe('camera preview confidence companion', () => {
       history: createMemoryHistory(),
       routes: [{ path: '/preview', component: CameraPreviewView }],
     })
-    await router.push('/preview?device=00000000-0000-4000-8000-000000000001&lab=lab-1')
+    await router.push('/preview?device=00000000-0000-4000-8000-000000000001&lab=lab-1&mode=test')
     await router.isReady()
     const requests: string[] = []
     let leaseNumber = 0
@@ -192,7 +193,7 @@ describe('camera preview confidence companion', () => {
       const selection = wrapper.get('select').element as HTMLSelectElement
       expect(selection.value).toBe('00000000-0000-4000-8000-000000000001')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(true)
-      await router.push('/preview?device=00000000-0000-4000-8000-000000000002&lab=lab-1')
+      await router.push('/preview?device=00000000-0000-4000-8000-000000000002&lab=lab-1&mode=test')
       await flushPromises()
       expect(selection.value).toBe('00000000-0000-4000-8000-000000000002')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
@@ -203,11 +204,15 @@ describe('camera preview confidence companion', () => {
       await flushPromises()
       expect(selection.value).toBe('00000000-0000-4000-8000-000000000001')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(true)
-      await router.push('/preview?device=dev-unknown&lab=missing-lab')
+      await router.push('/preview?device=dev-unknown&lab=missing-lab&mode=test')
       await flushPromises()
       expect(selection.value).toBe('')
       expect(wrapper.find('[data-testid="preview-stream-img"]').exists()).toBe(false)
-      expect(router.currentRoute.value.query).toEqual({ device: 'dev-unknown', lab: 'missing-lab' })
+      expect(router.currentRoute.value.query).toEqual({
+        device: 'dev-unknown',
+        lab: 'missing-lab',
+        mode: 'test',
+      })
       expect(listDevices).toHaveBeenCalledOnce()
       expect(requests).toEqual([
         'POST 00000000-0000-4000-8000-000000000001',
@@ -1404,4 +1409,52 @@ describe('camera preview source switching', () => {
     expect(warning.text()).toContain('Frame beku')
     wrapper.unmount()
   })
+})
+
+it('shows an identity-only receipt from a fresh staff identity lease', async () => {
+  mockRouteQuery.value = { mode: 'identity' }
+  const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      expect(url).toContain('purpose=identity-preview')
+      return new Response(
+        JSON.stringify({ preview_token: 'identity-test', identity_preview: true }),
+      )
+    }
+    if (init?.method === 'DELETE') return new Response(null, { status: 204 })
+    return new Response(
+      JSON.stringify({
+        device_id: '00000000-0000-4000-8000-000000000001',
+        camera_open: true,
+        frame_fresh: true,
+        frame_age_ms: 10,
+        camera_observation: {
+          state: 'ready',
+          face_count: 1,
+          faces: [],
+          frame_width: 640,
+          frame_height: 480,
+        },
+        identity_state: 'matched',
+        identity_candidate: {
+          display_name: 'Siswa Sintetis',
+          student_number: 'SYN-123',
+          class_names: ['XI-A'],
+        },
+      }),
+    )
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const wrapper = mount(CameraPreviewView, { global: { plugins: [laborantPinia()] } })
+  try {
+    await flushPromises()
+    const result = wrapper.get('[data-testid="preview-identity-match"]')
+    expect(result.text()).toContain('Siswa Sintetis')
+    expect(result.text()).toContain('SYN-123')
+    expect(result.text()).toContain('XI-A')
+    expect(result.text()).not.toMatch(/Hadir|Terlambat/)
+  } finally {
+    wrapper.unmount()
+    vi.unstubAllGlobals()
+    mockRouteQuery.value = {}
+  }
 })

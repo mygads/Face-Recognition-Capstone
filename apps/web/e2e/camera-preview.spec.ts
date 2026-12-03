@@ -195,6 +195,7 @@ async function openSyntheticPreview(page: Page, baseURL: string | undefined) {
   await expect(page).toHaveURL(/\/app\/dashboard$/)
   await expect(page.getByTestId('camera-preview-link')).toBeVisible({ timeout: 5000 })
   await page.getByTestId('camera-preview-link').click()
+  await page.getByRole('button', { name: 'Uji kamera', exact: true }).click()
 
   return {
     accept() {

@@ -872,6 +872,8 @@ export async function rotatePublicDisplaySession(
 
 export interface KioskLiveSpotlight {
   full_name: string
+  student_number?: string | null
+  attendance_at?: string | null
   status: string
   recorded_at: string | null
   recognition_event_id: string | null

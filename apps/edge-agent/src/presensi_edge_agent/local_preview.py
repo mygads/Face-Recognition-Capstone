@@ -7,7 +7,7 @@ import math
 import secrets
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -68,6 +68,8 @@ class _CalibrationAggregate:
 
 _PREVIEW_SESSION_TTL_SECONDS = 300.0
 _CAMERA_TEST_SESSION_PATH = "/v1/session?purpose=camera-preview"
+_IDENTITY_SESSION_PATH = "/v1/session?purpose=identity-preview"
+_IDENTITY_SESSION_TTL_SECONDS = 45.0
 _PREVIEW_FRAME_MAX_AGE_SECONDS = 3.0
 _PREVIEW_FRAME_SEQUENCE_HEADER = "X-Presensi-Frame-Sequence"
 
@@ -76,7 +78,11 @@ class LocalCameraPreview:
     """Loopback-only, operator-authorized view of the agent's existing camera feed."""
 
     def __init__(
-        self, config: EdgeConfig, settings: PreviewSettings | None = None
+        self,
+        config: EdgeConfig,
+        settings: PreviewSettings | None = None,
+        *,
+        identity_authorizer: Callable[[str], bool] | None = None,
     ) -> None:
         self.config = config
         self.settings = settings or config.preview
@@ -119,6 +125,12 @@ class LocalCameraPreview:
         self._attendance_result_at: float | None = None
         self._sessions: dict[str, float] = {}
         self._camera_test_tokens: set[str] = set()
+        self._identity_authorizer = identity_authorizer
+        # Credentials live only in RAM for the non-renewable operator lease.
+        self._identity_sessions: dict[str, tuple[float, str]] = {}
+        self._identity_candidate: dict[str, object] | None = None
+        self._identity_state = "waiting"
+        self._identity_candidate_at = 0.0
         self._attendance_epoch = 0
         self._last_kiosk_hint_at = 0.0
         self._last_kiosk_stream_at = 0.0
@@ -151,6 +163,8 @@ class LocalCameraPreview:
 
     def _clear_test_feedback_locked(self) -> None:
         self._status["diagnostic_candidate"] = None
+        self._identity_candidate = None
+        self._identity_state = "paused_for_test"
         self._status["display_name"] = None
         self._status["attendance_result"] = None
         self._attendance_result_at = None
@@ -175,9 +189,89 @@ class LocalCameraPreview:
                     self._clear_test_feedback_locked()
                     self.fail_calibration_sample("camera_interrupted")
 
+    def _open_identity_session(self, token: str, operator_token: str) -> None:
+        with self._lock:
+            expires = time.monotonic() + _IDENTITY_SESSION_TTL_SECONDS
+            self._sessions[token] = expires
+            self._identity_sessions[token] = (expires, operator_token)
+            self._identity_candidate = None
+            self._identity_state = "waiting"
+
+    def _prune_identity_locked(self) -> None:
+        now = time.monotonic()
+        self._identity_sessions = {
+            token: value
+            for token, value in self._identity_sessions.items()
+            if value[0] > now and self._sessions.get(token, 0) > now
+        }
+        if not self._identity_sessions:
+            self._identity_candidate = None
+            self._identity_state = "waiting"
+
+    def identity_operator(self) -> tuple[str, str] | None:
+        with self._lock:
+            self._prune_identity_locked()
+            if self._update_attendance_gate_locked()[1] or not self._identity_sessions:
+                return None
+            token = next(reversed(self._identity_sessions))
+            return token, self._identity_sessions[token][1]
+
+    def is_identity_viewer(self, token: str) -> bool:
+        with self._lock:
+            self._prune_identity_locked()
+            return token in self._identity_sessions
+
+    def update_identity_candidate(
+        self,
+        state: str,
+        *,
+        display_name: str | None = None,
+        student_number: str | None = None,
+        class_names: tuple[str, ...] = (),
+    ) -> None:
+        with self._lock:
+            self._prune_identity_locked()
+            if not self._identity_sessions or self._update_attendance_gate_locked()[1]:
+                self._identity_candidate = None
+                return
+            self._identity_state = state
+            self._identity_candidate = (
+                {
+                    "display_name": display_name,
+                    "student_number": student_number,
+                    "class_names": list(class_names),
+                }
+                if state == "matched" and display_name and student_number
+                else None
+            )
+            self._identity_candidate_at = time.monotonic()
+
+    def identity_status(self, token: str) -> dict[str, object]:
+        with self._lock:
+            payload = self.status()
+            payload.pop("calibration", None)
+            payload["display_name"] = None
+            payload["diagnostic_candidate"] = None
+            payload["attendance_result"] = None
+            paused = payload["attendance_suppressed"] is True
+            fresh = (
+                self.is_identity_viewer(token)
+                and payload.get("frame_fresh") is True
+                and payload.get("camera_open") is True
+                and time.monotonic() - self._identity_candidate_at < 2.0
+                and not paused
+            )
+            payload["identity_candidate"] = self._identity_candidate if fresh else None
+            payload["identity_state"] = (
+                "paused_for_test" if paused else self._identity_state
+            )
+            return payload
+
     def _close_session(self, token: str) -> None:
         with self._lock:
             self._sessions.pop(token, None)
+            self._identity_sessions.pop(token, None)
+            self._prune_identity_locked()
             self._update_attendance_gate_locked()
 
     def _renew_session(self, token: str) -> bool:
@@ -187,11 +281,14 @@ class LocalCameraPreview:
             self._sessions = {
                 key: expiry for key, expiry in self._sessions.items() if expiry > now
             }
+            self._prune_identity_locked()
             if not token or token not in self._sessions:
                 self._update_attendance_gate_locked(now=now)
                 return False
-            # Use one timestamp for token validity and its purpose state.
-            self._sessions[token] = now + _PREVIEW_SESSION_TTL_SECONDS
+            # Identity sessions have a hard deadline; only a new Core
+            # authorization can extend it. Other preview modes retain renewal.
+            if token not in self._identity_sessions:
+                self._sessions[token] = now + _PREVIEW_SESSION_TTL_SECONDS
             self._update_attendance_gate_locked(now=now)
             return True
 
@@ -241,6 +338,13 @@ class LocalCameraPreview:
                 if expiry > now
             }
             return bool(self._sessions)
+
+    def has_diagnostic_viewer(self) -> bool:
+        """Legacy calibration viewers are not identity-preview leases."""
+        with self._lock:
+            self.has_active_viewer()
+            self._prune_identity_locked()
+            return any(token not in self._identity_sessions for token in self._sessions)
 
     def note_kiosk_hint_hit(self) -> None:
         """Record a kiosk-hint poll so face diagnostics keep warming."""
@@ -929,12 +1033,24 @@ class LocalCameraPreview:
                 if origin is None:
                     return
                 camera_test = self.path == _CAMERA_TEST_SESSION_PATH
-                if self.path != "/v1/session" and not camera_test:
+                identity_preview = self.path == _IDENTITY_SESSION_PATH
+                if (
+                    self.path != "/v1/session"
+                    and not camera_test
+                    and not identity_preview
+                ):
                     if self.path != "/v1/calibration-sample":
                         self._send_json(404, {"error": "not_found"}, origin)
                         return
                     if not self._authorized():
                         self._send_json(401, {"error": "unauthorized"}, origin)
+                        return
+                    if preview.is_identity_viewer(
+                        self.headers.get("X-Presensi-Preview-Token", "")
+                    ):
+                        self._send_json(
+                            403, {"error": "identity_preview_read_only"}, origin
+                        )
                         return
                     payload = self._read_json_body()
                     if isinstance(payload, int):
@@ -998,7 +1114,7 @@ class LocalCameraPreview:
                 ):
                     self._send_json(403, {"error": "operator_not_authorized"}, origin)
                     return
-                if camera_test:
+                if camera_test or identity_preview:
                     device_headers = self.headers.get_all(
                         "X-Presensi-Preview-Device-ID"
                     )
@@ -1021,14 +1137,29 @@ class LocalCameraPreview:
                             409, {"error": "preview_device_mismatch"}, origin
                         )
                         return
+                if identity_preview:
+                    authorize = preview._identity_authorizer
+                    if authorize is None or not authorize(operator_token):
+                        self._send_json(
+                            403, {"error": "identity_preview_not_authorized"}, origin
+                        )
+                        return
                 preview_token = secrets.token_urlsafe(32)
-                preview._open_session(preview_token, camera_test=camera_test)
+                if identity_preview:
+                    preview._open_identity_session(preview_token, operator_token)
+                else:
+                    preview._open_session(preview_token, camera_test=camera_test)
                 self._send_json(
                     201,
                     {
                         "preview_token": preview_token,
-                        "expires_in_seconds": int(_PREVIEW_SESSION_TTL_SECONDS),
+                        "expires_in_seconds": int(
+                            _IDENTITY_SESSION_TTL_SECONDS
+                            if identity_preview
+                            else _PREVIEW_SESSION_TTL_SECONDS
+                        ),
                         **({"attendance_suppressed": True} if camera_test else {}),
+                        **({"identity_preview": True} if identity_preview else {}),
                     },
                     origin,
                 )
@@ -1047,6 +1178,13 @@ class LocalCameraPreview:
                     return
                 if self.path != "/v1/calibration":
                     self._send_json(404, {"error": "not_found"}, origin)
+                    return
+                if preview.is_identity_viewer(
+                    self.headers.get("X-Presensi-Preview-Token", "")
+                ):
+                    self._send_json(
+                        403, {"error": "identity_preview_read_only"}, origin
+                    )
                     return
                 if not preview.reset_calibration():
                     self._send_json(409, {"error": "sample_in_progress"}, origin)
@@ -1076,7 +1214,14 @@ class LocalCameraPreview:
                     # Authenticate the token and snapshot its suppression
                     # state atomically; don't hold the lock over socket I/O.
                     with preview._lock:
-                        payload = preview.status() if self._authorized() else None
+                        payload = None
+                        if self._authorized():
+                            supplied = self.headers.get("X-Presensi-Preview-Token", "")
+                            payload = (
+                                preview.identity_status(supplied)
+                                if preview.is_identity_viewer(supplied)
+                                else preview.status()
+                            )
                     if payload is None:
                         self._send_json(401, {"error": "unauthorized"}, origin)
                     else:
@@ -1188,6 +1333,7 @@ class LocalCameraPreview:
             }
             self._frame_condition.notify_all()
             self._status["diagnostic_candidate"] = None
+            self._identity_candidate = None
 
     def update_status(self, **values: object) -> None:
         with self._lock:

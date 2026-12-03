@@ -968,6 +968,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/devices/{device_id}/identity-preview-gallery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch a short-lived operator-authorized identity preview gallery
+         * @description Both the registered camera and an authorized operator must be present.
+         *
+         *     Unlike the legacy scheduled diagnostic gallery, this separate memory-only
+         *     gallery is independent of attendance and has no session identifier.
+         *     Never expose it to a public kiosk or an unpaired browser.
+         */
+        get: operations["get_identity_preview_gallery_api_v1_devices__device_id__identity_preview_gallery_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/devices/{device_id}/device-heartbeat": {
         parameters: {
             query?: never;
@@ -3092,6 +3116,52 @@ export interface components {
              */
             light: boolean;
         };
+        /**
+         * KioskDisplaySnapshot
+         * @description Paired kiosk polling may include a recent confirmed repeat scan.
+         */
+        KioskDisplaySnapshot: {
+            /**
+             * Laboratory Id
+             * Format: uuid
+             */
+            laboratory_id: string;
+            /** Laboratory Name */
+            laboratory_name: string;
+            /** Session Id */
+            session_id?: string | null;
+            /** Subject */
+            subject?: string | null;
+            /** Class Name */
+            class_name?: string | null;
+            /** Status */
+            status?: string | null;
+            /** Opened At */
+            opened_at?: string | null;
+            /**
+             * Present Count
+             * @default 0
+             */
+            present_count: number;
+            /**
+             * Late Count
+             * @default 0
+             */
+            late_count: number;
+            /**
+             * Total Roster
+             * @default 0
+             */
+            total_roster: number;
+            /**
+             * Students
+             * @default []
+             */
+            students: components["schemas"]["PublicDisplayStudent"][];
+            spotlight?: components["schemas"]["KioskSpotlight"] | null;
+            /** Server Time */
+            server_time: string;
+        };
         /** KioskPinResponse */
         KioskPinResponse: {
             /**
@@ -3141,6 +3211,30 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+        };
+        /** KioskSpotlight */
+        KioskSpotlight: {
+            /** Full Name */
+            full_name: string;
+            /** Student Number */
+            student_number?: string | null;
+            /** Attendance At */
+            attendance_at?: string | null;
+            /** Status */
+            status: string;
+            /** Recorded At */
+            recorded_at?: string | null;
+            /** Recognition Event Id */
+            recognition_event_id?: string | null;
+            /** Source */
+            source?: string | null;
+            /**
+             * Already Recorded
+             * @default false
+             */
+            already_recorded: boolean;
+            /** Observed At */
+            observed_at?: string | null;
         };
         /** KioskUpdateRequest */
         KioskUpdateRequest: {
@@ -4284,81 +4378,6 @@ export interface components {
              * @default false
              */
             password_change_required: boolean;
-        };
-        /**
-         * KioskDisplaySnapshot
-         * @description Paired kiosk polling may include a recent confirmed repeat scan.
-         */
-        KioskDisplaySnapshot: {
-            /**
-             * Laboratory Id
-             * Format: uuid
-             */
-            laboratory_id: string;
-            /** Laboratory Name */
-            laboratory_name: string;
-            /** Session Id */
-            session_id?: string | null;
-            /** Subject */
-            subject?: string | null;
-            /** Class Name */
-            class_name?: string | null;
-            /** Status */
-            status?: string | null;
-            /** Opened At */
-            opened_at?: string | null;
-            /**
-             * Present Count
-             * @default 0
-             */
-            present_count: number;
-            /**
-             * Late Count
-             * @default 0
-             */
-            late_count: number;
-            /**
-             * Total Roster
-             * @default 0
-             */
-            total_roster: number;
-            /**
-             * Students
-             * @default []
-             */
-            students: components["schemas"]["PublicDisplayStudent"][];
-            spotlight?: components["schemas"]["KioskSpotlight"] | null;
-            /** Server Time */
-            server_time: string;
-        };
-        /** KioskSpotlight */
-        KioskSpotlight: {
-            /** Full Name */
-            full_name: string;
-            /** Status */
-            status: string;
-            /**
-             * Recorded At
-             * @default null
-             */
-            recorded_at: string | null;
-            /**
-             * Recognition Event Id
-             * @default null
-             */
-            recognition_event_id: string | null;
-            /**
-             * Source
-             * @default null
-             */
-            source: string | null;
-            /**
-             * Already Recorded
-             * @default false
-             */
-            already_recorded: boolean;
-            /** Observed At */
-            observed_at?: string | null;
         };
         /**
          * KioskLiveUpdate
@@ -14475,6 +14494,152 @@ export interface operations {
                 model_version: string;
             };
             header?: {
+                "X-Device-ID"?: string | null;
+            };
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewGalleryResponse"];
+                };
+            };
+            /** @description The request could not be processed. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Authentication is required. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description You are not allowed to perform this action. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The requested resource was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This method is not allowed for the resource. */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The request conflicts with the current resource state. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The uploaded file exceeds the allowed size. */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The file extension or media type is not supported. */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request validation failed. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many requests. */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description An unexpected server error occurred. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description This API operation is not implemented yet. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description The service is temporarily unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get_identity_preview_gallery_api_v1_devices__device_id__identity_preview_gallery_get: {
+        parameters: {
+            query: {
+                model_name: string;
+                model_version: string;
+                access_only?: boolean;
+            };
+            header?: {
+                "X-Presensi-Operator-Token"?: string | null;
                 "X-Device-ID"?: string | null;
             };
             path: {

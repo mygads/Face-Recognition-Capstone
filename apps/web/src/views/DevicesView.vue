@@ -191,6 +191,7 @@ const edgeCameraReady = computed(() => {
 const edgePreviewRoute = computed(() => ({
   path: '/app/camera-preview',
   query: {
+    mode: 'test',
     lab: edgeSetupDevice.value?.laboratory_id,
     device: edgeSetupDevice.value?.device_id,
   },

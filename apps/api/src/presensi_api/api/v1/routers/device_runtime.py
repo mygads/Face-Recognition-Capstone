@@ -6,19 +6,26 @@ from typing import Annotated, Literal, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, Query, Response, status
+from fastapi import APIRouter, Depends, Header, Query, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
-from presensi_api.api.security.dependencies import require_permissions
+from presensi_api.api.security.config import AuthSettings
+from presensi_api.api.security.dependencies import (
+    get_access_token_claims,
+    get_auth_settings,
+    get_current_user,
+    require_permissions,
+)
 from presensi_api.api.security.device_credentials import (
     AuthenticatedDevice,
     require_path_device,
     rotate_device_credential,
 )
 from presensi_api.api.security.request_rate_limit import DeviceActor
-from presensi_api.api.security.roles import AuthenticatedUser, Permission
+from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
+from presensi_api.api.security.scope import laborant_lab_ids
 from presensi_api.api.v1.schemas.attendance import (
     RecognitionEventDecisionResponse,
     RecognitionEventRequest,
@@ -617,6 +624,91 @@ def get_preview_gallery(
         device_id=device.id,
         generated_at=generated_at,
         expires_at=generated_at + timedelta(seconds=_gallery_max_age_seconds()),
+        model_name=model_name,
+        model_version=model_version,
+        roster=roster,
+    )
+
+
+@router.get(
+    "/devices/{device_id}/identity-preview-gallery",
+    response_model=PreviewGalleryResponse,
+    responses=OPENAPI_ERROR_RESPONSES,
+    summary="Fetch a short-lived operator-authorized identity preview gallery",
+)
+def get_identity_preview_gallery(
+    device_id: UUID,
+    principal: DeviceActor,
+    session: DbSession,
+    response: Response,
+    settings: Annotated[AuthSettings, Depends(get_auth_settings)],
+    model_name: Annotated[str, Query(min_length=1, max_length=120)],
+    model_version: Annotated[str, Query(min_length=1, max_length=80)],
+    operator_token: Annotated[
+        str | None, Header(alias="X-Presensi-Operator-Token", max_length=8192)
+    ] = None,
+    access_only: bool = False,
+) -> PreviewGalleryResponse:
+    """Both the registered camera and an authorized operator must be present.
+
+    Unlike the legacy scheduled diagnostic gallery, this separate memory-only
+    gallery is independent of attendance and has no session identifier.
+    Never expose it to a public kiosk or an unpaired browser.
+    """
+    device = _device_for_path(principal, device_id)
+    if not operator_token:
+        raise ApiProblem(401, "preview_operator_required", "Login operator diperlukan.")
+    claims = get_access_token_claims(operator_token, settings)
+    operator = get_current_user(claims, session)
+    if Permission.DEVICE_OPERATE not in operator.permissions or (
+        RoleCode.ADMIN not in operator.roles
+        and (
+            RoleCode.LABORANT not in operator.roles
+            or device.laboratory_id not in laborant_lab_ids(session, operator.id)
+        )
+    ):
+        raise ApiProblem(
+            403,
+            "preview_operator_forbidden",
+            "Operator tidak berwenang pada kamera ini.",
+        )
+    if device.deployment_profile != "AI_EDGE" or not device.camera_enabled:
+        raise ApiProblem(
+            409, "identity_preview_unavailable", "Kamera AI Edge tidak siap."
+        )
+    response.headers["Cache-Control"] = "no-store"
+    roster: list[SessionRosterStudentResponse] = []
+    if not access_only:
+        rows = session.execute(
+            select(
+                Student.id,
+                Student.student_number,
+                Student.full_name,
+                SchoolClass.name,
+                FaceTemplate,
+            )
+            .join(ClassStudent, ClassStudent.student_id == Student.id)
+            .join(SchoolClass, SchoolClass.id == ClassStudent.class_id)
+            .join(
+                FaceTemplate,
+                (FaceTemplate.student_id == Student.id)
+                & (FaceTemplate.revoked_at.is_(None))
+                & (FaceTemplate.model_name == model_name)
+                & (FaceTemplate.model_version == model_version),
+            )
+            .where(Student.is_active.is_(True), SchoolClass.is_active.is_(True))
+            .order_by(Student.student_number, Student.id, SchoolClass.name)
+        ).all()
+        if rows:
+            roster, _ = _template_roster(
+                list(rows), model_name=model_name, model_version=model_version
+            )
+            roster = [student for student in roster if student.templates]
+    generated = datetime.now(UTC)
+    return PreviewGalleryResponse(
+        device_id=device.id,
+        generated_at=generated,
+        expires_at=generated + timedelta(seconds=30),
         model_name=model_name,
         model_version=model_version,
         roster=roster,
