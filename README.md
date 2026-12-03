@@ -3,12 +3,19 @@
 ## 1. Apa ini
 
 Sistem presensi praktikum SMA: guru membuka sesi, kamera lab mengenali siswa
-walk-through, Core API memutuskan presensi final. Dua profile deployment
+walk-through, Core API memutuskan presensi final. Tiga profil deployment eksklusif
 memakai **satu recognition-core yang sama**:
 
 - **AI_EDGE** (default): recognition berjalan di PC tiap laboratorium.
 - **AI_CENTRAL**: STB di lab menjadi camera gateway, recognition berjalan di
   server AI pusat.
+- **AI_WEB_CENTRAL**: guru/laboran memakai kamera browser HP/laptop;
+  Core memvalidasi sesi dan AI Service melakukan inferensi di server.
+  Tidak perlu agent kamera. Lihat [panduan AI Web Central](docs/ai-web-central.md).
+
+Satu instalasi hanya boleh menjalankan satu profil. Model terpasang dan service
+healthy tidak berarti siap menerima presensi biometrik; gunakan presensi manual
+sampai kalibrasi, izin dan UAT lapangan terpenuhi.
 
 Aturan inti: `recognition_events` (hasil pengenalan, selalu disimpan sebagai
 audit) **bukan** `attendance_records` (hanya lahir setelah validasi sesi aktif,
@@ -20,8 +27,10 @@ manual guru.
 ## 2. Arsitektur
 
 ```text
-kamera lab -> edge-agent / STB gateway -> Core API + PostgreSQL -> dashboard guru
-                     AI_EDGE: inference di PC lab | AI_CENTRAL: inference di server pusat
+AI_EDGE: kamera lab -> agent + AI lokal -> Core API + PostgreSQL
+AI_CENTRAL: kamera STB -> gateway -> AI server -> Core API + PostgreSQL
+AI_WEB_CENTRAL: kamera browser -> Core API -> AI server privat
+Ketiga profil: Core API -> dashboard guru / laboran / admin
 ```
 
 Detail lengkap (profile, batas domain, preview pra-sesi, peta repo, alur
@@ -32,7 +41,7 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
 ## 3. Mulai dari clone GitHub
 
-### Windows: mulai dengan satu klik (direkomendasikan)
+### Windows: mulai dengan satu klik (AI Edge terkelola)
 
 Untuk satu PC Windows yang menjalankan web, Core API, database, dan kamera uji,
 gunakan **Presensi.cmd**. Ini adalah launcher lokal/loopback, bukan deployment
@@ -74,6 +83,16 @@ dan pemecahan masalah. Jangan mencampur launcher lama dan launcher terkelola
 pada checkout/port yang sama atau menghapus volume untuk mengganti mode.
 Peralihan mode menggunakan checkout berbeda; migrasi data memerlukan
 backup/restore tersendiri.
+
+### Pilih profil dan lokasi deployment
+
+| Profil | Cara instalasi yang tersedia |
+| --- | --- |
+| AI Edge | Presensi.cmd: Docker atau native, setup/start/stop/status/autostart terkelola |
+| AI Central | Docker; jalankan py -3 scripts/start-local.py --profile central untuk development, ikuti runbook produksi untuk server + STB |
+| AI Web Central | Docker; klik Mulai-Presensi-Web-Central.cmd atau jalankan py -3 scripts/start-local.py --profile web-central untuk development; lihat panduan produksi terisolasi |
+
+Native terkelola dan autostart Windows untuk dua profil central belum disatukan dalam wizard; jangan menjalankan launcher Edge untuk profil central.
 
 ### Pilih lokasi deployment AI Edge
 

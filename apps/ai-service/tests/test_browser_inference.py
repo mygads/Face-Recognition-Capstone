@@ -164,6 +164,15 @@ def test_private_route_binary_decode_consensus_cache_and_isolation(
             path, content=pack_internal(metadata, frames), headers=headers
         )
         assert response.status_code == 409
+        metrics_path = "/internal/web-capture/metrics"
+        assert client.get(metrics_path).status_code == 401
+        stats = client.get(metrics_path, headers=headers)
+        assert stats.status_code == 200
+        report = stats.json()
+        assert report["counts"] == {"processed": 2, "busy": 0, "error": 1}
+        assert report["stages"]["total"]["samples"] == 3
+        assert report["stages"]["inference"]["samples"] == 2
+        assert str(FIRST) not in stats.text
 
 
 @pytest.mark.parametrize("two_faces,spoof", [(True, False), (False, True)])
@@ -192,3 +201,4 @@ def test_busy_worker_rejects_before_decode(tmp_path: Path) -> None:
     assert error.value.status_code == 422
     metadata, frames = _input()
     assert pool.infer(pack_internal(metadata, frames))["accepted"] is True
+    assert pool.metrics.snapshot()["counts"] == {"processed": 1, "busy": 1, "error": 1}

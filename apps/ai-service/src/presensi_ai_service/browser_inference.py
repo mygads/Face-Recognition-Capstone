@@ -6,12 +6,13 @@ authority over candidate IDs or attendance. Admission precedes decode.
 
 from __future__ import annotations
 
+import math
 import os
 import queue
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -59,6 +60,42 @@ class PreparedGallery:
     expires: float
 
 
+class BrowserStageMetrics:
+    """Bounded, aggregate timing samples; never retain frames or identities."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._counts = {"processed": 0, "busy": 0, "error": 0}
+        self._samples: dict[str, deque[float]] = {
+            stage: deque(maxlen=256)
+            for stage in ("unpack", "gallery", "decode", "inference", "total")
+        }
+
+    def record(self, outcome: str, timings: dict[str, float]) -> None:
+        with self._lock:
+            self._counts[outcome] += 1
+            for stage, duration in timings.items():
+                self._samples[stage].append(max(0.0, duration * 1000))
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            counts = dict(self._counts)
+            samples = {key: sorted(values) for key, values in self._samples.items()}
+        return {
+            "counts": counts,
+            "window": 256,
+            "stages": {
+                key: {
+                    "samples": len(values),
+                    "p50_ms": round(values[math.ceil(len(values) * 0.5) - 1], 2),
+                    "p95_ms": round(values[math.ceil(len(values) * 0.95) - 1], 2),
+                }
+                for key, values in samples.items()
+                if values
+            },
+        }
+
+
 class BrowserPool:
     def __init__(self, settings: AISettings, workers: list[RecognitionRunner]) -> None:
         if not workers:
@@ -70,6 +107,7 @@ class BrowserPool:
         self._cache: OrderedDict[tuple[UUID, str], PreparedGallery] = OrderedDict()
         self._lock = threading.Lock()
         self._size = len(workers)
+        self.metrics = BrowserStageMetrics()
 
     def prune(self) -> None:
         now = time.monotonic()
@@ -118,10 +156,13 @@ class BrowserPool:
         try:
             runner = self._available.get_nowait()
         except queue.Empty as exc:
+            self.metrics.record("busy", {})
             raise HTTPException(
                 503, "inference_busy", headers={"Retry-After": "1"}
             ) from exc
         started = time.monotonic()
+        timings: dict[str, float] = {}
+        outcome = "error"
         track_id: str | None = None
         old_matcher = runner.pipeline.matcher
         try:
@@ -132,7 +173,11 @@ class BrowserPool:
                     raise HTTPException(409, "model_version_mismatch")
                 if len(frames) > self.settings.max_frames_per_burst:
                     raise ValueError("Too many frames.")
+                timings["unpack"] = time.monotonic() - started
+                phase = time.monotonic()
                 gallery = self._gallery(data)
+                timings["gallery"] = time.monotonic() - phase
+                phase = time.monotonic()
                 decoded = tuple(
                     decode_image_bytes(
                         raw,
@@ -144,6 +189,7 @@ class BrowserPool:
                     )
                     for raw in frames
                 )
+                timings["decode"] = time.monotonic() - phase
             except (ValueError, ImageDecodeError) as exc:
                 raise HTTPException(422, "invalid_burst") from exc
             runner.pipeline.matcher = gallery.matcher
@@ -152,6 +198,7 @@ class BrowserPool:
             track_id = f"{data.station_id}:{data.session_id}:{data.attempt_id}"
             captured = datetime.now(UTC)
             decision = None
+            phase = time.monotonic()
             for index, image in enumerate(decoded):
                 if (
                     time.monotonic() - started
@@ -167,6 +214,7 @@ class BrowserPool:
                 )
             if time.monotonic() - started >= self.settings.inference_timeout_seconds:
                 raise HTTPException(504, "inference_timeout")
+            timings["inference"] = time.monotonic() - phase
             assert decision is not None
             result = decision.decision
             accepted = (
@@ -177,6 +225,7 @@ class BrowserPool:
                 and self.settings.liveness_required
                 and self.settings.liveness_enabled
             )
+            outcome = "processed"
             return {
                 "attempt_id": str(data.attempt_id),
                 "revision": data.revision,
@@ -196,6 +245,8 @@ class BrowserPool:
                 runner.pipeline.target_tracker.clear(track_id)
             runner.pipeline.matcher = old_matcher
             self._available.put_nowait(runner)
+            timings["total"] = time.monotonic() - started
+            self.metrics.record(outcome, timings)
 
 
 def browser_secret() -> str:
@@ -255,3 +306,19 @@ def browser_burst(
     ):
         raise HTTPException(409, "configuration_changed")
     return result
+
+
+@router.get("/internal/web-capture/metrics")
+def browser_metrics(
+    request: Request, authorization: Annotated[str | None, Header()] = None
+) -> dict[str, Any]:
+    if not request.app.state.web_profile:
+        raise HTTPException(404, "profile_inactive")
+    if authorization is None or not secrets.compare_digest(
+        authorization, "Bearer " + browser_secret()
+    ):
+        raise HTTPException(401, "invalid_service_credentials")
+    pool: BrowserPool | None = request.app.state.browser_pool
+    if pool is None:
+        raise HTTPException(503, "model_not_ready")
+    return pool.metrics.snapshot()
