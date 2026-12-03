@@ -205,3 +205,14 @@ def test_adapter_rejects_invalid_probability_output(
 
     with pytest.raises(ValueError, match="invalid class probabilities"):
         model.evaluate(FakeArray((112, 112, 3)))
+
+
+def test_runtime_threads_can_be_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PRESENSI_ORT_INTRA_OP_THREADS", "1")
+    options = liveness_module._default_session_options(FakeOnnxRuntime())
+    assert options is not None
+    assert options.intra_op_num_threads == 1
+    assert options.inter_op_num_threads == 1
+    monkeypatch.setenv("PRESENSI_ORT_INTRA_OP_THREADS", "0")
+    with pytest.raises(ValueError):
+        liveness_module._default_session_options(FakeOnnxRuntime())

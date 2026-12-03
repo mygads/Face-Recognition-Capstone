@@ -70,6 +70,10 @@ router = APIRouter(tags=["device-runtime"])
 DbSession = Annotated[Session, Depends(get_db_session)]
 
 
+def _preview_now() -> datetime:
+    return datetime.now(UTC)
+
+
 def _session_end(schedule: PracticumSchedule, opened_at: datetime) -> datetime:
     try:
         return scheduled_end_at(schedule, opened_at)
@@ -542,7 +546,7 @@ def get_preview_gallery(
         raise ApiProblem(
             409, "device_camera_disabled", "Kamera perangkat sedang dijeda admin."
         )
-    now = datetime.now(UTC)
+    now = _preview_now()
     if _active_device_sessions(session, device, now=now):
         raise ApiProblem(
             409,
@@ -619,7 +623,7 @@ def get_preview_gallery(
             "preview_gallery_empty",
             "Belum ada template aktif untuk kelas terjadwal di laboratorium ini.",
         )
-    generated_at = datetime.now(UTC)
+    generated_at = _preview_now()
     return PreviewGalleryResponse(
         device_id=device.id,
         generated_at=generated_at,

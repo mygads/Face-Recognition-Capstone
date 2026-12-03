@@ -9,7 +9,7 @@ from collections.abc import Generator
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from time import sleep as _sleep
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -425,14 +425,7 @@ def test_preview_gallery_is_lab_and_schedule_scoped_without_an_active_session(
 
     fixed_now = datetime(2026, 10, 5, 2, 5, tzinfo=UTC)  # Monday 09:05 Jakarta.
 
-    class FrozenDateTime(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> FrozenDateTime:
-            if tz is None:
-                return cast(FrozenDateTime, fixed_now.replace(tzinfo=None))
-            return cast(FrozenDateTime, fixed_now.astimezone(tz))
-
-    monkeypatch.setattr(device_runtime, "datetime", FrozenDateTime)
+    monkeypatch.setattr(device_runtime, "_preview_now", lambda: fixed_now)
     factory, _time_data = runtime_database
     with factory.begin() as session:
         schedule = session.scalars(select(PracticumSchedule)).one()

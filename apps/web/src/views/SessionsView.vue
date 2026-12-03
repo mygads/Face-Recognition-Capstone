@@ -979,6 +979,12 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       description="Buka sesi, pantau kehadiran, dan tinjau sesi yang sudah selesai."
     >
       <template #actions>
+        <RouterLink
+          v-if="canOperateSessions"
+          :to="{ name: 'browser-camera-test' }"
+          class="st-btn st-btn--secondary"
+          >Uji kamera browser (lokal)</RouterLink
+        >
         <UiButton variant="secondary" :disabled="isLoading" @click="reload">Muat ulang</UiButton>
       </template>
     </UiPageHeader>
@@ -1379,6 +1385,16 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       >
         <template #actions>
           <div class="sessions-view__detail-actions">
+            <RouterLink
+              v-if="
+                selected.browser_capture_available &&
+                canOperateSessions &&
+                ['active', 'manual_override'].includes(selected.status)
+              "
+              :to="{ name: 'browser-capture', params: { sessionId: selected.id } }"
+              class="st-btn st-btn--primary"
+              >Presensi kamera browser</RouterLink
+            >
             <span
               class="sessions-view__live-status"
               :data-state="detailLiveState"

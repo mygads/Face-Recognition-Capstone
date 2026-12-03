@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import secrets
 import time
 from collections import defaultdict, deque
@@ -23,6 +24,13 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from presensi_ai_service.browser_inference import (
+    browser_secret,
+    build_browser_pool,
+)
+from presensi_ai_service.browser_inference import (
+    router as browser_router,
+)
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.configuration_sync import (
     ConfigurationSyncError,
@@ -409,6 +417,12 @@ def create_app(
     configuration_client: CoreApiConfigurationClient | None = None,
 ) -> FastAPI:
     configured = settings or AISettings.from_env()
+    web_profile = (
+        os.getenv("PRESENSI_LOCAL_AI_PROFILE", "central").strip().lower()
+        == "web-central"
+    )
+    if web_profile:
+        browser_secret()
     psutil.cpu_percent(interval=None)
 
     sync_client = configuration_client
@@ -472,11 +486,17 @@ def create_app(
                             next_settings = replace(
                                 app.state.settings, **settings_patch
                             )
-                            next_runner = await asyncio.to_thread(
-                                build_model_runner, next_settings
-                            )
+                            if web_profile:
+                                next_pool = await asyncio.to_thread(
+                                    build_browser_pool, next_settings
+                                )
+                                app.state.browser_pool = next_pool
+                            else:
+                                next_runner = await asyncio.to_thread(
+                                    build_model_runner, next_settings
+                                )
+                                app.state.runner = next_runner
                             app.state.settings = next_settings
-                            app.state.runner = next_runner
                             app.state.central_config_revision = revision
                         app.state.central_config_sync_status = "applied"
                         app.state.central_config_error_code = None
@@ -498,10 +518,21 @@ def create_app(
                     logger.warning("AI Central managed configuration sync failed")
                 await asyncio.sleep(15)
 
+        async def prune_browser_cache() -> None:
+            while True:
+                pool = app.state.browser_pool
+                if pool is not None:
+                    pool.prune()
+                await asyncio.sleep(2)
+
         worker = asyncio.create_task(sync_managed_settings())
+        cache_worker = asyncio.create_task(prune_browser_cache())
         try:
             yield
         finally:
+            cache_worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await cache_worker
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
@@ -511,6 +542,11 @@ def create_app(
         version="0.2.0",
         description="Transient central inference for trusted edge devices.",
         lifespan=lifespan,
+    )
+    app.include_router(browser_router)
+    app.state.web_profile = web_profile
+    app.state.browser_pool = (
+        build_browser_pool(configured) if web_profile and sync_client is None else None
     )
     app.state.settings = configured
     app.state.central_config_revision = 0
@@ -552,7 +588,7 @@ def create_app(
     )
     app.state.runner = (
         None
-        if sync_client is not None
+        if sync_client is not None or web_profile
         else runner
         if runner is not None
         else build_model_runner(configured)
@@ -656,10 +692,17 @@ def create_app(
             active_settings.min_top1_similarity is not None
             and active_settings.min_top1_top2_margin is not None
         )
-        recognition_ready = app.state.runner is not None
+        recognition_ready = (
+            (
+                app.state.browser_pool is not None
+                and app.state.central_config_sync_status in {"disabled", "applied"}
+            )
+            if web_profile
+            else app.state.runner is not None
+        )
         return {
             "status": "ok",
-            "deployment_profile": "AI_CENTRAL",
+            "deployment_profile": "AI_WEB_CENTRAL" if web_profile else "AI_CENTRAL",
             "models_ready": models_ready,
             "model_version": active_settings.model_version,
             "thresholds_configured": thresholds_configured,
@@ -694,6 +737,10 @@ def create_app(
         x_benchmark_timing: bool = Header(default=False, alias="X-Benchmark-Timing"),
         credentials: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
     ) -> BurstDecisionResponse:
+        if web_profile:
+            raise ServiceError(
+                409, "profile_inactive", "Native gateway capture is not active."
+            )
         started = time.perf_counter()
         outcome = "failed"
         stage_durations_ms: dict[str, float] = defaultdict(float)

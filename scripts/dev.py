@@ -26,6 +26,7 @@ def ensure_env_file() -> None:
         "POSTGRES_PASSWORD": lambda: secrets.token_urlsafe(32),
         "JWT_SECRET": lambda: secrets.token_hex(32),
         "PRESENSI_AI_CONFIG_SYNC_TOKEN": lambda: secrets.token_urlsafe(48),
+        "PRESENSI_WEB_CAPTURE_SHARED_SECRET": lambda: secrets.token_urlsafe(48),
         "PRESENSI_FACE_TEMPLATE_KEYS": lambda: (
             '{"local-v1":"' + base64.b64encode(secrets.token_bytes(32)).decode() + '"}'
         ),
@@ -60,8 +61,14 @@ def run_web_build() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local development task runner")
     parser.add_argument("task", choices=("dev-up", "dev-down", "test"))
-    parser.add_argument(
-        "--central", action="store_true", help="also start the central AI service"
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument(
+        "--central", action="store_true", help="start the central STB AI service"
+    )
+    profile.add_argument(
+        "--web-central",
+        action="store_true",
+        help="start browser-only central AI service",
     )
     parser.add_argument(
         "--web-container",
@@ -88,11 +95,19 @@ def main() -> int:
         compose.extend(("--project-name", args.compose_project))
 
     if args.task == "dev-up":
+        os.environ["PRESENSI_LOCAL_AI_PROFILE"] = (
+            "web-central" if args.web_central else "central" if args.central else "edge"
+        )
         active_profiles = list(compose)
+        if args.web_central:
+            active_profiles.extend(("--profile", "web-central"))
         if args.central:
             active_profiles.extend(("--profile", "central"))
         if args.web_container:
             active_profiles.extend(("--profile", "web-container"))
+        if not args.central and not args.web_central:
+            if run([*compose, "--profile", "central", "stop", "ai-service"]) != 0:
+                return 1
         if run([*active_profiles, "up", "--build", "--detach"]) != 0:
             return 1
 
@@ -155,6 +170,8 @@ def main() -> int:
                 *compose,
                 "--profile",
                 "central",
+                "--profile",
+                "web-central",
                 "--profile",
                 "web-container",
                 "down",

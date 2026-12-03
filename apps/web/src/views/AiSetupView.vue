@@ -63,6 +63,12 @@ const settingsTabs = computed<{ id: SettingsTab; label: string }[]>(() => {
         readiness.value?.deployment_profile === 'AI_EDGE' ? 'Pengenalan AI_EDGE' : 'STB gateway',
     },
   ]
+  if (readiness.value?.deployment_profile === 'AI_WEB_CENTRAL') {
+    return [
+      { id: 'enrollment', label: 'Enrollment' },
+      { id: 'central', label: 'AI Web Central' },
+    ]
+  }
   if (readiness.value?.deployment_profile === 'AI_CENTRAL') {
     tabs.push({ id: 'central', label: 'AI Central' })
   }
@@ -240,7 +246,11 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
   try {
     const nextReadiness = await getAiReadiness()
     const expectedDeviceProfile =
-      nextReadiness.deployment_profile === 'AI_EDGE' ? 'AI_EDGE' : 'STB_GATEWAY'
+      nextReadiness.deployment_profile === 'AI_EDGE'
+        ? 'AI_EDGE'
+        : nextReadiness.deployment_profile === 'AI_WEB_CENTRAL'
+          ? 'WEB_CAPTURE'
+          : 'STB_GATEWAY'
     const [nextDevices, enrollment, central] = await Promise.all([
       listDevices({
         limit: 100,
@@ -249,7 +259,7 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
         is_active: true,
       }),
       !loadedEnrollmentSettings || forceSettings ? getEnrollmentQualityConfiguration() : null,
-      nextReadiness.deployment_profile === 'AI_CENTRAL' && (!loadedCentralSettings || forceSettings)
+      nextReadiness.deployment_profile !== 'AI_EDGE' && (!loadedCentralSettings || forceSettings)
         ? getCentralRecognitionConfiguration()
         : null,
     ])
@@ -258,7 +268,7 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
     devices.value = nextDevices.items.filter(
       (device) => device.is_active && device.deployment_profile === expectedDeviceProfile,
     )
-    if (nextReadiness.deployment_profile !== 'AI_CENTRAL' && activeTab.value === 'central') {
+    if (nextReadiness.deployment_profile === 'AI_EDGE' && activeTab.value === 'central') {
       activeTab.value = 'devices'
     }
     if (enrollment) {
@@ -527,9 +537,13 @@ onBeforeUnmount(() => {
     </p>
 
     <template v-if="readiness">
-      <div v-if="readiness.deployment_profile === 'AI_CENTRAL'" class="ai-setup-view__grid">
+      <div v-if="readiness.deployment_profile !== 'AI_EDGE'" class="ai-setup-view__grid">
         <article class="ai-setup-view__card">
-          <p class="master-data__eyebrow">AI Central</p>
+          <p class="master-data__eyebrow">
+            {{
+              readiness.deployment_profile === 'AI_WEB_CENTRAL' ? 'AI Web Central' : 'AI Central'
+            }}
+          </p>
           <h2>{{ serviceLabel(readiness.central_ai_status) }}</h2>
           <dl class="ai-setup-view__checks">
             <div>
@@ -1441,7 +1455,7 @@ onBeforeUnmount(() => {
         </section>
 
         <section
-          v-else-if="activeTab === 'central' && readiness.deployment_profile === 'AI_CENTRAL'"
+          v-else-if="activeTab === 'central'"
           class="master-data__panel ai-setup-view__settings"
         >
           <div class="master-data__panel-heading">

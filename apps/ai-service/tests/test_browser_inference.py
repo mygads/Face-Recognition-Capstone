@@ -1,0 +1,194 @@
+"""Private binary inference integration tests using synthetic, non-person images."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from presensi_ai_service.browser_inference import BrowserPool
+from presensi_ai_service.config import AISettings
+from presensi_ai_service.inference import RecognitionRunner
+from presensi_ai_service.main import create_app
+from recognition_core.browser_protocol import pack_internal
+from recognition_core.domain import (
+    BoundingBox,
+    FaceDetection,
+    FaceEmbedding,
+    FaceQuality,
+    LivenessDecision,
+)
+from recognition_core.liveness import LivenessConfig
+from recognition_core.matching import CosineSimilarityMatcher
+from recognition_core.pipeline import RecognitionPipeline
+from recognition_core.temporal import MultiFrameDecisionEngine, TemporalDecisionConfig
+from recognition_core.testing import (
+    FakeFaceAligner,
+    FakeFaceDetector,
+    FakeFaceEmbedder,
+    FakeFaceQualityAssessor,
+    FakeLivenessModel,
+    FakePreprocessor,
+)
+
+VERSION = "synthetic-v1"
+FIRST = UUID(int=1)
+SECOND = UUID(int=2)
+SECRET = "synthetic-private-service-token-for-tests-only"
+
+
+def _settings(tmp_path: Path) -> AISettings:
+    return AISettings(
+        model_version=VERSION,
+        liveness_enabled=True,
+        liveness_required=True,
+        liveness_min_score=0.7,
+        liveness_model_path=tmp_path / "synthetic.onnx",
+        liveness_model_version="synthetic",
+        min_top1_similarity=0.7,
+        min_top1_top2_margin=0.1,
+    )
+
+
+def _pool(
+    tmp_path: Path, *, two_faces: bool = False, spoof: bool = False
+) -> BrowserPool:
+    calls: list[str] = []
+    face = FaceDetection(box=BoundingBox(10, 10, 60, 60), confidence=0.99)
+    other = FaceDetection(box=BoundingBox(65, 65, 80, 80), confidence=0.95)
+    detector = FakeFaceDetector(calls, (face, other) if two_faces else (face,))
+    pipeline = RecognitionPipeline(
+        preprocessor=FakePreprocessor(calls),
+        detector=detector,
+        quality_assessor=FakeFaceQualityAssessor(
+            calls, FaceQuality(score=0.95, acceptable=True)
+        ),
+        aligner=FakeFaceAligner(calls),
+        liveness_config=LivenessConfig(enabled=True, required=True, min_live_score=0.7),
+        liveness_model=FakeLivenessModel(
+            calls,
+            LivenessDecision(
+                state="spoof" if spoof else "live", live_score=0.1 if spoof else 0.95
+            ),
+        ),
+        embedder=FakeFaceEmbedder(
+            calls,
+            FaceEmbedding(
+                values=(1.0,) + (0.0,) * 127,
+                model_name="opencv-zoo-sface",
+                model_version=VERSION,
+                normalized=True,
+            ),
+        ),
+        matcher=CosineSimilarityMatcher(),
+        temporal_decision=MultiFrameDecisionEngine(
+            TemporalDecisionConfig(
+                min_top1_similarity=0.7,
+                min_top1_top2_margin=0.1,
+                minimum_agreeing_frames=3,
+                sample_every_n_frames=1,
+                best_frame_count=5,
+                max_history_frames=10,
+            )
+        ),
+    )
+    return BrowserPool(_settings(tmp_path), [RecognitionRunner(pipeline)])
+
+
+def _input() -> tuple[dict[str, Any], tuple[bytes, ...]]:
+    metadata: dict[str, Any] = {
+        "session_id": str(uuid4()),
+        "station_id": str(uuid4()),
+        "attempt_id": str(uuid4()),
+        "revision": "a" * 64,
+        "model_version": VERSION,
+        "templates": [
+            {"student_id": str(FIRST), "values": [1.0] + [0.0] * 127},
+            {"student_id": str(SECOND), "values": [0.0, 1.0] + [0.0] * 126},
+        ],
+    }
+    frames = []
+    for i in range(5):
+        output = io.BytesIO()
+        Image.new("RGB", (96, 96), color=(i * 20, 30, 70)).save(output, format="JPEG")
+        frames.append(output.getvalue())
+    return metadata, tuple(frames)
+
+
+def test_private_route_binary_decode_consensus_cache_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PRESENSI_LOCAL_AI_PROFILE", "web-central")
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_SHARED_SECRET", SECRET)
+    # Deliberately do not load real face models in CI. Test actual decoder,
+    # temporal consensus, matrix cache, authentication and worker lifecycle.
+    monkeypatch.setattr(
+        "presensi_ai_service.main.build_browser_pool", lambda _: _pool(tmp_path)
+    )
+    app = create_app(settings=_settings(tmp_path))
+    metadata, frames = _input()
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "Authorization": "Bearer " + SECRET,
+    }
+    with TestClient(app) as client:
+        path = "/internal/web-capture/burst"
+        assert (
+            client.post(
+                path,
+                content=pack_internal(metadata, frames),
+                headers={"Content-Type": "application/octet-stream"},
+            ).status_code
+            == 401
+        )
+        response = client.post(
+            path, content=pack_internal(metadata, frames), headers=headers
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["accepted"] is True
+        assert response.json()["student_id"] == str(FIRST)
+        metadata.pop("templates")
+        metadata["attempt_id"] = str(uuid4())
+        response = client.post(
+            path, content=pack_internal(metadata, frames), headers=headers
+        )
+        assert response.json()["accepted"] is True
+        metadata["revision"] = "b" * 64
+        response = client.post(
+            path, content=pack_internal(metadata, frames), headers=headers
+        )
+        assert response.status_code == 409
+
+
+@pytest.mark.parametrize("two_faces,spoof", [(True, False), (False, True)])
+def test_rejected_frames_never_return_candidate(
+    tmp_path: Path, two_faces: bool, spoof: bool
+) -> None:
+    pool = _pool(tmp_path, two_faces=two_faces, spoof=spoof)
+    metadata, frames = _input()
+    result = pool.infer(pack_internal(metadata, frames))
+    assert result["accepted"] is False
+    assert result["student_id"] is None
+    assert result["confidence"] is None
+
+
+def test_busy_worker_rejects_before_decode(tmp_path: Path) -> None:
+    pool = _pool(tmp_path)
+    worker = pool._available.get_nowait()
+    try:
+        with pytest.raises(HTTPException) as error:
+            pool.infer(b"bad-image")
+        assert error.value.status_code == 503
+    finally:
+        pool._available.put_nowait(worker)
+    with pytest.raises(HTTPException) as error:
+        pool.infer(b"bad-image")
+    assert error.value.status_code == 422
+    metadata, frames = _input()
+    assert pool.infer(pack_internal(metadata, frames))["accepted"] is True

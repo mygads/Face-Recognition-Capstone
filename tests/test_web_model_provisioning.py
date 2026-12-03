@@ -61,7 +61,7 @@ def test_model_download_gate(
     if ci:
         environment["CI"] = "true"
     result = subprocess.run(
-        [NODE, "--import", str(preload), *command[1:]],
+        [NODE, "--import", preload.resolve().as_uri(), *command[1:]],
         cwd=tmp_path,
         env=environment,
         check=False,

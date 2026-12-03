@@ -1578,3 +1578,37 @@ export async function listPublicKioskScreens(laboratoryId: string): Promise<Publ
     camera_label: item.camera_label ?? null,
   }))
 }
+
+/** Authenticated binary browser capture; never upload a frame to the private AI service. */
+export async function browserCaptureRequest<T>(
+  path: string,
+  method = 'GET',
+  body?: ArrayBuffer | Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const headers = new Headers()
+  const token = authHandlers.getAccessToken()
+  if (token) headers.set('Authorization', 'Bearer ' + token)
+  if (body instanceof ArrayBuffer) headers.set('Content-Type', 'application/octet-stream')
+  else if (body !== undefined) headers.set('Content-Type', 'application/json')
+  const request = new Request(new URL('/api/v1/browser-capture/' + path, window.location.origin), {
+    method,
+    headers,
+    body:
+      body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body),
+    signal,
+    cache: 'no-store',
+  })
+  let response: Response
+  try {
+    response = await fetchWithTimeout(request, method === 'GET' ? 2500 : 20000)
+  } catch (err) {
+    throw toTransportError(err)
+  }
+  if (response.status === 401) authHandlers.onUnauthorized()
+  if (response.status === 204) return undefined as T
+  const payload: unknown = await response.json().catch(() => null)
+  if (!response.ok) throw toApiError(response.status, payload)
+  if (!payload) throw new ApiError(502, 'invalid_response', 'Respons server tidak dapat dibaca.')
+  return payload as T
+}

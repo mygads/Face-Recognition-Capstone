@@ -1,0 +1,84 @@
+# AI Web Central
+
+AI_WEB_CENTRAL is the browser-only camera profile. Core API, PostgreSQL, and private AI inference run on the server. A teacher, laborant, or other authorized session operator opens a session, selects the browser camera, confirms supervised use, and obtains a short-lived lease. No native edge/STB agent or device token is installed on that camera.
+
+## Profile selection
+
+| Mode | Camera side | Inference side |
+| --- | --- | --- |
+| AI_EDGE (edge) | Native PC agent | Lab PC |
+| AI_CENTRAL (central) | Native STB gateway | Private server |
+| AI_WEB_CENTRAL (web-central) | Authenticated browser | Private server |
+
+Use one explicit profile per deployment. Stop the old stack before switching. Keep backups and do not delete database volumes. Legacy installations with no explicit profile keep compatibility with the older native protocols; production and local Compose pass the profile explicitly.
+
+## Windows local development
+
+Prerequisites: Git, Python 3.11+, Node/npm as specified in apps/web/package.json, Docker Desktop and working WSL2. Run Mulai-Presensi-Web-Central.cmd or:
+
+    py -3 scripts/start-local.py --profile web-central
+
+This uses Docker for PostgreSQL/Core/AI and Vite on localhost. The existing Edge native launcher remains Edge-only. A browser on another device requires HTTPS with a trusted certificate; do not expose the local dev stack. The launcher creates the ignored .env and private service credentials if absent. It does not grant biometric approval automatically.
+
+To stop the local stack, first stop the Vite process (Ctrl+C), then:
+
+    py -3 scripts/dev.py dev-down
+
+Do not add -v to Compose down. Existing data remain in the database volume.
+
+## Ubuntu server
+
+Review docs/deployment.md and docs/security-and-privacy.md first. Use the production base compose.ai-edge.yml plus the browser overlay compose.ai-web-central.yml (the overlay explicitly sets web-central and adds the AI service). Do not combine the STB overlay and browser overlay.
+
+Copy infra/deployment/ai-web-central.env.example to a protected private environment file outside Git. Replace its placeholders and generate independent random Core/AI capture secret and configuration-sync secret. Store them in the school secret vault. Set the approved model directory, enrollment model version, database owner/application credentials and release tag.
+
+From repository root, for an operator-managed production deployment:
+
+    docker compose --project-directory . --env-file /secure/path/ai-web-central.env -f infra/deployment/compose.ai-edge.yml -f infra/deployment/compose.ai-web-central.yml config --quiet
+
+Use the production provisioning/migration/bootstrap steps in docs/deployment.md with those same Compose files and env file. Build/serve the Vue production bundle using the existing Nginx HTTPS vhost and same-origin /api/ proxy. Publish only the intended HTTPS frontend and API proxy; do not proxy /internal/web-capture or publish the AI service port. The browser binary burst is capped at about 2.5 MiB; allow a 3 MiB request body on the browser attempt route, avoid request-body logging and disk spooling, and keep an appropriate upstream timeout. Keep camera permissions restricted to the same origin. HTTPS is required except on localhost.
+
+## Release gates and use
+
+The capture switch PRESENSI_WEB_CAPTURE_APPROVED defaults to false. It is an operator deployment decision, not a test bypass or a substitute for school authorization, consent and data protection review. Set it true only after the school authorizes the use and the approved model, similarity/margin calibration, mandatory liveness configuration, and physical acceptance tests are ready. The AI worker pool refuses recognition when liveness is not enabled and required, or model configuration is not ready. Use approved anti-spoof models and thresholds; the repository does not prescribe guessed values. A passive liveness model cannot guarantee resistance to every presentation attack.
+
+Enroll approved participants in the appropriate class and open the scheduled session. Select the session detail and **Presensi kamera browser**. Select the camera, confirm supervised use, and click **Aktifkan kamera**. Use fullscreen if operating a supervised kiosk. Scan one participant at a time; local landmarks guide positioning, not identity decisions. If the browser does not support the landmark worker, use the explicit **Pindai peserta** control. A guest-facing public display does not receive capture permission; an authenticated operator is required. No automatic or unsupervised background recognition. Manual attendance is the fallback when consent, camera, model or network is unavailable.
+
+## Data flow and limits
+
+* Preview stays local. An attempt sends five distinct JPEG frames in an application/octet-stream body (big-endian count and length fields); browser edge long side up to 960 px.
+* Core checks user, scope, open session, lease, camera status and attempt ID. Leases expire after 5 minutes and renew every 30 seconds while active. A new operator lease supersedes the previous one. Stop/tab hide/account or session change closes the camera and revokes the lease.
+* Core sends only an exact roster revision and on cache miss its decrypted compatible templates to a private authenticated AI endpoint; never exposes templates to the browser. The gallery is restricted to that session, capped at 3,000 templates, and requires at least two distinct enrolled identities.
+* AI uses a bounded pool of independent workers (default 2, configurable 1-8); busy requests fail promptly rather than waiting in an unbounded queue. JPEG decode, multi-frame consensus, calibrated similarity/margin, and mandatory liveness run centrally. An exact normalized matrix cache expires after 30 seconds; cache entries are bounded. All images are handled in memory by the application.
+* Core rechecks the lease, scope, active gallery revision and operator before committing through the shared attendance decision path. Same attempt is idempotent; repeated successful scans return the original attendance timestamp and status. No automatic new upload on an ambiguous HTTP response: retrieve the attempt receipt. Closing the browser is not a transactional guarantee that an already committed scan is undone.
+* Browser receipt rows become eligible for cleanup 24h after the lease expires (on subsequent lease creation or the periodic retention sweep). Existing attendance and recognition retention policies remain authoritative.
+
+## Test / acceptance checklist
+
+Automated synthetic tests: binary framing, matcher ranking, private inference, authorization, session/lease/template revocation, duplicate receipts, malformed frames, multiple-face rejection, spoof-result rejection, worker admission and schema migration. UI unit/build and regressions cover shared app behavior. The synthetic tests do not establish actual biometric accuracy, model liveness quality, end-to-end latency with a physical camera, production HTTPS behavior or load capacity.
+
+Before a real lab deployment, verify model files and versions, consent and fallback, the actual Windows/Android browser and webcam, correct and repeated attendance, multiple people, denied permission, tab hide and session close, lighting, false acceptance/rejection and authorized presentation-attack testing. Measure p50/p95 from camera to receipt, success/error/busy counts and resource consumption at the expected concurrent station count. Compare baseline binary HTTPS with a progressive transport in a separately reviewed benchmark before adopting the more complex transport; baseline does not claim to be the fastest possible transport.
+
+Design background: docs/adr/ADR-004-browser-only-central-proposal.md. This implementation is a guarded pilot until real-world acceptance is complete.
+
+## Capped home-server pilot (4 vCPU / 6 GiB)
+
+Apply `infra/deployment/compose.resources-4c6g.yml` last to the production base, Web Central, static frontend and optional Cloudflare-origin overlays. Runtime service caps: DB 0.5 CPU/1792 MiB; Core 0.75 CPU/1024 MiB; AI 2.5 CPU/3072 MiB; web 0.25 CPU/256 MiB. No additional swap. AI uses two workers, single-thread OpenCV/BLAS and one ONNX Runtime intra-op thread per model worker. This is a starting configuration, not a proven real-camera capacity guarantee. Build images on the workstation and transfer to Ubuntu. Only run migration/role seeding while the runtime services are stopped (DB may remain up).
+
+The guarded pilot installer `scripts/deploy-web-central-pilot.sh` expects a release directory named by the commit hash under a private base directory's `releases/`, production images tagged with that hash, a built `apps/web/dist/`, and model files in the base's `models/` folder. It creates a protected independent environment and new database, applies the 4c6g overlay, performs migrations and seed roles, starts the four services and inspects actual Docker resource limits. It refuses to migrate concurrently with live app services. Create the initial admin interactively with the production `presensi_api.auth.create_user` command, and do not reuse the development bootstrap password. Keep approval false until acceptance.
+
+The official Open Model Zoo anti-spoof-mn3 ONNX artifact is available for evaluation (12,270,179 bytes, SHA-384 `6de4534964b723397b3e8c995cadcf43bc007cc2f9930b95ae25f76adccece5d1d4d058d0b15117b9e4a9f758424f92a`): https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/anti-spoof-mn3/anti-spoof-mn3.onnx . Official manifest: https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/public/anti-spoof-mn3 . Verify the checksum and license before provisioning. An available model is not a calibrated model. No threshold is selected here.
+
+Browser capture retries only explicit busy receipts, at most twice, with jittered backoff, fresh frame burst and new attempt ID. It does not retransmit an ambiguous commit; it resolves the original receipt instead. Auto retry requires one locally detected face to remain in view; use manual retry if the limit is reached. The local-only camera test (/app/browser-camera-test, or Sesi Presensi > Uji kamera browser) requires operator login and an explicit click. It has no attendance lease, no frame upload, no identity lookup, and works before approval. Stop or hide the tab to release the camera. Physical users must personally approve access and verify devices.
+
+For Cloudflare, attach only the web origin to the existing connector network; the published application service URL is the internal web alias (e.g. http://presensi-web-central-web:80). Never publish API, AI or database ports separately. Access is optional; the owner chose direct public HTTPS with application login for this pilot. Retain application authentication, role checks, login rate limits, secure session cookies, PIN-protected kiosk access and fail-closed biometric approval. Verify anonymous access is denied on protected API routes and docs/internal routes are not published.
+
+## Verified Cloudflare home-server pilot
+
+The isolated Compose project presensi-web-central runs release fe1a838a with four healthy containers, total hard caps of 4 vCPU and 6144 MiB, no extra swap, and no OOMKilled flags. Latest QA commit 9a65df51 passed [Quality checks](https://github.com/mygads/Face-Recognition-Capstone/actions/runs/47155931810).
+
+Cloudflare account Genfity: existing healthy home-server-genfity tunnel. Added only absen.genfity.my.id -> http://presensi-web-central-web:80. Cloudflare confirmed route and DNS record creation. The initially created Presensi Web Central Pilot Access application was removed at the owner's request, and Protect with Access (tunnel-side JWT validation) was disabled only for the absen route. Other tunnel routes and Access applications were preserved. The application's own login is the access boundary.
+
+Google and Cloudflare DNS-over-HTTPS both resolved the public hostname; Windows normal DNS subsequently resolved it too. TLS certificate validation succeeded. After removing Access, direct public HTTPS checks succeeded: / and /health returned 200, /api/v1/auth/me and /api/v1/browser-capture/capabilities returned 401 without login, /docs and /internal/web-capture/burst returned 404. Negative login with a nonexistent synthetic account and anonymous session refresh each returned 401. The live API reports secure session cookies enabled, a 15-minute access token and 24-hour session TTL. TLS verification succeeded. All four Docker services remain healthy.
+
+Open https://absen.genfity.my.id/ directly, then use the initial admin account and change its one-time password. No Cloudflare Access sign-in is required. The initial credential is in the private server file ~/presensi-web-central/initial-admin.txt (0600); do not put it in issues or chats. Use Sesi Presensi > Uji kamera browser (lokal) for non-uploading device diagnostics. Authenticated public login and physical laptop/HP UAT are not yet verified. Capture approval remains false until consented representative calibration, real accuracy and real-camera load acceptance pass. Legacy AI Central STB cross-class preview is still a separate outstanding feature.

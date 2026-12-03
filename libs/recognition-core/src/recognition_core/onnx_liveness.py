@@ -38,12 +38,16 @@ def _default_session_options(onnxruntime: Any) -> Any | None:
     (bukan ONNX Runtime) so they have no SessionOptions to tune — their
     lever is capture resolution + detection_max_width.
     """
+    raw_threads = os.getenv("PRESENSI_ORT_INTRA_OP_THREADS", "").strip()
+    threads = int(raw_threads) if raw_threads else max(1, os.cpu_count() or 1)
+    if not 1 <= threads <= 256:
+        raise ValueError("PRESENSI_ORT_INTRA_OP_THREADS must be between 1 and 256.")
     options_factory = getattr(onnxruntime, "SessionOptions", None)
     if not callable(options_factory):
         return None
     try:
         options = options_factory()
-        options.intra_op_num_threads = max(1, os.cpu_count() or 1)
+        options.intra_op_num_threads = threads
         options.inter_op_num_threads = 1
         return options
     except Exception:

@@ -219,7 +219,7 @@ def ensure_web_dependencies() -> bool:
 
 def read_local_ai_profile() -> str | None:
     profile = (read_local_env_setting(LOCAL_AI_PROFILE_KEY) or "").lower()
-    return profile if profile in {"edge", "central"} else None
+    return profile if profile in {"edge", "central", "web-central"} else None
 
 
 def save_local_ai_profile(profile: str) -> None:
@@ -304,7 +304,7 @@ def configure_central_model_paths() -> None:
 
 def setup_local_models(profile: str, requested: str | None) -> bool:
     if local_models_are_verified():
-        if profile == "central":
+        if profile in {"central", "web-central"}:
             configure_central_model_paths()
         print("Checksum-pinned YuNet/SFace models are ready in models/weights.")
         return True
@@ -346,7 +346,7 @@ def setup_local_models(profile: str, requested: str | None) -> bool:
         return False
 
     save_local_env_setting(LOCAL_MODEL_SETUP_KEY, "downloaded")
-    if profile == "central":
+    if profile in {"central", "web-central"}:
         configure_central_model_paths()
     return True
 
@@ -359,10 +359,11 @@ def choose_local_ai_profile(requested: str | None) -> str:
             print("Pilih service inference yang dijalankan di komputer ini:")
             print("  1. AI_EDGE  — Core API + web; inference berjalan di PC kamera")
             print("  2. AI_CENTRAL — Core API + web + AI service untuk gateway STB")
-            choice = input("Pilih 1 atau 2 [1]: ").strip()
-            if choice not in {"", "1", "2"}:
-                raise ValueError("Pilihan harus 1 (AI_EDGE) atau 2 (AI_CENTRAL).")
-            profile = "central" if choice == "2" else "edge"
+            print("  3. AI_WEB_CENTRAL - kamera browser, inference di server")
+            choice = input("Pilih 1, 2 atau 3 [1]: ").strip()
+            if choice not in {"", "1", "2", "3"}:
+                raise ValueError("Pilihan harus 1, 2, atau 3.")
+            profile = {"2": "central", "3": "web-central"}.get(choice, "edge")
         elif profile is None:
             profile = "edge"
             print("No terminal selection available; using AI_EDGE profile.")
@@ -391,7 +392,7 @@ def main() -> int:
     )
     profile_group.add_argument(
         "--profile",
-        choices=("edge", "central"),
+        choices=("edge", "central", "web-central"),
         help="select which inference service to start locally",
     )
     model_group = parser.add_mutually_exclusive_group()
@@ -436,7 +437,7 @@ def main() -> int:
     if args.web_port is not None and not args.windows_edge_setup:
         parser.error("--web-port requires --windows-edge-setup")
     if args.windows_edge_setup:
-        if os.name != "nt" or args.profile == "central":
+        if os.name != "nt" or args.profile not in {None, "edge"}:
             parser.error("--windows-edge-setup requires Windows and AI_EDGE")
         args.profile = "edge"
         if args.compose_project is None:
@@ -509,7 +510,13 @@ def main() -> int:
     if args.compose_project is not None:
         dev_command.extend(("--compose-project", args.compose_project))
         stop_command += f" --compose-project {args.compose_project}"
-    if local_profile == "central":
+    if local_profile == "web-central":
+        dev_command.append("--web-central")
+        print(
+            "AI_WEB_CENTRAL: gunakan browser HTTPS/localhost; agent tidak diperlukan. "
+            "Verifikasi memerlukan izin, liveness, model, dan kalibrasi yang disetujui."
+        )
+    elif local_profile == "central":
         dev_command.append("--central")
         print(
             "AI_CENTRAL is enabled for the STB_GATEWAY development profile. "

@@ -251,7 +251,10 @@ def _build_snapshot(
         SessionDashboardDevice(
             id=device.id,
             name=device.name,
-            device_type=cast(Literal["edge_pc", "camera_gateway"], device.device_type),
+            device_type=cast(
+                Literal["edge_pc", "camera_gateway", "browser_camera"],
+                device.device_type,
+            ),
             is_online=has_recent_heartbeat(device, now=now),
             health_status=cast(
                 Literal["online", "offline", "warning"],

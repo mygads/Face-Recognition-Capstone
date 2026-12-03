@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from presensi_api.db.models import Device
 from presensi_api.db.session import get_db_session
+from presensi_api.deployment_profile import native_profile_allowed
 from presensi_api.session_lifecycle import as_utc
 
 DEVICE_CREDENTIAL_TTL_DAYS = 90
@@ -37,6 +38,10 @@ def issue_device_credential() -> str:
 def rotate_device_credential(
     device: Device, *, now: datetime | None = None
 ) -> tuple[str, datetime, datetime | None]:
+    if not native_profile_allowed(device.deployment_profile):
+        raise HTTPException(
+            status_code=409, detail="Device deployment profile is not active."
+        )
     current = now or datetime.now(UTC)
     token = issue_device_credential()
     previous_until = (
@@ -66,7 +71,11 @@ def authenticate_device(
     if credentials is None or x_device_id is None:
         raise unauthorized
     device = session.get(Device, x_device_id)
-    if device is None or not device.is_active:
+    if (
+        device is None
+        or not device.is_active
+        or not native_profile_allowed(device.deployment_profile)
+    ):
         raise unauthorized
     current = datetime.now(UTC)
     token = credentials.credentials

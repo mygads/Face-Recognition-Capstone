@@ -376,7 +376,7 @@ def decide_recognition_event(
     # neither an attendance write nor a new source of identity data.
     repeat_for_kiosk = (
         principal is None
-        and device.deployment_profile == "AI_EDGE"
+        and device.deployment_profile in {"AI_EDGE", "WEB_CAPTURE"}
         and reason == "attendance_already_recorded"
         and request_now - KIOSK_REPEAT_WINDOW < captured_at <= request_now
     )

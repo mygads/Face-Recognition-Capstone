@@ -1,4 +1,7 @@
 services:
+  api:
+    environment:
+      PRESENSI_LOCAL_AI_PROFILE: central
   ai-service:
     image: presensi-central-ai:${PRESENSI_RELEASE_TAG:?Set PRESENSI_RELEASE_TAG to the approved source revision}
     build:
@@ -6,6 +9,7 @@ services:
       dockerfile: infra/docker/ai-service-production.Dockerfile
     restart: unless-stopped
     environment:
+      PRESENSI_LOCAL_AI_PROFILE: central
       PRESENSI_AI_CORE_API_BASE_URL: ${PRESENSI_AI_CORE_API_BASE_URL:?Set the HTTPS Core API origin}
       PRESENSI_AI_CONFIG_SYNC_TOKEN: ${PRESENSI_AI_CONFIG_SYNC_TOKEN:?Set the shared service configuration token}
       # Empty in production: validate device credentials and sessions against Core API.

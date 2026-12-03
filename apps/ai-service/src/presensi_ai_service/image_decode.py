@@ -36,14 +36,32 @@ def decode_image(
     decoding, applies EXIF orientation, and enforces dimensions before pixel
     allocation; OpenCV is only used for the final RGB-to-BGR array conversion.
     """
-    normalized_content_type = content_type.split(";", 1)[0].strip().lower()
-    image_format = _MIME_FORMATS.get(normalized_content_type)
-    if image_format is None:
-        raise ImageDecodeError("Unsupported image media type.")
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError) as exc:
         raise ImageDecodeError("Image payload is not valid base64.") from exc
+    return decode_image_bytes(
+        raw,
+        content_type,
+        max_encoded_bytes=max_encoded_bytes,
+        max_width=max_width,
+        max_height=max_height,
+        max_pixels=max_pixels,
+    )
+
+
+def decode_image_bytes(
+    raw: bytes,
+    content_type: str,
+    *,
+    max_encoded_bytes: int,
+    max_width: int,
+    max_height: int,
+    max_pixels: int,
+) -> object:
+    image_format = _MIME_FORMATS.get(content_type.split(";", 1)[0].strip().lower())
+    if image_format is None:
+        raise ImageDecodeError("Unsupported image media type.")
     if not raw or len(raw) > max_encoded_bytes:
         raise ImageDecodeError("Image payload is empty or exceeds the frame limit.")
 

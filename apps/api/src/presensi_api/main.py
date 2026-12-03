@@ -5,11 +5,13 @@ import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy import delete
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -24,6 +26,7 @@ from presensi_api.api.security.config import AuthSettings
 from presensi_api.api.security.request_rate_limit import SlidingWindowRateLimiter
 from presensi_api.api.v1.router import api_v1_router
 from presensi_api.api.v1.schemas.health import HealthResponse
+from presensi_api.db.models import BrowserCaptureLease
 from presensi_api.db.session import get_session_factory
 from presensi_api.enrollment_processing import MAX_TOTAL_CAPTURE_BYTES
 from presensi_api.http_security import (
@@ -99,6 +102,11 @@ def _run_retention_sweep() -> RetentionSummary | None:
         )
         return None
     with get_session_factory()() as session:
+        session.execute(
+            delete(BrowserCaptureLease).where(
+                BrowserCaptureLease.expires_at < datetime.now(UTC) - timedelta(hours=24)
+            )
+        )
         return apply_recognition_event_retention(session, retention_days=retention_days)
 
 
@@ -138,6 +146,12 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # server looks healthy (R27: live restart without the secret served 503
     # until the env gap was found). Crash here with a clear message instead.
     AuthSettings.from_environment()
+    from presensi_api.deployment_profile import deployment_mode
+
+    if deployment_mode() == "web-central":
+        from presensi_api.browser_capture_service import shared_secret
+
+        shared_secret()
     from presensi_api.display_notify import (
         start_pg_display_listener,
         stop_pg_display_listener,

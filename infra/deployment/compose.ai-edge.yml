@@ -28,6 +28,7 @@ services:
     restart: unless-stopped
     environment:
       APP_ENV: production
+      PRESENSI_LOCAL_AI_PROFILE: edge
       DATABASE_HOST: db
       DATABASE_PORT: "5432"
       DATABASE_NAME: ${POSTGRES_DB:?Set POSTGRES_DB in .env.ai-edge}

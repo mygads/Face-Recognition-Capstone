@@ -1,0 +1,13 @@
+# Optional attachment to an existing Cloudflare connector network.
+# Only the web origin joins this network, never Core, AI or PostgreSQL.
+services:
+  web:
+    networks:
+      default: {}
+      tunnel_origin:
+        aliases:
+          - presensi-web-central-web
+networks:
+  tunnel_origin:
+    external: true
+    name: ${PRESENSI_ORIGIN_NETWORK:?Set the existing Cloudflare origin network}
