@@ -194,3 +194,27 @@ prefix `--st` agar tidak menabrak Gentelella); `theme-color` + favicon navy di
 Tabel sisa tugas dan riwayat: [backlog](../backlog.md). Detail tiap subsistem:
 [fondasi backend](fondasi-backend.md), [siklus presensi](siklus-presensi.md),
 [AI inferensi](ai-inferensi.md), [perangkat dan konfigurasi](perangkat-dan-konfigurasi.md).
+
+
+## Pemisahan preview identitas dan keputusan presensi (AI_EDGE)
+
+Kamera fisik tetap dimiliki satu agent. Preview operator menggunakan frame
+yang sama, worker diagnostik tersendiri, recognizer terkalibrasi terpisah,
+dan galeri memory-only dari seluruh siswa aktif dengan template aktif pada
+kelas aktif. Endpoint /devices/{device_id}/identity-preview-gallery memerlukan
+kredensial kamera dan token operator ADMIN atau LABORANT yang ditugaskan pada
+lab tersebut. Galeri berlaku maksimum 30 detik; lease identitas maksimum
+45 detik dan pembaruan memerlukan otorisasi Core lagi. Token operator tidak
+disimpan ke disk. Kandidat disembunyikan saat frame tidak segar, tidak jelas,
+atau mode uji aktif. Galeri ini tidak diteruskan ke pipeline presensi.
+
+Pipeline presensi tetap memakai snapshot roster sesi aktif dan validasi
+Core, terlepas dari apakah halaman preview identitas terbuka. Mode Uji kamera
+dan kalibrasi tetap merupakan diagnostik terpisah; jangan gunakan mode uji
+ketika presensi otomatis sedang berlangsung. AI_CENTRAL belum mendapat
+preview identitas lintas kelas ini.
+
+Kiosk yang berpasangan menerima satu kartu sementara dari Core melalui SSE
+atau polling, hanya untuk event kamera yang sesuai. Kartu pertama dan kartu
+deteksi kembali memakai nama/NIS snapshot, waktu presensi asli, serta status
+catatan awal. Tidak ada perubahan skema tabel atau aturan idempotency.

@@ -215,6 +215,7 @@ def _request(
     device_id: UUID = DEVICE_ID,
     token: str = TOKEN,
     json_body: dict[str, object] | None = None,
+    operator_token: str | None = None,
 ) -> httpx.Response:
     async def send() -> httpx.Response:
         async with httpx.AsyncClient(
@@ -223,7 +224,14 @@ def _request(
             return await client.request(
                 method,
                 path,
-                headers=_headers(device_id, token),
+                headers={
+                    **_headers(device_id, token),
+                    **(
+                        {"X-Presensi-Operator-Token": operator_token}
+                        if operator_token
+                        else {}
+                    ),
+                },
                 json=json_body,
             )
 
@@ -1159,3 +1167,106 @@ def test_edge_retry_after_closed_correction_returns_full_current_record(
         saved_event = db.scalars(select(RecognitionEvent)).one()
         assert as_utc(saved_event.occurred_at) == captured
         assert db.scalars(select(AttendanceRecord)).one().source == "manual"
+
+
+def test_identity_preview_gallery_requires_both_credentials_and_is_session_independent(
+    runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from presensi_api.api.security.dependencies import (
+        get_auth_settings,
+        issue_access_token,
+    )
+    from presensi_api.db.models import Role, UserRole
+
+    monkeypatch.setenv("JWT_SECRET", "synthetic-identity-preview-test-key-1234567890")
+    factory, _ = runtime_database
+    with factory.begin() as session:
+        admin = User(
+            email="preview-admin@example.test",
+            full_name="Test Admin",
+            password_hash="synthetic",
+        )
+        outsider = User(
+            email="preview-teacher@example.test",
+            full_name="Test Teacher",
+            password_hash="synthetic",
+        )
+        admin_role = Role(code="ADMIN", name="Admin")
+        teacher_role = Role(code="TEACHER", name="Teacher")
+        session.add_all([admin, outsider, admin_role, teacher_role])
+        session.flush()
+        session.add_all(
+            [
+                UserRole(user_id=admin.id, role_id=admin_role.id),
+                UserRole(user_id=outsider.id, role_id=teacher_role.id),
+            ]
+        )
+        admin_id, outsider_id = admin.id, outsider.id
+        cls = SchoolClass(
+            code="XI-OTHER",
+            name="Other Active Class",
+            grade=11,
+            academic_year="2026-2027",
+        )
+        other = Student(student_number="OTHER-001", full_name="Synthetic Other Student")
+        session.add_all([cls, other])
+        session.flush()
+        session.add(ClassStudent(class_id=cls.id, student_id=other.id))
+        other_id, template_id = other.id, uuid4()
+        encrypted = FaceTemplateKeyring.from_environment().encrypt(
+            (0.0, 0.0, 1.0),
+            template_id=template_id,
+            student_id=other_id,
+            model_name=MODEL_NAME,
+            model_version=MODEL_VERSION,
+        )
+        session.add(
+            FaceTemplate(
+                id=template_id,
+                student_id=other_id,
+                model_name=MODEL_NAME,
+                model_version=MODEL_VERSION,
+                embedding_ciphertext=encrypted.ciphertext,
+                encryption_key_id=encrypted.key_id,
+                embedding_dimension=encrypted.dimension,
+                quality_metadata={"score": 0.95},
+            )
+        )
+    admin_token, _ = issue_access_token(admin_id, get_auth_settings())
+    outsider_token, _ = issue_access_token(outsider_id, get_auth_settings())
+    url = (
+        f"/api/v1/devices/{DEVICE_ID}/identity-preview-gallery"
+        f"?model_name={MODEL_NAME}&model_version={MODEL_VERSION}"
+    )
+    assert _request("GET", url).status_code == 401
+    assert _request("GET", url, operator_token=outsider_token).status_code == 403
+    assert (
+        _request("GET", url, token="wrong", operator_token=admin_token).status_code
+        == 401
+    )
+    access = _request("GET", url + "&access_only=true", operator_token=admin_token)
+    assert access.status_code == 200, access.text
+    assert access.json()["roster"] == []
+    for state in ("active", "closed"):
+        if state == "closed":
+            with factory.begin() as session:
+                active = session.get(AttendanceSession, SESSION_ID)
+                assert active is not None
+                active.status = "closed"
+        response = _request("GET", url, operator_token=admin_token)
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        roster = response.json()["roster"]
+        assert {row["student_id"] for row in roster} == {str(STUDENT_ID), str(other_id)}
+        assert next(row for row in roster if row["student_id"] == str(other_id))[
+            "class_names"
+        ] == ["Other Active Class"]
+    with factory.begin() as session:
+        template = session.get(FaceTemplate, template_id)
+        assert template is not None
+        template.revoked_at = datetime.now(UTC)
+        assert session.query(AttendanceRecord).count() == 0
+    response = _request("GET", url, operator_token=admin_token)
+    assert response.status_code == 200
+    assert {row["student_id"] for row in response.json()["roster"]} == {str(STUDENT_ID)}

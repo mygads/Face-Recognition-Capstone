@@ -408,3 +408,28 @@ Aturan stop (wajib tanya dulu): ganti pilihan framework · ubah kebijakan
 penyimpanan biometrik · expose endpoint biometrik publik · tambah face-recognition
 SaaS cloud · ganti model berlisensi tak jelas · simpan image siswa by default.
 Lihat [AGENTS.md](AGENTS.md).
+
+
+### Kiosk dan preview identitas kamera (AI_EDGE)
+
+- Kiosk berpasangan menampilkan hasil presensi pertama dari Core: nama, NIS/NISN,
+  waktu/tanggal asli (WIB), dan status tepat waktu atau terlambat. Jika siswa
+  yang telah tercatat kembali terdeteksi oleh kamera yang sama, kartu menunjukkan
+  bahwa presensi sudah dilakukan; catatan pertama tidak ditimpa.
+- Buka **Preview Kamera > Preview identitas** sebagai ADMIN atau LABORANT
+  yang ditugaskan pada lab. Galeri siswa terdaftar dari semua kelas aktif
+  dapat dipakai tanpa sesi praktikum terbuka. Identitas hanya ditampilkan untuk
+  pencocokan terkalibrasi, satu wajah yang jelas pada satu waktu; bukan
+  untuk mengenali orang di luar pendaftaran atau melakukan pelacakan massal.
+- Preview identitas tidak mengirim event presensi dan tidak menyimpan
+  hasil preview. Jika sesi aktif, pipeline presensi tetap berjalan terpisah
+  dengan roster sesi; hanya Core memutuskan hasilnya.
+- **Uji kamera** merupakan mode diagnostik terpisah yang menjeda presensi
+  otomatis selama aktif. Keluar dari mode ini sebelum pelaksanaan presensi.
+- Akses galeri preview memerlukan kredensial perangkat serta otorisasi
+  operator yang masih berlaku; galeri sementara hanya di RAM. Kiosk hanya
+  menunjukkan satu hasil singkat, bukan roster. Penggunaan nama dan NIS/NISN
+  pada layar lab harus sesuai kebijakan privasi sekolah.
+- Kalibrasi, persetujuan penggunaan biometrik, dan pengujian kamera fisik
+  tetap wajib sebelum deployment. Lihat [Arsitektur](docs/architecture/overview.md)
+  dan [Kiosk realtime](docs/kiosk-realtime.md).

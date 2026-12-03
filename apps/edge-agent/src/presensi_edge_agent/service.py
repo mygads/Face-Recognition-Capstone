@@ -148,8 +148,21 @@ class EdgeService:
         self._camera_open = False
         self._camera_enabled = True
         self.preview_cache = ActiveSessionCache()
+        # Independent operator-only gallery. No identity preview decision can
+        # reach the attendance recognizer, session roster or durable outbox.
+        self._identity_snapshot: (
+            tuple[str, SessionCacheBundle, tuple[GalleryEntry, ...]] | None
+        ) = None
+        self._identity_attempt_at = 0.0
+        self._identity_attempt_owner: str | None = None
+        self._identity_recognizer: FrameRecognizer | None = None
+        self._identity_recognizer_key: tuple[datetime, int, int] | None = None
+        self._last_identity_probe_at = 0.0
         self.preview = (
-            LocalCameraPreview(config)
+            LocalCameraPreview(
+                config,
+                identity_authorizer=getattr(api, "authorize_identity_preview", None),
+            )
             if config.mode == "AI_EDGE" and config.preview.enabled
             else None
         )
@@ -487,7 +500,7 @@ class EdgeService:
             captured = self._next_camera_frame(last_sequence)
             if captured is None:
                 continue
-            last_sequence, frame, captured_at, _, generation, _ = captured
+            last_sequence, frame, captured_at, captured_at_utc, generation, _ = captured
             if frame is None or not self._camera_generation_is_current(generation):
                 preview.clear_frame()
                 continue
@@ -503,6 +516,9 @@ class EdgeService:
                     "preview_encode_ms",
                     (time.perf_counter_ns() - preview_started) / 1_000_000,
                 )
+            self._process_identity_frame(
+                frame, captured_at=captured_at_utc, camera_generation=generation
+            )
 
     def _publish_camera_frame(
         self,
@@ -858,7 +874,7 @@ class EdgeService:
             # Keep a low-rate, operator-only candidate preview available even
             # when production recognition is calibrated. This recognizer is
             # diagnostic_only and never enters the attendance outbox path.
-            has_viewer = self.preview.has_active_viewer()
+            has_viewer = self.preview.has_diagnostic_viewer()
             if not has_viewer or not self._gallery:
                 self.preview.update_diagnostic_candidate(None, None)
                 if not has_viewer and self._preview_recognizer is not None:
@@ -920,6 +936,12 @@ class EdgeService:
                     recognition_reason_code=decision.decision.reason_code,
                     display_name=display_name,
                 )
+        if (
+            decision.state == "collecting"
+            and decision.decision.reason_code == "no_face"
+        ):
+            self._last_decision = None
+            self._queue_full_retry = None
         if decision.state == "collecting":
             return
         signature = (
@@ -1057,7 +1079,7 @@ class EdgeService:
             display_name=None,
         )
         preview.update_attendance_result(None)
-        if not preview.has_active_viewer() or not self._gallery:
+        if not preview.has_diagnostic_viewer() or not self._gallery:
             preview.update_diagnostic_candidate(None, None)
             if self._preview_recognizer is not None:
                 self._preview_recognizer.reset()
@@ -1119,6 +1141,181 @@ class EdgeService:
         finally:
             if self._preview_recognizer is not None:
                 self._preview_recognizer.reset()
+
+    def _refresh_identity_gallery(self) -> None:
+        preview = self.preview
+        operator = preview.identity_operator() if preview is not None else None
+        if operator is None or not self._camera_enabled:
+            self._identity_snapshot = None
+            self._identity_attempt_owner = None
+            return
+        if (
+            self.config.recognition.min_top1_similarity is None
+            or self.config.recognition.min_top1_top2_margin is None
+        ):
+            self._identity_snapshot = None
+            if preview is not None:
+                preview.update_identity_candidate("waiting_for_calibration")
+            return
+        owner, operator_token = operator
+        snapshot = self._identity_snapshot
+        now = datetime.now(UTC)
+        if (
+            snapshot is not None
+            and snapshot[0] == owner
+            and (snapshot[1].expires_at - now).total_seconds() > 5.0
+        ):
+            return
+        if (
+            self._identity_attempt_owner == owner
+            and time.monotonic() - self._identity_attempt_at < 5.0
+        ):
+            return
+        self._identity_attempt_owner = owner
+        self._identity_attempt_at = time.monotonic()
+        self._identity_snapshot = None
+        fetch = getattr(self.api, "fetch_identity_preview_gallery", None)
+        if not callable(fetch):
+            if preview is not None:
+                preview.update_identity_candidate("unavailable")
+            return
+        try:
+            bundle = parse_preview_gallery(
+                fetch(operator_token),
+                device_id=self.device_id,
+                model_name=SFaceModel.model_name,
+                model_version=self.config.models.version,
+                max_offline_seconds=30.0,
+            )
+            if preview is not None and preview.identity_operator() == operator:
+                self._identity_snapshot = (owner, bundle, bundle.gallery())
+                preview.update_identity_candidate(
+                    "checking" if bundle.students else "empty_gallery"
+                )
+        except (ApiCallError, CacheSchemaError, ValueError) as exc:
+            if preview is not None:
+                preview.update_identity_candidate("unavailable")
+                if isinstance(exc, ApiCallError) and exc.status_code in {401, 403}:
+                    preview._close_session(owner)
+            log_event(
+                logger,
+                logging.WARNING,
+                "identity_preview_gallery_unavailable",
+                exception_type=type(exc).__name__,
+            )
+
+    def _create_identity_recognizer(self) -> FrameRecognizer:
+        from presensi_edge_agent.recognition import LocalRecognizer, build_pipeline
+
+        # Use the actual calibrated thresholds and multi-frame consensus.
+        # Preview runs at a lower rate and samples each frame presented to it.
+        settings = replace(self.config.recognition, sample_every_n_frames=1)
+        config = replace(self.config, recognition=settings)
+        return LocalRecognizer(
+            build_pipeline(config), self.device_id, diagnostic_only=True
+        )
+
+    def _process_identity_frame(
+        self,
+        frame: object,
+        *,
+        captured_at: datetime | None = None,
+        camera_generation: int | None = None,
+    ) -> None:
+        preview = self.preview
+        if preview is None:
+            return
+        operator = preview.identity_operator()
+        if operator is None or not self._camera_generation_is_current(
+            camera_generation
+        ):
+            self._identity_recognizer = None
+            self._identity_recognizer_key = None
+            return
+        if preview.calibration_request() is not None:
+            preview.update_identity_candidate("paused_for_calibration")
+            self._identity_recognizer = None
+            self._identity_recognizer_key = None
+            return
+        if (
+            self.config.recognition.min_top1_similarity is None
+            or self.config.recognition.min_top1_top2_margin is None
+        ):
+            preview.update_identity_candidate("waiting_for_calibration")
+            return
+        snapshot = self._identity_snapshot
+        if (
+            snapshot is None
+            or snapshot[0] != operator[0]
+            or snapshot[1].expires_at <= datetime.now(UTC)
+        ):
+            preview.update_identity_candidate("loading_gallery")
+            return
+        _, bundle, gallery = snapshot
+        if not gallery:
+            preview.update_identity_candidate("empty_gallery")
+            return
+        now = time.monotonic()
+        if now - self._last_identity_probe_at < 0.25:
+            return
+        self._last_identity_probe_at = now
+        policy_epoch = self._decision_policy_epoch
+        config = self.config
+        key = (bundle.generated_at, id(config), self._camera_generation)
+        try:
+            if (
+                self._identity_recognizer is None
+                or self._identity_recognizer_key != key
+            ):
+                self._identity_recognizer = self._create_identity_recognizer()
+                self._identity_recognizer_key = key
+            decision = self._identity_recognizer.process(
+                frame, gallery, captured_at or datetime.now(UTC)
+            )
+            if (
+                self._identity_snapshot is not snapshot
+                or preview.identity_operator() != operator
+                or bundle.expires_at <= datetime.now(UTC)
+                or self.config is not config
+                or self._decision_policy_epoch != policy_epoch
+                or not self._camera_generation_is_current(camera_generation)
+                or preview.calibration_request() is not None
+            ):
+                return
+            matched = next(
+                (
+                    student
+                    for student in bundle.students
+                    if student.student_id == decision.decision.student_id
+                ),
+                None,
+            )
+            if (
+                decision.state == "accepted"
+                and decision.decision.outcome == "matched"
+                and matched is not None
+            ):
+                preview.update_identity_candidate(
+                    "matched",
+                    display_name=matched.full_name,
+                    student_number=matched.student_number,
+                    class_names=matched.class_names,
+                )
+            else:
+                preview.update_identity_candidate(
+                    "checking" if decision.state == "collecting" else "no_match"
+                )
+        except Exception as exc:
+            self._identity_recognizer = None
+            self._identity_recognizer_key = None
+            self._last_identity_probe_at = time.monotonic() + 4.0
+            preview.update_identity_candidate("unavailable")
+            log_event(
+                logger,
+                logging.WARNING,
+                "identity_preview_inference_unavailable",
+                exception_type=type(exc).__name__,
+            )
 
     def _create_preview_recognizer(self) -> FrameRecognizer:
         """Use one quality-checked frame for a non-attendance camera preview."""
@@ -1264,6 +1461,8 @@ class EdgeService:
                         next_heartbeat, next_cache_refresh, next_configuration_refresh
                     )
                 )
+                if not self.stop_event.is_set():
+                    self._refresh_identity_gallery()
             except Exception as exc:
                 log_event(
                     logger,

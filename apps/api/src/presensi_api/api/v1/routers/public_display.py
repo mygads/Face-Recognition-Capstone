@@ -112,6 +112,9 @@ class PublicDisplayResponse(ApiSchema):
 
 class KioskSpotlight(ApiSchema):
     full_name: str
+    student_number: str | None = None
+    # Original capture time, distinct from Core commit time used for freshness.
+    attendance_at: str | None = None
     status: str
     recorded_at: str | None = None
     recognition_event_id: UUID | None = None
@@ -329,15 +332,6 @@ def _find_schedule_session_today(
     )
 
 
-def _short_kiosk_name(full_name: str) -> str:
-    parts = full_name.split()
-    if not parts:
-        return "-"
-    if len(parts) == 1:
-        return parts[0]
-    return f"{parts[0]} {parts[-1][0].upper()}."
-
-
 def _build_repeat_spotlight(
     session: Session, session_id: UUID, device_id: UUID, lab_id: UUID, now: datetime
 ) -> KioskSpotlight | None:
@@ -346,8 +340,10 @@ def _build_repeat_spotlight(
     matched = session.execute(
         select(
             SessionStudent.full_name_snapshot,
+            SessionStudent.student_number_snapshot,
             AttendanceRecord.status,
             AttendanceRecord.recorded_at,
+            AttendanceRecord.occurred_at,
             RecognitionEvent.id,
             RecognitionEvent.occurred_at,
         )
@@ -408,9 +404,13 @@ def _build_repeat_spotlight(
     ).first()
     if matched is None:
         return None
-    name, status, recorded_at, event_id, observed_at = matched
+    name, student_number, status, recorded_at, occurred_at, event_id, observed_at = (
+        matched
+    )
     return KioskSpotlight(
-        full_name=_short_kiosk_name(name),
+        full_name=name,
+        student_number=student_number,
+        attendance_at=as_utc(occurred_at or recorded_at).isoformat(),
         status=status,
         recorded_at=as_utc(recorded_at).isoformat(),
         recognition_event_id=event_id,
@@ -418,6 +418,73 @@ def _build_repeat_spotlight(
         already_recorded=True,
         observed_at=as_utc(observed_at).isoformat(),
     )
+
+
+def _paired_kiosk_spotlight(
+    session: Session, session_id: UUID, device_id: UUID, lab_id: UUID, now: datetime
+) -> KioskSpotlight | None:
+    """Return a short-lived, device-owned attendance receipt, never a roster."""
+    latest = session.execute(
+        select(
+            SessionStudent.full_name_snapshot,
+            SessionStudent.student_number_snapshot,
+            AttendanceRecord.status,
+            AttendanceRecord.recorded_at,
+            AttendanceRecord.occurred_at,
+            RecognitionEvent.id,
+        )
+        .select_from(AttendanceRecord)
+        .join(
+            SessionStudent,
+            (SessionStudent.session_id == AttendanceRecord.session_id)
+            & (SessionStudent.student_id == AttendanceRecord.student_id),
+        )
+        .join(
+            RecognitionEvent,
+            RecognitionEvent.id == AttendanceRecord.recognition_event_id,
+        )
+        .join(Device, Device.id == RecognitionEvent.device_id)
+        .where(
+            AttendanceRecord.session_id == session_id,
+            AttendanceRecord.status.in_(["present", "late"]),
+            AttendanceRecord.source == "face_recognition",
+            RecognitionEvent.device_id == device_id,
+            RecognitionEvent.session_id == session_id,
+            RecognitionEvent.recognized_student_id == AttendanceRecord.student_id,
+            RecognitionEvent.outcome == "matched",
+            Device.is_active.is_(True),
+            Device.camera_enabled.is_(True),
+            Device.laboratory_id == lab_id,
+            AttendanceRecord.recorded_at > now - KIOSK_REPEAT_WINDOW,
+            AttendanceRecord.recorded_at <= now,
+        )
+        .order_by(AttendanceRecord.recorded_at.desc(), RecognitionEvent.id.desc())
+        .limit(1)
+    ).first()
+    first = None
+    if latest is not None:
+        name, number, status, recorded, occurred, event_id = latest
+        first = KioskSpotlight(
+            full_name=name,
+            student_number=number,
+            status=status,
+            recorded_at=as_utc(recorded).isoformat(),
+            attendance_at=as_utc(occurred or recorded).isoformat(),
+            recognition_event_id=event_id,
+            source="face_recognition",
+        )
+    repeat = _build_repeat_spotlight(session, session_id, device_id, lab_id, now)
+    if repeat is not None and (
+        first is None
+        or (
+            repeat.observed_at is not None
+            and first.recorded_at is not None
+            and datetime.fromisoformat(repeat.observed_at)
+            > datetime.fromisoformat(first.recorded_at)
+        )
+    ):
+        return repeat
+    return first
 
 
 def _build_live_update(
@@ -508,54 +575,7 @@ def _build_live_update(
                 source=source,
             )
     else:
-        latest = session.execute(
-            select(
-                SessionStudent.full_name_snapshot,
-                AttendanceRecord.status,
-                AttendanceRecord.recorded_at,
-                AttendanceRecord.recognition_event_id,
-                AttendanceRecord.source,
-            )
-            .join(
-                AttendanceRecord,
-                (AttendanceRecord.session_id == SessionStudent.session_id)
-                & (AttendanceRecord.student_id == SessionStudent.student_id),
-            )
-            .join(
-                RecognitionEvent,
-                RecognitionEvent.id == AttendanceRecord.recognition_event_id,
-            )
-            .where(
-                SessionStudent.session_id == active.id,
-                AttendanceRecord.status.in_(["present", "late"]),
-                AttendanceRecord.source == "face_recognition",
-                RecognitionEvent.device_id == device_id,
-                RecognitionEvent.session_id == active.id,
-            )
-            .order_by(AttendanceRecord.recorded_at.desc())
-            .limit(1)
-        ).first()
-        if latest is not None:
-            name, status, recorded_at, event_id, source = latest
-            spotlight = KioskSpotlight(
-                full_name=name,
-                status=status,
-                recorded_at=as_utc(recorded_at).isoformat() if recorded_at else None,
-                recognition_event_id=event_id,
-                source=source,
-            )
-        repeat = _build_repeat_spotlight(session, active.id, device_id, lab.id, now)
-        if (
-            repeat is not None
-            and repeat.observed_at is not None
-            and (
-                spotlight is None
-                or spotlight.recorded_at is None
-                or datetime.fromisoformat(repeat.observed_at)
-                > datetime.fromisoformat(spotlight.recorded_at)
-            )
-        ):
-            spotlight = repeat
+        spotlight = _paired_kiosk_spotlight(session, active.id, device_id, lab.id, now)
     return KioskLiveUpdate(
         laboratory_id=lab.id,
         laboratory_name=lab.name,
@@ -877,14 +897,14 @@ def get_kiosk_display(
         raise ApiProblem(401, "display_token_invalid", "Sesi layar tidak valid.")
     snapshot = _build_snapshot(lab, session, light=light)
     now = datetime.now(UTC)
-    repeat = (
-        _build_repeat_spotlight(session, snapshot.session_id, device.id, lab.id, now)
+    spotlight = (
+        _paired_kiosk_spotlight(session, snapshot.session_id, device.id, lab.id, now)
         if snapshot.session_id is not None
         and snapshot.status in {"active", "manual_override"}
         else None
     )
     return KioskDisplaySnapshot(
-        **snapshot.model_dump(), spotlight=repeat, server_time=now.isoformat()
+        **snapshot.model_dump(), spotlight=spotlight, server_time=now.isoformat()
     )
 
 

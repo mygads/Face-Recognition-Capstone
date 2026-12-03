@@ -239,7 +239,10 @@ def test_snapshot_digest_ignores_server_time() -> None:
 
 
 def _seed_kiosk_spotlight_scenario(
-    factory: sessionmaker[Session], *, now: datetime | None = None
+    factory: sessionmaker[Session],
+    *,
+    now: datetime | None = None,
+    fresh_receipts: bool = False,
 ) -> tuple[Laboratory, list[Device]]:
     """Satu lab, dua perangkat, satu sesi aktif, record campur manual/kamera."""
     from datetime import time as dtime
@@ -364,7 +367,9 @@ def _seed_kiosk_spotlight_scenario(
                 recognition_event_id=ev_a.id,
                 status="present",
                 source="face_recognition",
-                recorded_at=base + timedelta(minutes=5),
+                recorded_at=fixture_now
+                if fresh_receipts
+                else base + timedelta(minutes=5),
                 occurred_at=base + timedelta(minutes=5),
             )
         )
@@ -375,7 +380,9 @@ def _seed_kiosk_spotlight_scenario(
                 recognition_event_id=ev_b.id,
                 status="present",
                 source="face_recognition",
-                recorded_at=base + timedelta(minutes=6),
+                recorded_at=fixture_now
+                if fresh_receipts
+                else base + timedelta(minutes=6),
                 occurred_at=base + timedelta(minutes=6),
             )
         )
@@ -399,7 +406,7 @@ def _seed_kiosk_spotlight_scenario(
 def test_kiosk_spotlight_only_own_device_scan(
     stream_database: sessionmaker[Session],
 ) -> None:
-    lab, devs = _seed_kiosk_spotlight_scenario(stream_database)
+    lab, devs = _seed_kiosk_spotlight_scenario(stream_database, fresh_receipts=True)
     dev_a, dev_b = devs[0], devs[1]
     with stream_database() as session:
         lab_db = session.get(Laboratory, lab.id)
@@ -407,6 +414,8 @@ def test_kiosk_spotlight_only_own_device_scan(
         only_a = display_module._build_live_update(lab_db, session, device_id=dev_a.id)
         assert only_a.spotlight is not None
         assert only_a.spotlight.full_name == "Kamera A"
+        assert only_a.spotlight.student_number == "K-A"
+        assert only_a.spotlight.attendance_at != only_a.spotlight.recorded_at
         assert only_a.spotlight.source == "face_recognition"
         assert only_a.spotlight.recognition_event_id is not None
         only_b = display_module._build_live_update(lab_db, session, device_id=dev_b.id)
@@ -423,7 +432,7 @@ def test_active_kiosk_counts_use_one_snapshot(
 ) -> None:
     from presensi_api.db.models import AttendanceRecord, SessionStudent, Student
 
-    lab, devices = _seed_kiosk_spotlight_scenario(stream_database)
+    lab, devices = _seed_kiosk_spotlight_scenario(stream_database, fresh_receipts=True)
     with stream_database.begin() as session:
         manual = session.scalars(
             select(AttendanceRecord).where(AttendanceRecord.source == "manual")
@@ -491,7 +500,7 @@ def test_lab_spotlight_keeps_manual_with_source_and_grace(
 def test_kiosk_generator_uses_per_device_spotlight(
     stream_database: sessionmaker[Session],
 ) -> None:
-    lab, devs = _seed_kiosk_spotlight_scenario(stream_database)
+    lab, devs = _seed_kiosk_spotlight_scenario(stream_database, fresh_receipts=True)
     dev_a = devs[0]
     with stream_database() as session:
         kiosk = session.query(KioskScreen).one()
@@ -507,6 +516,12 @@ def test_kiosk_generator_uses_per_device_spotlight(
     assert snap["spotlight"]["full_name"] == "Kamera A"
     assert snap["spotlight"]["source"] == "face_recognition"
     assert snap["grace_period_minutes"] == 20
+    token, _ = issue_display_token("kiosk", dev_a.id, lab.id, TEST_SETTINGS)
+    poll = _http_get(
+        "/api/v1/public/kiosk-display", headers={"Authorization": f"Bearer {token}"}
+    )
+    assert poll.status_code == 200
+    assert poll.json()["spotlight"] == snap["spotlight"]
 
 
 def _http_get(path: str, **kwargs):  # type: ignore[no-untyped-def]
@@ -564,7 +579,7 @@ def test_kiosk_repeat_is_short_lived_device_bound_and_idempotent(
                 pin_hash=hash_password("2222"),
             )
         )
-        # Verify the repeat never sends even the original full roster name.
+        # Paired kiosk shows the roster snapshot, not live master data.
         student = session.query(Student).filter_by(student_number="K-A").one()
         active = session.query(AttendanceSession).one()
         snapshot_student = session.get(
@@ -574,6 +589,9 @@ def test_kiosk_repeat_is_short_lived_device_bound_and_idempotent(
         snapshot_student.full_name_snapshot = "Kamera Nama Asli"
         mark = session.query(AttendanceRecord).filter_by(student_id=student.id).one()
         original_recorded_at = session_lifecycle.as_utc(mark.recorded_at).isoformat()
+        original_attendance_at = session_lifecycle.as_utc(
+            mark.occurred_at or mark.recorded_at
+        ).isoformat()
         request = RecognitionEventRequest(
             event_id=uuid4(),
             device_id=device_a.id,
@@ -612,7 +630,9 @@ def test_kiosk_repeat_is_short_lived_device_bound_and_idempotent(
     kiosk_a = get_snapshot(token_a)
     assert kiosk_a["server_time"] == first_observed
     assert kiosk_a["spotlight"] == {
-        "full_name": "Kamera A.",
+        "full_name": "Kamera Nama Asli",
+        "student_number": "K-A",
+        "attendance_at": original_attendance_at,
         "status": "present",
         "recorded_at": original_recorded_at,
         "recognition_event_id": str(first.recognition_event_id),

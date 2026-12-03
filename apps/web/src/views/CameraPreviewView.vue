@@ -22,6 +22,13 @@ type PreviewStatus = {
   frame_age_ms?: number | null
   recognition_state?: string
   camera_observation?: CameraObservation
+  identity_candidate?: {
+    display_name: string
+    student_number: string
+    class_names: string[]
+  } | null
+  identity_state?: string
+  attendance_suppressed?: boolean
 }
 
 type CameraFaceObservation = {
@@ -57,6 +64,8 @@ type CameraObservation = {
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
+const previewMode = ref<'identity' | 'test'>(route.query.mode === 'test' ? 'test' : 'identity')
+const isCameraTest = computed(() => previewMode.value === 'test')
 const pageRoot = ref<HTMLElement | null>(null)
 const previewToken = ref<string | null>(null)
 const safePreviewLease = ref(false)
@@ -145,8 +154,8 @@ async function loadDevices(): Promise<void> {
   }
 }
 
-function selectPreviewDevice(deviceId: string): void {
-  if (selectedDeviceId.value === deviceId) return
+function selectPreviewDevice(deviceId: string, force = false): void {
+  if (!force && selectedDeviceId.value === deviceId) return
   const previous = previewToken.value
   safePreviewLease.value = false
   previewToken.value = null
@@ -157,9 +166,14 @@ function selectPreviewDevice(deviceId: string): void {
   initialRetryAttempts = 0
   stopStatusPolling()
   resetPreviewFeed()
-  if (previous) closePreviewSession(previous)
-  if (verifiedPreviewDeviceId()) void startInitialPreview()
-  else isStarting.value = false
+  const generation = feedGeneration
+  const reopen = () => {
+    if (stopped || generation !== feedGeneration) return
+    if (verifiedPreviewDeviceId()) void startInitialPreview()
+    else isStarting.value = false
+  }
+  if (previous) void closePreviewSession(previous).then(reopen)
+  else reopen()
 }
 
 function reconcileRouteDevice(): void {
@@ -173,6 +187,22 @@ function reconcileRouteDevice(): void {
 }
 
 watch(() => route.query.device, reconcileRouteDevice)
+
+function switchPreviewMode(mode: 'identity' | 'test'): void {
+  if (previewMode.value === mode) return
+  previewMode.value = mode
+  selectPreviewDevice(selectedDeviceId.value, true)
+  void router.replace({ query: { ...route.query, mode: mode === 'test' ? 'test' : undefined } })
+}
+watch(
+  () => route.query.mode,
+  (mode) => {
+    const next = mode === 'test' ? 'test' : 'identity'
+    if (next === previewMode.value) return
+    previewMode.value = next
+    selectPreviewDevice(selectedDeviceId.value, true)
+  },
+)
 
 function onDeviceChange(event: Event): void {
   const el = event.target
@@ -299,6 +329,46 @@ const frameAgeLabel = computed(() => {
   return `${Math.max(0, Math.round(frameAgeMs.value / 1000))} dtk`
 })
 const cameraFeedLive = computed(() => cameraRunning.value && !frameStale.value)
+const identityCandidate = computed(() => {
+  const status = previewStatus.value
+  const candidate = status?.identity_candidate
+  if (
+    isCameraTest.value ||
+    !safePreviewLease.value ||
+    !cameraFeedLive.value ||
+    !selectedDeviceMatchesAgent.value ||
+    statusSignalLost.value ||
+    status?.frame_fresh !== true ||
+    status.attendance_suppressed === true ||
+    status.camera_observation?.face_count !== 1 ||
+    !candidate ||
+    typeof candidate.display_name !== 'string' ||
+    !candidate.display_name.trim() ||
+    typeof candidate.student_number !== 'string' ||
+    !Array.isArray(candidate.class_names) ||
+    !candidate.class_names.every((name) => typeof name === 'string')
+  )
+    return null
+  return candidate
+})
+const identityMessage = computed(() => {
+  if (!cameraFeedLive.value) return 'Menunggu gambar kamera langsung.'
+  if (previewStatus.value?.attendance_suppressed)
+    return 'Mode uji aktif. Tutup sesi uji untuk melanjutkan preview identitas.'
+  if ((cameraObservation.value?.face_count ?? 0) > 1)
+    return 'Satu siswa menghadap kamera agar identitas tidak tertukar.'
+  if (identityCandidate.value) return 'Wajah cocok dengan template siswa terdaftar.'
+  switch (previewStatus.value?.identity_state) {
+    case 'waiting_for_calibration':
+      return 'Kalibrasi pengenalan belum tersedia.'
+    case 'empty_gallery':
+      return 'Belum ada siswa terdaftar dengan template yang sesuai.'
+    case 'loading_gallery':
+      return 'Memuat galeri identitas siswa.'
+    default:
+      return 'Arahkan wajah ke kamera. Identitas hanya muncul setelah pencocokan yang meyakinkan.'
+  }
+})
 const previewImage = ref<HTMLImageElement | null>(null)
 const faceMesh = useFaceLandmarks(previewImage, cameraFeedLive)
 // The agent's sparse recognition landmarks are not a visual face mesh.
@@ -474,7 +544,7 @@ async function openPreviewSession(deviceId: string): Promise<string> {
   const accessToken = auth.getValidAccessToken()
   if (!accessToken) throw new Error('Sesi login sudah berakhir. Masuk kembali lalu buka preview.')
   const response = await fetchWithPreviewTimeout(
-    `${previewBaseUrl.value}/v1/session?purpose=camera-preview`,
+    `${previewBaseUrl.value}/v1/session?purpose=${isCameraTest.value ? 'camera-preview' : 'identity-preview'}`,
     {
       method: 'POST',
       headers: {
@@ -496,10 +566,13 @@ async function openPreviewSession(deviceId: string): Promise<string> {
   const result = response.data as {
     preview_token?: unknown
     attendance_suppressed?: unknown
+    identity_preview?: unknown
   } | null
   const token = result?.preview_token
-  if (result?.attendance_suppressed !== true) {
-    if (typeof token === 'string' && token.trim()) closePreviewSession(token)
+  if (
+    isCameraTest.value ? result?.attendance_suppressed !== true : result?.identity_preview !== true
+  ) {
+    if (typeof token === 'string' && token.trim()) void closePreviewSession(token)
     throw new PreviewUnsafeAgentError(SAFE_PREVIEW_UPGRADE_MESSAGE)
   }
   if (typeof token !== 'string' || !token.trim()) {
@@ -521,13 +594,13 @@ function renewPreviewSession(generation: number, rejectedToken?: string): Promis
   const promise = openPreviewSession(deviceId).then(
     (token) => {
       if (stopped || generation !== feedGeneration) {
-        if (token !== previewToken.value) closePreviewSession(token)
+        if (token !== previewToken.value) void closePreviewSession(token)
         return null
       }
       const previous = previewToken.value
       previewToken.value = token
       safePreviewLease.value = true
-      if (previous && previous !== token) closePreviewSession(previous)
+      if (previous && previous !== token) void closePreviewSession(previous)
       return token
     },
     (error: unknown) => {
@@ -537,7 +610,7 @@ function renewPreviewSession(generation: number, rejectedToken?: string): Promis
         previewToken.value = null
         stopStatusPolling()
         resetPreviewFeed()
-        if (previous) closePreviewSession(previous)
+        if (previous) void closePreviewSession(previous)
         isStarting.value = false
         unsafePreviewAgent.value = error instanceof PreviewUnsafeAgentError
         previewDeviceConflict.value = error instanceof PreviewDeviceMismatchError
@@ -611,6 +684,9 @@ async function refreshStatus(): Promise<void> {
     frame_age_ms: status.frame_age_ms,
     recognition_state: status.recognition_state,
     camera_observation: status.camera_observation,
+    identity_candidate: !isCameraTest.value ? status.identity_candidate : null,
+    identity_state: status.identity_state,
+    attendance_suppressed: status.attendance_suppressed,
   }
   statusSignalLost.value = false
   clearStatusWatchdog()
@@ -748,9 +824,9 @@ function clearInitialPreviewRetry(): void {
   initialRetryTimer = undefined
 }
 
-function closePreviewSession(token: string): void {
+async function closePreviewSession(token: string): Promise<void> {
   if (!previewBaseUrl.value) return
-  void fetch(`${previewBaseUrl.value}/v1/session`, {
+  await fetch(`${previewBaseUrl.value}/v1/session`, {
     method: 'DELETE',
     headers: { 'X-Presensi-Preview-Token': token },
     keepalive: true,
@@ -776,7 +852,7 @@ async function startInitialPreview(): Promise<void> {
   try {
     const token = await openPreviewSession(deviceId)
     if (stopped || generation !== feedGeneration) {
-      if (token !== previewToken.value) closePreviewSession(token)
+      if (token !== previewToken.value) void closePreviewSession(token)
       return
     }
     previewToken.value = token
@@ -831,7 +907,7 @@ onBeforeUnmount(() => {
   clearLocalJpegWatchdog()
   if (reconnectTimer) clearTimeout(reconnectTimer)
   if (frameUrl.value) URL.revokeObjectURL(frameUrl.value)
-  if (previewToken.value) closePreviewSession(previewToken.value)
+  if (previewToken.value) void closePreviewSession(previewToken.value)
   previewToken.value = null
 })
 </script>
@@ -846,7 +922,11 @@ onBeforeUnmount(() => {
     <UiPageHeader
       eyebrow="AI_EDGE · perangkat kamera"
       title="Preview Kamera Presensi"
-      description="Uji deteksi wajah dan kualitas gambar tanpa mengenali siswa atau mencatat presensi."
+      :description="
+        isCameraTest
+          ? 'Uji deteksi wajah dan kualitas gambar tanpa mengenali siswa atau mencatat presensi.'
+          : 'Kenali siswa terdaftar dari seluruh kelas aktif. Preview identitas terpisah dari pencatatan presensi.'
+      "
     >
       <template #actions>
         <UiBadge :tone="previewStatus?.camera_open ? 'present' : 'neutral'">
@@ -871,6 +951,34 @@ onBeforeUnmount(() => {
         </UiButton>
       </template>
     </UiPageHeader>
+    <div
+      v-if="!isFullscreen"
+      class="camera-preview-view__modes"
+      role="group"
+      aria-label="Mode kamera"
+    >
+      <UiButton
+        :variant="isCameraTest ? 'secondary' : 'primary'"
+        type="button"
+        :aria-pressed="!isCameraTest"
+        @click="switchPreviewMode('identity')"
+        >Preview identitas</UiButton
+      >
+      <UiButton
+        :variant="isCameraTest ? 'primary' : 'secondary'"
+        type="button"
+        :aria-pressed="isCameraTest"
+        @click="switchPreviewMode('test')"
+        >Uji kamera</UiButton
+      >
+      <p>
+        {{
+          isCameraTest
+            ? 'Mode uji menjeda presensi otomatis selama aktif.'
+            : 'Preview tidak mencatat presensi. Jika sesi dibuka, proses presensi berjalan terpisah.'
+        }}
+      </p>
+    </div>
     <UiCard
       v-if="!isFullscreen"
       title="Perangkat kamera"
@@ -1045,10 +1153,41 @@ onBeforeUnmount(() => {
             Coba ulang garis bantu
           </UiButton>
         </div>
-        <figcaption>Uji kamera tidak menyimpan video atau mencatat presensi.</figcaption>
+        <figcaption>
+          {{
+            isCameraTest
+              ? 'Uji kamera tidak menyimpan video atau mencatat presensi.'
+              : 'Identitas ditampilkan sementara untuk operator; tidak menyimpan video atau hasil preview.'
+          }}
+        </figcaption>
       </figure>
 
-      <aside class="camera-preview-view__identity" aria-label="Status uji kamera">
+      <aside
+        v-if="!isCameraTest"
+        class="camera-preview-view__identity"
+        aria-label="Identitas siswa"
+        data-testid="identity-preview"
+      >
+        <p class="master-data__eyebrow">Preview identitas</p>
+        <h3>Identitas siswa</h3>
+        <p role="status">{{ identityMessage }}</p>
+        <dl v-if="identityCandidate" data-testid="preview-identity-match">
+          <div>
+            <dt>Nama</dt>
+            <dd>{{ identityCandidate.display_name }}</dd>
+          </div>
+          <div>
+            <dt>NIS/NISN</dt>
+            <dd>{{ identityCandidate.student_number }}</dd>
+          </div>
+          <div>
+            <dt>Kelas</dt>
+            <dd>{{ identityCandidate.class_names.join(', ') || '-' }}</dd>
+          </div>
+        </dl>
+        <p>Hasil presensi hanya dikonfirmasi melalui kiosk.</p>
+      </aside>
+      <aside v-else class="camera-preview-view__identity" aria-label="Status uji kamera">
         <p class="master-data__eyebrow">Mode uji</p>
         <h3>Uji kamera</h3>
         <p>Hanya mendeteksi wajah dan kualitas gambar, tanpa pencocokan identitas.</p>
@@ -1071,6 +1210,17 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.camera-preview-view__modes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+.camera-preview-view__modes p {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 0.875rem;
+}
 .camera-preview-view__stale-frame {
   opacity: 0.4;
 }

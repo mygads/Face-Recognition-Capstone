@@ -5449,3 +5449,55 @@ def test_camera_test_lease_discards_attendance_across_both_transitions(
         assert outbox.counts() == (1, 0)
     finally:
         outbox.close()
+
+
+def test_identity_preview_uses_separate_calibrated_gallery_and_never_enqueues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = load_config(
+        EXAMPLE_CONFIG, environ={"PRESENSI_EDGE_DEVICE_ID": str(DEVICE_ID)}
+    )
+    config = replace(
+        config,
+        recognition=replace(
+            config.recognition, min_top1_similarity=0.5, min_top1_top2_margin=0.1
+        ),
+    )
+    payload = sample_bundle_payload(model_version=config.models.version)
+    roster = payload["roster"]
+    assert isinstance(roster, list)
+    roster[0]["class_names"] = ["Synthetic Class"]
+    api = Mock()
+    api.fetch_identity_preview_gallery.return_value = payload
+    attendance = Mock()
+    diagnostic = Mock()
+    diagnostic.process.return_value = TrackDecision(
+        track_id="identity",
+        state="accepted",
+        decision=RecognitionDecision(
+            outcome="matched", student_id=STUDENT_ID, confidence=0.95, margin=0.1
+        ),
+        observation_count=1,
+    )
+    outbox = EventOutbox(tmp_path / "identity-preview.sqlite3", max_pending=10)
+    service = EdgeService(config, Mock(), api, outbox, attendance, lambda: {})
+    assert service.preview is not None
+    try:
+        service.preview._open_identity_session("synthetic-lease", "synthetic-operator")
+        monkeypatch.setattr(service, "_create_identity_recognizer", lambda: diagnostic)
+        service._refresh_identity_gallery()
+        service._process_identity_frame(object())
+        assert service.preview._identity_candidate == {
+            "display_name": "Synthetic Student",
+            "student_number": "SYN-01",
+            "class_names": ["Synthetic Class"],
+        }
+        assert "identity_candidate" not in service.preview.status()
+        attendance.process.assert_not_called()
+        assert outbox.counts()[0] == 0
+        service.preview._close_session("synthetic-lease")
+        service._refresh_identity_gallery()
+        assert service._identity_snapshot is None
+        assert service.preview._identity_candidate is None
+    finally:
+        outbox.close()

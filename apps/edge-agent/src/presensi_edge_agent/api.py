@@ -132,6 +132,7 @@ class CoreApiClient:
         payload: dict[str, object] | None = None,
         authenticated: bool = True,
         honor_retry_after: bool = False,
+        operator_token: str | None = None,
     ) -> httpx.Response:
         headers: dict[str, str] = {}
         if authenticated:
@@ -140,6 +141,8 @@ class CoreApiClient:
                 raise ApiCallError(401, retryable=True)
             headers["Authorization"] = f"Bearer {token}"
             headers["X-Device-ID"] = str(self.device_id)
+        if operator_token is not None:
+            headers["X-Presensi-Operator-Token"] = operator_token
         try:
             response = self._client.request(
                 method,
@@ -318,6 +321,37 @@ class CoreApiClient:
         if not isinstance(payload, dict):
             raise ApiCallError(response.status_code, retryable=False)
         return cast(dict[str, Any], payload)
+
+    def fetch_identity_preview_gallery(
+        self, operator_token: str, *, access_only: bool = False
+    ) -> dict[str, Any]:
+        version = quote(str(self._heartbeat_metadata.get("model_version", "")), safe="")
+        response = self._request(
+            "GET",
+            f"/api/v1/devices/{self.device_id}/identity-preview-gallery"
+            f"?model_name=opencv-zoo-sface&model_version={version}"
+            f"&access_only={'true' if access_only else 'false'}",
+            operator_token=operator_token,
+        )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise ApiCallError(response.status_code, retryable=False) from exc
+        if not isinstance(payload, dict):
+            raise ApiCallError(response.status_code, retryable=False)
+        return cast(dict[str, Any], payload)
+
+    def authorize_identity_preview(self, operator_token: str) -> bool:
+        try:
+            payload = self.fetch_identity_preview_gallery(
+                operator_token, access_only=True
+            )
+            return (
+                payload.get("device_id") == str(self.device_id)
+                and payload.get("roster") == []
+            )
+        except ApiCallError:
+            return False
 
     def discover_active_sessions(self) -> list[dict[str, Any]]:
         response = self._request(

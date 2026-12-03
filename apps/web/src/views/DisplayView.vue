@@ -100,6 +100,32 @@ const pin = ref('')
 const display = ref<PublicDisplay | null>(null)
 const live = ref<KioskLiveUpdate | null>(null)
 const spotlight = ref<KioskLiveSpotlight | null>(null)
+const receiptName = computed(() => {
+  const receipt = spotlight.value
+  if (!receipt) return ''
+  return deviceId.value && receipt.student_number
+    ? receipt.full_name
+    : shortDisplayName(receipt.full_name)
+})
+const receiptDateTime = computed(() => {
+  const value = spotlight.value?.attendance_at ?? spotlight.value?.recorded_at
+  if (!value) return '-'
+  const date = new Date(value)
+  if (!Number.isFinite(date.getTime())) return '-'
+  return (
+    new Intl.DateTimeFormat('id-ID', {
+      timeZone: 'Asia/Jakarta',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).format(date) + ' WIB'
+  )
+})
+
 const SPOTLIGHT_WINDOW_MS = 4000
 let spotlightTimer: ReturnType<typeof setTimeout> | undefined
 let spotlightSessionId: string | null = null
@@ -129,10 +155,7 @@ function updateSpotlight(update: KioskLiveUpdate | null): void {
     return
   }
   const isRepeat = candidate.already_recorded === true
-  if (
-    isRepeat &&
-    (!deviceId.value || update.status !== 'active' || !candidate.recognition_event_id)
-  ) {
+  if (isRepeat && (!deviceId.value || !candidate.recognition_event_id)) {
     clearSpotlight()
     return
   }
@@ -814,8 +837,10 @@ function toLive(snapshot: KioskDisplaySnapshot): KioskLiveUpdate {
     late_count: late,
     waiting_count: Math.max(total - present - late, 0),
     total_roster: total,
-    spotlight: hasPairedSpotlight
-      ? (snapshot.spotlight ?? null)
+    spotlight: deviceId.value
+      ? hasPairedSpotlight
+        ? (snapshot.spotlight ?? null)
+        : null
       : latest
         ? {
             full_name: latest.full_name,
@@ -2034,7 +2059,7 @@ onBeforeUnmount(() => {
             <p class="kiosk__date">{{ dateLine }}</p>
             <p class="kiosk__avatar" aria-hidden="true">
               {{
-                shortDisplayName(spotlight.full_name)
+                receiptName
                   .split(' ')
                   .map((w) => w[0])
                   .join('')
@@ -2042,7 +2067,14 @@ onBeforeUnmount(() => {
                   .toUpperCase()
               }}
             </p>
-            <p class="kiosk__name">{{ shortDisplayName(spotlight.full_name) }}</p>
+            <p class="kiosk__name">{{ receiptName }}</p>
+            <p
+              v-if="deviceId && spotlight.student_number"
+              class="kiosk__muted"
+              data-testid="display-receipt-number"
+            >
+              NIS/NISN {{ spotlight.student_number }}
+            </p>
             <UiBadge :tone="spotlight.status === 'late' ? 'late' : 'present'">
               {{
                 spotlight.already_recorded
@@ -2052,22 +2084,20 @@ onBeforeUnmount(() => {
                     : 'HADIR'
               }}
             </UiBadge>
-            <dl
-              v-if="!spotlight.already_recorded && spotlight.status === 'late'"
-              class="kiosk__facts"
-            >
+            <dl class="kiosk__facts">
               <div>
-                <dt>Waktu Kedatangan</dt>
-                <dd>{{ formatRecordedTime(spotlight.recorded_at) }} WIB</dd>
+                <dt>{{ spotlight.already_recorded ? 'Presensi pertama' : 'Waktu presensi' }}</dt>
+                <dd data-testid="display-receipt-datetime">{{ receiptDateTime }}</dd>
               </div>
               <div>
-                <dt>Status</dt>
-                <dd>Terlambat</dd>
+                <dt>Status kehadiran</dt>
+                <dd data-testid="display-receipt-status">
+                  {{ spotlight.status === 'late' ? 'Terlambat' : 'Tepat waktu' }}
+                </dd>
               </div>
             </dl>
             <p v-if="spotlight.already_recorded" class="kiosk__muted">
-              Presensi tercatat pukul {{ formatRecordedTime(spotlight.recorded_at) }} WIB. Tidak ada
-              catatan baru.
+              Siswa sudah melakukan presensi pada {{ receiptDateTime }}. Catatan awal tidak diubah.
             </p>
             <p v-else-if="spotlight.status === 'late'" class="kiosk__muted">
               {{

@@ -872,6 +872,8 @@ export async function rotatePublicDisplaySession(
 
 export interface KioskLiveSpotlight {
   full_name: string
+  student_number?: string | null
+  attendance_at?: string | null
   status: string
   recorded_at: string | null
   recognition_event_id: string | null
@@ -1401,7 +1403,19 @@ export async function getKioskDisplay(
       params: { query: { light }, header: { authorization: `Bearer ${token}` } },
       signal: requestSignal,
     })
-    return unwrap(result)
+    const snapshot = unwrap(result)
+    const spotlight = snapshot.spotlight
+    return {
+      ...snapshot,
+      spotlight: spotlight
+        ? {
+            ...spotlight,
+            recorded_at: spotlight.recorded_at ?? null,
+            recognition_event_id: spotlight.recognition_event_id ?? null,
+            source: spotlight.source ?? null,
+          }
+        : null,
+    }
   }, signal)
 }
 
