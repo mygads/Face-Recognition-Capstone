@@ -20,9 +20,19 @@ def test_dev_up_runs_migrations_roles_and_bootstrap_after_compose(
     monkeypatch.setattr(dev_runner, "run", lambda command: calls.append(command) or 0)
     monkeypatch.setattr("sys.argv", ["scripts/dev.py", "dev-up"])
 
+    monkeypatch.delenv("PRESENSI_LOCAL_AI_PROFILE", raising=False)
     assert dev_runner.main() == 0
-    assert calls[0] == ["docker", "compose", "up", "--build", "--detach"]
-    assert calls[1] == [
+    assert dev_runner.os.environ["PRESENSI_LOCAL_AI_PROFILE"] == "edge"
+    assert calls[0] == [
+        "docker",
+        "compose",
+        "--profile",
+        "central",
+        "stop",
+        "ai-service",
+    ]
+    assert calls[1] == ["docker", "compose", "up", "--build", "--detach"]
+    assert calls[2] == [
         "docker",
         "compose",
         "run",
@@ -32,9 +42,9 @@ def test_dev_up_runs_migrations_roles_and_bootstrap_after_compose(
         "upgrade",
         "head",
     ]
-    assert calls[2][-1] == "presensi_api.db.seed_roles"
-    assert calls[3][-1] == "presensi_api.auth.bootstrap_admin"
-    assert calls[4] == [
+    assert calls[3][-1] == "presensi_api.db.seed_roles"
+    assert calls[4][-1] == "presensi_api.auth.bootstrap_admin"
+    assert calls[5] == [
         "docker",
         "compose",
         "up",
@@ -159,6 +169,8 @@ def test_named_down_targets_project_without_removing_volumes(
             "--profile",
             "central",
             "--profile",
+            "web-central",
+            "--profile",
             "web-container",
             "down",
         ]
@@ -202,5 +214,37 @@ def test_invalid_project_stops_before_environment_setup(
         "sys.argv", ["scripts/dev.py", "dev-up", "--compose-project", "Lab/A"]
     )
 
+    with raises(SystemExit, match="2"):
+        dev_runner.main()
+
+
+def test_web_central_starts_only_selected_profile(monkeypatch: MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setenv("PRESENSI_LOCAL_AI_PROFILE", "central")
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: None)
+    monkeypatch.setattr(dev_runner, "run", lambda command: calls.append(command) or 0)
+    monkeypatch.setattr("sys.argv", ["scripts/dev.py", "dev-up", "--web-central"])
+
+    assert dev_runner.main() == 0
+    assert dev_runner.os.environ["PRESENSI_LOCAL_AI_PROFILE"] == "web-central"
+    assert calls[0] == [
+        "docker",
+        "compose",
+        "--profile",
+        "web-central",
+        "up",
+        "--build",
+        "--detach",
+    ]
+    assert calls[-1][:5] == ["docker", "compose", "--profile", "web-central", "up"]
+    assert all("central" not in command for command in calls)
+    assert calls[1][-3:] == ["alembic", "upgrade", "head"]
+
+
+def test_multiple_ai_profiles_rejected_before_setup(monkeypatch: MonkeyPatch) -> None:
+    monkeypatch.setattr(dev_runner, "ensure_env_file", lambda: fail("env setup called"))
+    monkeypatch.setattr(
+        "sys.argv", ["scripts/dev.py", "dev-up", "--central", "--web-central"]
+    )
     with raises(SystemExit, match="2"):
         dev_runner.main()
