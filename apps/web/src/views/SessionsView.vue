@@ -979,6 +979,12 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       description="Buka sesi, pantau kehadiran, dan tinjau sesi yang sudah selesai."
     >
       <template #actions>
+        <RouterLink
+          v-if="canOperateSessions"
+          :to="{ name: 'browser-camera-test' }"
+          class="st-btn st-btn--secondary"
+          >Uji kamera browser (lokal)</RouterLink
+        >
         <UiButton variant="secondary" :disabled="isLoading" @click="reload">Muat ulang</UiButton>
       </template>
     </UiPageHeader>

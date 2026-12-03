@@ -16,6 +16,7 @@ import {
   type CaptureReceipt,
 } from '../api/browserCapture'
 import { captureFrameBurst, delay } from '../utils/browserCaptureFrames'
+import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
 const route = useRoute()
 const auth = useAuthStore()
@@ -26,6 +27,10 @@ const stream = shallowRef<MediaStream | null>(null)
 const lease = shallowRef<CaptureLease | null>(null)
 const enabled = ref(false)
 const agreed = ref(false)
+const diagnosticMode = ref(false)
+const diagnosticOnly = computed(() => route.name === 'browser-camera-test')
+const needsManualRetry = ref(false)
+let retryInterrupted = false
 const starting = ref(false)
 const scanning = ref(false)
 const available = ref(false)
@@ -94,6 +99,8 @@ async function stop(text = 'Kamera dihentikan.') {
   const previous = lease.value
   lease.value = null
   enabled.value = false
+  diagnosticMode.value = false
+  needsManualRetry.value = false
   scanning.value = false
   starting.value = false
   stream.value?.getTracks().forEach((track) => track.stop())
@@ -126,9 +133,15 @@ async function renew(active: number) {
   }
 }
 
-async function start() {
-  if (!available.value || !agreed.value || starting.value || enabled.value || document.hidden)
+async function start(localTest = false) {
+  if (
+    (!localTest && (!available.value || !agreed.value || diagnosticOnly.value)) ||
+    starting.value ||
+    enabled.value ||
+    document.hidden
+  )
     return
+  diagnosticMode.value = localTest
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     error.value = 'Kamera membutuhkan HTTPS atau localhost dan browser yang mendukung.'
     return
@@ -157,12 +170,14 @@ async function start() {
     video.value.srcObject = media
     await video.value.play()
     if (active !== generation) return
-    const opened = await openCaptureLease(sessionId.value, signal)
-    if (!mounted || active !== generation) {
-      void closeCaptureLease(opened.id).catch(() => undefined)
-      return
+    if (!localTest) {
+      const opened = await openCaptureLease(sessionId.value, signal)
+      if (!mounted || active !== generation) {
+        void closeCaptureLease(opened.id).catch(() => undefined)
+        return
+      }
+      lease.value = opened
     }
-    lease.value = opened
     cameras.value = (await navigator.mediaDevices.enumerateDevices()).filter(
       (device) => device.kind === 'videoinput',
     )
@@ -177,8 +192,10 @@ async function start() {
       )
     enabled.value = true
     armed.value = true
-    notice.value = 'Kamera siap.'
-    renewTimer = setInterval(() => void renew(active), 30000)
+    notice.value = localTest
+      ? 'Uji lokal aktif. Tidak ada gambar atau presensi dikirim ke server.'
+      : 'Kamera siap.'
+    if (!localTest) renewTimer = setInterval(() => void renew(active), 30000)
   } catch (err) {
     if (active === generation) {
       error.value = message(err)
@@ -212,6 +229,7 @@ async function scan() {
   const current = lease.value
   if (
     !enabled.value ||
+    diagnosticMode.value ||
     scanning.value ||
     !armed.value ||
     !current ||
@@ -223,32 +241,54 @@ async function scan() {
   const active = generation
   const signal = controller.signal
   scanning.value = true
+  retryInterrupted = false
+  needsManualRetry.value = false
   armed.value = false
   error.value = ''
   receipt.value = null
   if (receiptTimer) clearTimeout(receiptTimer)
   try {
-    const attempt = crypto.randomUUID()
-    const bytes = await captureFrameBurst(video.value, current.frames_per_attempt ?? 5, signal)
-    if (active !== generation) return
-    let result: CaptureReceipt
-    try {
-      result = await sendCaptureAttempt(current.id, attempt, bytes, signal)
-    } catch (err) {
-      signal.throwIfAborted()
-      if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
-      result = await resolveReceipt(current.id, attempt, signal)
-    }
-    if (result.outcome === 'checking') result = await resolveReceipt(current.id, attempt, signal)
+    const result = await retryExplicitBusy(
+      async () => {
+        const attempt = crypto.randomUUID()
+        if (!video.value) throw new Error('Kamera tidak tersedia.')
+        const bytes = await captureFrameBurst(video.value, current.frames_per_attempt ?? 5, signal)
+        signal.throwIfAborted()
+        let result: CaptureReceipt
+        try {
+          result = await sendCaptureAttempt(current.id, attempt, bytes, signal)
+        } catch (err) {
+          signal.throwIfAborted()
+          if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
+          result = await resolveReceipt(current.id, attempt, signal)
+        }
+        return result.outcome === 'checking'
+          ? await resolveReceipt(current.id, attempt, signal)
+          : result
+      },
+      signal,
+      () =>
+        active === generation &&
+        enabled.value &&
+        lease.value?.id === current.id &&
+        !document.hidden &&
+        !retryInterrupted &&
+        landmarks.state.value === 'ready' &&
+        faceCount.value === 1,
+      () => {
+        notice.value = 'Server sibuk. Menunggu sebentar untuk mencoba ulang.'
+      },
+    )
     if (active !== generation) return
     receipt.value = result
+    needsManualRetry.value = result.outcome === 'busy'
     if (result.outcome === 'session_closed') {
       await stop('Sesi sudah ditutup.')
       return
     }
     notice.value =
       result.outcome === 'busy'
-        ? 'Server sedang sibuk. Coba lagi setelah area kamera kosong.'
+        ? 'Server sedang sibuk. Siapkan peserta untuk pemindaian ulang.'
         : result.outcome === 'unavailable'
           ? 'AI belum siap. Gunakan presensi manual bila diperlukan.'
           : result.outcome === 'retry'
@@ -272,11 +312,16 @@ async function scan() {
 }
 
 watch(landmarks.faces, () => {
-  if (!enabled.value || scanning.value || landmarks.state.value !== 'ready') return
+  if (scanning.value && faceCount.value !== 1) retryInterrupted = true
+  if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
+    return
   if (faceCount.value === 0) {
     stable.value = 0
     absent.value++
-    if (absent.value >= 2) armed.value = true
+    if (absent.value >= 2) {
+      armed.value = true
+      needsManualRetry.value = false
+    }
   } else {
     absent.value = 0
     stable.value = faceCount.value === 1 ? stable.value + 1 : 0
@@ -306,16 +351,25 @@ async function fullscreen() {
     error.value = 'Mode layar penuh tidak tersedia pada browser ini.'
   }
 }
-onMounted(async () => {
-  document.addEventListener('visibilitychange', visibilityChanged)
+async function refreshCapabilities() {
+  available.value = false
+  const active = generation
   try {
+    if (diagnosticOnly.value) return
     const capabilities = await getCaptureCapabilities()
-    if (!mounted) return
+    if (!mounted || active !== generation || diagnosticOnly.value) return
     available.value = capabilities.enabled
     if (!available.value) notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
   } catch (err) {
-    if (mounted) error.value = message(err)
+    if (mounted && active === generation) error.value = message(err)
   }
+}
+onMounted(() => {
+  document.addEventListener('visibilitychange', visibilityChanged)
+  void refreshCapabilities()
+})
+watch(diagnosticOnly, () => {
+  void refreshCapabilities()
 })
 onBeforeUnmount(() => {
   mounted = false
@@ -329,25 +383,36 @@ onBeforeUnmount(() => {
     <header class="capture-header">
       <div>
         <p class="eyebrow">AI WEB CENTRAL</p>
-        <h1>Presensi kamera browser</h1>
-        <p>Verifikasi langsung oleh server. Kamera hanya aktif selama Anda mengawasi peserta.</p>
+        <h1>{{ diagnosticOnly ? 'Uji kamera browser' : 'Presensi kamera browser' }}</h1>
+        <p>
+          {{
+            diagnosticOnly
+              ? 'Periksa kamera dan landmark di perangkat ini tanpa mengirim gambar atau mencatat presensi.'
+              : 'Verifikasi langsung oleh server. Kamera hanya aktif selama Anda mengawasi peserta.'
+          }}
+        </p>
       </div>
-      <RouterLink :to="{ name: 'session-detail', params: { sessionId } }"
+      <RouterLink v-if="!diagnosticOnly" :to="{ name: 'session-detail', params: { sessionId } }"
         >Kembali ke sesi / presensi manual</RouterLink
       >
+      <RouterLink v-else :to="{ name: 'sessions' }">Kembali ke sesi</RouterLink>
     </header>
     <div class="capture-controls">
-      <label
+      <label v-if="!diagnosticOnly"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan penggunaan biometrik telah
         disetujui dan pemindaian diawasi.</label
       >
       <div class="capture-buttons">
         <button
           type="button"
+          v-if="!diagnosticOnly"
           :disabled="!available || !agreed || starting || enabled"
-          @click="start"
+          @click="start(false)"
         >
           {{ starting ? 'Membuka kamera...' : 'Aktifkan kamera' }}
+        </button>
+        <button type="button" :disabled="starting || enabled" @click="start(true)">
+          Uji kamera saja
         </button>
         <button type="button" :disabled="!enabled && !starting" @click="stop()">Hentikan</button>
         <button type="button" @click="fullscreen">Layar penuh</button>
@@ -365,7 +430,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
       </div>
-      <label
+      <label v-if="!diagnosticOnly && !diagnosticMode"
         ><input v-model="autoScan" type="checkbox" :disabled="scanning" /> Pindai otomatis satu
         peserta pada satu waktu</label
       >
@@ -387,7 +452,18 @@ onBeforeUnmount(() => {
       </div>
       <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
         <p class="eyebrow">{{ enabled ? 'KAMERA AKTIF' : 'KAMERA NONAKTIF' }}</p>
-        <template v-if="receiptSuccess && receipt">
+        <template v-if="diagnosticMode && enabled">
+          <h2>Uji kamera lokal</h2>
+          <p>
+            {{ video?.videoWidth }} ? {{ video?.videoHeight }} ? {{ faceCount }} wajah terdeteksi
+            secara lokal.
+          </p>
+          <p>
+            Landmark: {{ landmarks.state.value === 'ready' ? 'siap' : 'memuat / tidak tersedia' }}.
+            Tidak mencatat presensi.
+          </p>
+        </template>
+        <template v-else-if="receiptSuccess && receipt">
           <h2>
             {{ receipt.outcome === 'recorded' ? 'Presensi berhasil' : 'Sudah melakukan presensi' }}
           </h2>
@@ -401,7 +477,7 @@ onBeforeUnmount(() => {
           <p>{{ notice }}</p>
         </template>
         <button
-          v-if="enabled"
+          v-if="enabled && !diagnosticMode"
           type="button"
           :disabled="scanning || !armed || (landmarks.state.value === 'ready' && faceCount !== 1)"
           @click="scan"
@@ -409,7 +485,13 @@ onBeforeUnmount(() => {
           Pindai peserta
         </button>
         <button
-          v-if="enabled && !scanning && !armed && landmarks.state.value !== 'ready'"
+          v-if="
+            enabled &&
+            !diagnosticMode &&
+            !scanning &&
+            !armed &&
+            (landmarks.state.value !== 'ready' || needsManualRetry)
+          "
           type="button"
           @click="armed = true"
         >

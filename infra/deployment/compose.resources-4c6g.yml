@@ -1,0 +1,37 @@
+# Runtime limits across the entire AI_WEB_CENTRAL application stack.
+# 2.5 + 0.75 + 0.5 + 0.25 = 4 vCPU; 3072 + 1024 + 1792 + 256 = 6144 MiB.
+# Apply last, after the production profile and optional frontend/tunnel overlays.
+services:
+  db:
+    cpus: 0.5
+    mem_limit: 1792m
+    memswap_limit: 1792m
+    shm_size: 128m
+  api:
+    cpus: 0.75
+    mem_limit: 1024m
+    memswap_limit: 1024m
+    environment:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PRESENSI_DB_POOL_SIZE: "5"
+      PRESENSI_DB_MAX_OVERFLOW: "5"
+  ai-service:
+    cpus: 2.5
+    mem_limit: 3072m
+    memswap_limit: 3072m
+    environment:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PRESENSI_ORT_INTRA_OP_THREADS: "1"
+      PRESENSI_WEB_AI_WORKERS: "2"
+  web:
+    cpus: 0.25
+    mem_limit: 256m
+    memswap_limit: 256m
+  migrate:
+    cpus: 0.75
+    mem_limit: 1024m
+    memswap_limit: 1024m

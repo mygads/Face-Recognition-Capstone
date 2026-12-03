@@ -256,6 +256,16 @@ export const routes: RouteRecordRaw[] = [
         },
       },
       {
+        path: 'browser-camera-test',
+        name: 'browser-camera-test',
+        component: BrowserCaptureView,
+        meta: {
+          title: 'Uji kamera browser',
+          requiredPermissions: ['session_operate'],
+          pageHeaderInView: true,
+        },
+      },
+      {
         path: 'sessions/:sessionId/capture',
         name: 'browser-capture',
         component: BrowserCaptureView,
