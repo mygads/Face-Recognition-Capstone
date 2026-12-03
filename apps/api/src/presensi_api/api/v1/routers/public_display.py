@@ -391,7 +391,7 @@ def _build_repeat_spotlight(
             original_event.outcome == "matched",
             Device.is_active.is_(True),
             Device.camera_enabled.is_(True),
-            Device.deployment_profile == "AI_EDGE",
+            Device.deployment_profile.in_(["AI_EDGE", "WEB_CAPTURE"]),
             Device.laboratory_id == lab_id,
             AttendanceSession.status.in_(["active", "manual_override"]),
             PracticumSchedule.laboratory_id == lab_id,

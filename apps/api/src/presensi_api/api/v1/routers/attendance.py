@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES
+from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.dependencies import require_permissions
 from presensi_api.api.security.roles import (
     AuthenticatedUser,
@@ -27,9 +27,11 @@ from presensi_api.attendance_manual import mark_manual_attendance
 from presensi_api.db.models import (
     AttendanceRecord,
     AttendanceSession,
+    Device,
     PracticumSchedule,
 )
 from presensi_api.db.session import get_db_session
+from presensi_api.deployment_profile import deployment_mode, native_profile_allowed
 from presensi_api.session_lifecycle import as_utc
 
 router = APIRouter(prefix="/attendance", tags=["attendance"])
@@ -61,6 +63,15 @@ def ingest_recognition_event(
     principal: AttendanceOperator,
     session: DbSession,
 ) -> RecognitionEventDecisionResponse:
+    device = session.get(Device, request.device_id)
+    if deployment_mode() == "web-central" or (
+        device is not None and not native_profile_allowed(device.deployment_profile)
+    ):
+        raise ApiProblem(
+            409,
+            "profile_inactive",
+            "Gunakan jalur presensi yang sesuai dengan profil aktif.",
+        )
     return decide_recognition_event(session, request, principal)
 
 

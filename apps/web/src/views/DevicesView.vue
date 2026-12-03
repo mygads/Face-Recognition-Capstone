@@ -52,7 +52,7 @@ import {
 type DeviceForm = {
   name: string
   laboratory_id: string
-  deployment_profile: 'AI_EDGE' | 'STB_GATEWAY'
+  deployment_profile: Device['deployment_profile']
   is_active: boolean
 }
 
@@ -138,9 +138,11 @@ const inventoryQuery = computed<Parameters<typeof listDevices>[0]>(() => ({
   offset: page.value * pageSize,
   search: search.value || undefined,
   deployment_profile: activeProfile.value
-    ? activeProfile.value === 'AI_CENTRAL'
-      ? 'STB_GATEWAY'
-      : 'AI_EDGE'
+    ? activeProfile.value === 'AI_WEB_CENTRAL'
+      ? 'WEB_CAPTURE'
+      : activeProfile.value === 'AI_CENTRAL'
+        ? 'STB_GATEWAY'
+        : 'AI_EDGE'
     : undefined,
   is_active: includeInactive.value ? undefined : true,
   health_status: statusFilter.value === 'all' ? undefined : statusFilter.value,
@@ -171,6 +173,7 @@ const setupDefaultsConnectionLabel = computed(() => {
 const canRegisterDevice = computed(() => {
   if (!canManage.value || isProfileLoading.value || profileReadError.value || !activeProfile.value)
     return false
+  if (activeProfile.value === 'AI_WEB_CENTRAL') return false
   return (
     activeProfile.value === 'AI_CENTRAL' ||
     (edgeRegistryState.value === 'ready' &&
@@ -366,7 +369,8 @@ const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize))
 
 const setupCommandState = computed(() => {
   const device = credentialDevice.value
-  if (!device || !issuedCredential.value) return { command: '', error: null }
+  if (!device || device.deployment_profile === 'WEB_CAPTURE' || !issuedCredential.value)
+    return { command: '', error: null }
   try {
     const coreOrigin = normalizeServerOrigin(coreApiUrl.value, 'URL Core API')
     validateConnectionOrigin(deviceConnectionMode.value, coreOrigin, 'URL Core API')
@@ -457,6 +461,7 @@ function warningStatusMessage(device: Device): string {
 }
 
 function profileLabel(profile: Device['deployment_profile']): string {
+  if (profile === 'WEB_CAPTURE') return 'Kamera browser'
   return profile === 'AI_EDGE' ? 'AI di Edge PC' : 'STB Gateway · AI central'
 }
 
@@ -793,6 +798,7 @@ async function submitForm(): Promise<void> {
 }
 
 function openCredential(device: Device): void {
+  if (device.deployment_profile === 'WEB_CAPTURE') return
   credentialDevice.value = device
   isEdgeSetupWizard.value = false
   isEdgeSetupMinimized.value = false
@@ -1156,7 +1162,11 @@ onBeforeUnmount(() => {
     <UiPageHeader
       eyebrow="Infrastruktur · perangkat kamera"
       title="Manajemen Perangkat & Kamera"
-      description="Daftarkan perangkat, siapkan agent, lalu pantau heartbeat dan kamera."
+      :description="
+        activeProfile === 'AI_WEB_CENTRAL'
+          ? 'Pantau stasiun browser yang otomatis terdaftar dari sesi presensi.'
+          : 'Daftarkan perangkat, siapkan agent, lalu pantau heartbeat dan kamera.'
+      "
     >
       <template #actions>
         <RouterLink
@@ -1534,7 +1544,11 @@ onBeforeUnmount(() => {
         <input v-model="includeInactive" type="checkbox" /> Tampilkan perangkat nonaktif
       </label>
     </div>
-    <p class="devices-view__camera-help">
+    <p v-if="activeProfile === 'AI_WEB_CENTRAL'" class="devices-view__camera-help">
+      Stasiun browser muncul otomatis saat operator membuka kamera pada sesi aktif. Tidak memerlukan
+      agent atau token perangkat.
+    </p>
+    <p v-else class="devices-view__camera-help">
       Resolusi dan FPS aktual berasal dari kamera pada host. Kualitas frame dan sampling diatur di
       AI &amp; kamera; resolusi/FPS diubah lewat wizard kamera pada host perangkat.
     </p>
@@ -1568,7 +1582,7 @@ onBeforeUnmount(() => {
             v-model="form.laboratory_id"
             required
             data-testid="register-device-lab"
-            :disabled="labOptionsState !== 'ready'"
+            :disabled="labOptionsState !== 'ready' || form.deployment_profile === 'WEB_CAPTURE'"
           >
             <option value="" disabled>Pilih laboratorium</option>
             <option v-if="retainedBinding" :value="retainedBinding.id">
@@ -1724,6 +1738,9 @@ onBeforeUnmount(() => {
           <td data-label="Kamera & kualitas">
             <strong>{{ isInventoryStale ? 'Sebelumnya: ' : '' }}{{ cameraLabel(device) }}</strong>
             <small v-if="isInventoryStale">Koneksi kamera terbaru belum terkonfirmasi.</small>
+            <small v-else-if="device.deployment_profile === 'WEB_CAPTURE'"
+              >Kamera dikelola melalui izin sesi browser.</small
+            >
             <small v-else-if="!device.last_seen_at">
               Menunggu agent terpasang dan kamera tersambung.
             </small>
@@ -1808,6 +1825,7 @@ onBeforeUnmount(() => {
                 }}
               </UiRowAction>
               <UiRowAction
+                v-if="device.deployment_profile !== 'WEB_CAPTURE'"
                 icon="key"
                 :disabled="!device.is_active"
                 :title="

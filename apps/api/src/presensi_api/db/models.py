@@ -211,15 +211,18 @@ class Device(UUIDPrimaryKey, TimestampMixin, Base):
     __tablename__ = "devices"
     __table_args__ = (
         CheckConstraint(
-            "device_type IN ('edge_pc', 'camera_gateway')", name="device_type"
+            "device_type IN ('edge_pc', 'camera_gateway', 'browser_camera')",
+            name="device_type",
         ),
         CheckConstraint(
-            "deployment_profile IN ('AI_EDGE', 'STB_GATEWAY')",
+            "deployment_profile IN ('AI_EDGE', 'STB_GATEWAY', 'WEB_CAPTURE')",
             name="deployment_profile",
         ),
         CheckConstraint(
             "(device_type = 'edge_pc' AND deployment_profile = 'AI_EDGE') OR "
-            "(device_type = 'camera_gateway' AND deployment_profile = 'STB_GATEWAY')",
+            "(device_type = 'camera_gateway' AND "
+            "deployment_profile = 'STB_GATEWAY') OR "
+            "(device_type = 'browser_camera' AND deployment_profile = 'WEB_CAPTURE')",
             name="deployment_profile_matches_type",
         ),
         CheckConstraint(
@@ -753,3 +756,39 @@ class AuditLog(UUIDPrimaryKey, Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class BrowserCaptureLease(UUIDPrimaryKey, Base):
+    __tablename__ = "browser_capture_leases"
+    device_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("devices.id", ondelete="RESTRICT"), index=True
+    )
+    actor_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True
+    )
+    session_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("attendance_sessions.id", ondelete="RESTRICT")
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    active_attempt_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BrowserCaptureAttempt(UUIDPrimaryKey, Base):
+    __tablename__ = "browser_capture_attempts"
+    __table_args__ = (
+        CheckConstraint("state IN ('processing', 'finished', 'failed')", name="state"),
+    )
+    lease_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("browser_capture_leases.id", ondelete="CASCADE"),
+        index=True,
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(64))

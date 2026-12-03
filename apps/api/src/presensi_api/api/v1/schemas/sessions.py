@@ -25,6 +25,7 @@ class AttendanceSessionResponse(ApiSchema):
     opened_at: AwareDatetime
     closed_at: AwareDatetime | None
     grace_period_minutes: int
+    browser_capture_available: bool = False
     student_count: int = Field(ge=0)
     subject: str
     class_name: str
@@ -73,7 +74,7 @@ class SessionAttendanceSummary(ApiSchema):
 class SessionDashboardDevice(ApiSchema):
     id: UUID
     name: str
-    device_type: Literal["edge_pc", "camera_gateway"]
+    device_type: Literal["edge_pc", "camera_gateway", "browser_camera"]
     is_online: bool
     health_status: Literal["online", "offline", "warning"]
     camera_status: Literal["unknown", "online", "offline", "error", "disabled"]

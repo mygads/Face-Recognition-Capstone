@@ -7,6 +7,8 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from recognition_core.browser_protocol import MAX_BURST_BYTES
+
 
 class SecurityConfigurationError(ValueError):
     """Raised when HTTP security settings are malformed or unsafe."""
@@ -134,6 +136,14 @@ class RequestBodySizeLimitMiddleware:
             await self.app(scope, receive, send)
             return
 
+        path = scope.get("path", "")
+        max_bytes = (
+            min(self.max_bytes, MAX_BURST_BYTES)
+            if scope.get("method") == "POST"
+            and path.startswith("/api/v1/browser-capture/leases/")
+            and "/attempts/" in path
+            else self.max_bytes
+        )
         content_length = next(
             (
                 value.decode("latin-1")
@@ -151,7 +161,7 @@ class RequestBodySizeLimitMiddleware:
             if declared_length < 0:
                 await self._send_error(scope, receive, send, 400, "bad_request")
                 return
-            if declared_length > self.max_bytes:
+            if declared_length > max_bytes:
                 await self._send_error(scope, receive, send, 413, "file_too_large")
                 return
 
@@ -163,7 +173,7 @@ class RequestBodySizeLimitMiddleware:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > max_bytes:
                     raise RequestBodyTooLarge
             return message
 

@@ -117,8 +117,8 @@ class DeviceResponse(ApiSchema):
     laboratory_code: str
     laboratory_name: str
     name: str
-    device_type: Literal["edge_pc", "camera_gateway"]
-    deployment_profile: Literal["AI_EDGE", "STB_GATEWAY"]
+    device_type: Literal["edge_pc", "camera_gateway", "browser_camera"]
+    deployment_profile: Literal["AI_EDGE", "STB_GATEWAY", "WEB_CAPTURE"]
     app_version: str | None
     model_version: str | None
     camera_status: Literal["unknown", "online", "offline", "error", "disabled"]

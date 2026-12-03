@@ -21,6 +21,7 @@ const ProfileView = () => import('../views/ProfileView.vue')
 const ReportsView = () => import('../views/ReportsView.vue')
 const ScheduleView = () => import('../views/ScheduleView.vue')
 const SessionsView = () => import('../views/SessionsView.vue')
+const BrowserCaptureView = () => import('../views/BrowserCaptureView.vue')
 const AiSetupView = () => import('../views/AiSetupView.vue')
 const CameraPreviewView = () => import('../views/CameraPreviewView.vue')
 const MyClassesView = () => import('../views/MyClassesView.vue')
@@ -252,6 +253,16 @@ export const routes: RouteRecordRaw[] = [
           title: 'Sesi presensi',
           description: 'Operasional pertemuan: buka, pantau, tutup.',
           requiredPermissions: ['session_view'],
+        },
+      },
+      {
+        path: 'sessions/:sessionId/capture',
+        name: 'browser-capture',
+        component: BrowserCaptureView,
+        meta: {
+          title: 'Presensi kamera browser',
+          requiredPermissions: ['session_operate'],
+          pageHeaderInView: true,
         },
       },
       {

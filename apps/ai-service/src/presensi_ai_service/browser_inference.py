@@ -1,0 +1,257 @@
+"""Private, bounded browser inference path. Only Core may submit a roster.
+
+There is no public identity lookup, no disk-backed frame queue and no browser
+authority over candidate IDs or attendance. Admission precedes decode.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
+from uuid import UUID
+
+from fastapi import APIRouter, Body, Header, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+from presensi_ai_service.config import AISettings
+from presensi_ai_service.image_decode import ImageDecodeError, decode_image_bytes
+from presensi_ai_service.inference import RecognitionRunner, build_model_runner
+from recognition_core.browser_protocol import MAX_FRAME_BYTES, unpack_internal
+from recognition_core.domain import FaceEmbedding, FrameObservation, GalleryEntry
+from recognition_core.opencv_models import SFaceModel
+from recognition_core.prepared_matching import PreparedExactMatcher
+
+MAX_TEMPLATES = 6000
+MAX_CACHED_TEMPLATES = 12000
+GALLERY_TTL = 30.0
+router = APIRouter(include_in_schema=False)
+
+
+class TemplateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    student_id: UUID
+    values: list[float] = Field(min_length=128, max_length=128, repr=False)
+
+
+class InternalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    station_id: UUID
+    session_id: UUID
+    attempt_id: UUID
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+    model_version: str = Field(min_length=1, max_length=80)
+    templates: list[TemplateInput] | None = Field(
+        default=None, max_length=MAX_TEMPLATES, repr=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedGallery:
+    entries: tuple[GalleryEntry, ...] = field(repr=False)
+    matcher: PreparedExactMatcher = field(repr=False)
+    expires: float
+
+
+class BrowserPool:
+    def __init__(self, settings: AISettings, workers: list[RecognitionRunner]) -> None:
+        if not workers:
+            raise ValueError("At least one model worker is required.")
+        self.settings = settings
+        self._available: queue.LifoQueue[RecognitionRunner] = queue.LifoQueue()
+        for worker in workers:
+            self._available.put_nowait(worker)
+        self._cache: OrderedDict[tuple[UUID, str], PreparedGallery] = OrderedDict()
+        self._lock = threading.Lock()
+        self._size = len(workers)
+
+    def prune(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for key in tuple(self._cache):
+                if self._cache[key].expires <= now:
+                    del self._cache[key]
+
+    def _gallery(self, data: InternalInput) -> PreparedGallery:
+        key = data.session_id, data.revision
+        self.prune()
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                self._cache.move_to_end(key)
+                return cached
+        if not data.templates:
+            raise HTTPException(409, "gallery_missing")
+        entries = tuple(
+            GalleryEntry(
+                student_id=item.student_id,
+                embedding=FaceEmbedding(
+                    values=tuple(item.values),
+                    model_name=SFaceModel.model_name,
+                    model_version=data.model_version,
+                    normalized=True,
+                ),
+            )
+            for item in data.templates
+        )
+        gallery = PreparedGallery(
+            entries, PreparedExactMatcher(entries), time.monotonic() + GALLERY_TTL
+        )
+        with self._lock:
+            # Cache only an exact revision and keep total memory bounded.
+            self._cache[key] = gallery
+            while (
+                len(self._cache) > 16
+                or sum(len(item.entries) for item in self._cache.values())
+                > MAX_CACHED_TEMPLATES
+            ):
+                self._cache.popitem(last=False)
+        return gallery
+
+    def infer(self, body: bytes) -> dict[str, Any]:
+        try:
+            runner = self._available.get_nowait()
+        except queue.Empty as exc:
+            raise HTTPException(
+                503, "inference_busy", headers={"Retry-After": "1"}
+            ) from exc
+        started = time.monotonic()
+        track_id: str | None = None
+        old_matcher = runner.pipeline.matcher
+        try:
+            try:
+                metadata, frames = unpack_internal(body)
+                data = InternalInput.model_validate(metadata)
+                if data.model_version != self.settings.model_version:
+                    raise HTTPException(409, "model_version_mismatch")
+                if len(frames) > self.settings.max_frames_per_burst:
+                    raise ValueError("Too many frames.")
+                gallery = self._gallery(data)
+                decoded = tuple(
+                    decode_image_bytes(
+                        raw,
+                        "image/jpeg",
+                        max_encoded_bytes=MAX_FRAME_BYTES,
+                        max_width=1280,
+                        max_height=1280,
+                        max_pixels=1280 * 960,
+                    )
+                    for raw in frames
+                )
+            except (ValueError, ImageDecodeError) as exc:
+                raise HTTPException(422, "invalid_burst") from exc
+            runner.pipeline.matcher = gallery.matcher
+            runner.pipeline.max_candidates = 2
+            runner.pipeline.require_single_face = True
+            track_id = f"{data.station_id}:{data.session_id}:{data.attempt_id}"
+            captured = datetime.now(UTC)
+            decision = None
+            for index, image in enumerate(decoded):
+                if (
+                    time.monotonic() - started
+                    >= self.settings.inference_timeout_seconds
+                ):
+                    raise HTTPException(504, "inference_timeout")
+                decision = runner.pipeline.process(
+                    image,
+                    gallery.entries,
+                    FrameObservation(
+                        track_id, captured + timedelta(milliseconds=100 * index)
+                    ),
+                )
+            if time.monotonic() - started >= self.settings.inference_timeout_seconds:
+                raise HTTPException(504, "inference_timeout")
+            assert decision is not None
+            result = decision.decision
+            accepted = (
+                decision.state == "accepted"
+                and result.outcome == "matched"
+                and result.student_id is not None
+                and result.liveness_score is not None
+                and self.settings.liveness_required
+                and self.settings.liveness_enabled
+            )
+            return {
+                "attempt_id": str(data.attempt_id),
+                "revision": data.revision,
+                "model_version": data.model_version,
+                "accepted": accepted,
+                "student_id": str(result.student_id) if accepted else None,
+                "confidence": result.confidence if accepted else None,
+                "margin": result.margin if accepted else None,
+                "liveness_score": result.liveness_score if accepted else None,
+                "reason": None if accepted else "face_not_verified",
+            }
+        finally:
+            # A timed-out HTTP caller does not release the worker until this
+            # synchronous inference actually ends. Never mix track evidence.
+            if track_id is not None:
+                runner.pipeline.temporal_decision.reset_track(track_id)
+                runner.pipeline.target_tracker.clear(track_id)
+            runner.pipeline.matcher = old_matcher
+            self._available.put_nowait(runner)
+
+
+def browser_secret() -> str:
+    secret = os.getenv("PRESENSI_WEB_CAPTURE_SHARED_SECRET", "")
+    if len(secret) < 32 or not secret.isascii():
+        raise ValueError("Web capture secret must have at least 32 ASCII characters.")
+    return secret
+
+
+def build_browser_pool(settings: AISettings) -> BrowserPool | None:
+    if settings.max_frames_per_burst != 5:
+        raise ValueError("Web Central requires the five-frame capture configuration.")
+    if not (settings.liveness_enabled and settings.liveness_required):
+        return None
+    count = int(os.getenv("PRESENSI_WEB_AI_WORKERS", "2"))
+    if not 1 <= count <= 8:
+        raise ValueError("PRESENSI_WEB_AI_WORKERS must be between 1 and 8.")
+    import cv2
+
+    cv2.setNumThreads(1)
+    workers = []
+    for _ in range(count):
+        runner = build_model_runner(settings)
+        if runner is None:
+            return None
+        workers.append(runner)
+    return BrowserPool(settings, workers)
+
+
+@router.post("/internal/web-capture/burst")
+def browser_burst(
+    request: Request,
+    body: Annotated[bytes, Body(media_type="application/octet-stream")],
+    authorization: Annotated[str | None, Header()] = None,
+) -> dict[str, Any]:
+    if not request.app.state.web_profile:
+        raise HTTPException(404, "profile_inactive")
+    if authorization is None or not secrets.compare_digest(
+        authorization, "Bearer " + browser_secret()
+    ):
+        raise HTTPException(401, "invalid_service_credentials")
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0]
+        != "application/octet-stream"
+    ):
+        raise HTTPException(415, "binary_burst_required")
+    pool: BrowserPool | None = request.app.state.browser_pool
+    if pool is None or request.app.state.central_config_sync_status not in {
+        "disabled",
+        "applied",
+    }:
+        raise HTTPException(503, "model_not_ready")
+    result = pool.infer(body)
+    if (
+        request.app.state.browser_pool is not pool
+        or request.app.state.central_config_sync_status not in {"disabled", "applied"}
+    ):
+        raise HTTPException(409, "configuration_changed")
+    return result

@@ -4,7 +4,7 @@ from presensi_api.api.v1.schemas.common import ApiSchema
 
 
 class AiReadinessResponse(ApiSchema):
-    deployment_profile: Literal["AI_EDGE", "AI_CENTRAL"]
+    deployment_profile: Literal["AI_EDGE", "AI_CENTRAL", "AI_WEB_CENTRAL"]
     enrollment_models_ready: bool
     enrollment_model_version: str | None
     enrollment_quality_revision: int

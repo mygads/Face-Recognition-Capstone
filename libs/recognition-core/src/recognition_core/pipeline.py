@@ -68,6 +68,7 @@ class RecognitionPipeline:
     max_candidates: int = 2
     foreground_dominance_ratio: float = 1.8
     target_tracker: FaceTargetTracker = field(default_factory=FaceTargetTracker)
+    require_single_face: bool = False
 
     def __post_init__(self) -> None:
         if self.max_candidates < 1:
@@ -123,7 +124,9 @@ class RecognitionPipeline:
             ),
         )
 
-        if selection.selected_index is None:
+        if selection.selected_index is None or (
+            self.require_single_face and len(detections) != 1
+        ):
             self.target_tracker.clear(observation.track_id)
             code = _NO_DETECTION if not detections else _MULTIPLE_DETECTIONS
             quality = FaceQuality(

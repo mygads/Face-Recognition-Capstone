@@ -1,0 +1,62 @@
+# AI Web Central
+
+AI_WEB_CENTRAL is the browser-only camera profile. Core API, PostgreSQL, and private AI inference run on the server. A teacher, laborant, or other authorized session operator opens a session, selects the browser camera, confirms supervised use, and obtains a short-lived lease. No native edge/STB agent or device token is installed on that camera.
+
+## Profile selection
+
+| Mode | Camera side | Inference side |
+| --- | --- | --- |
+| AI_EDGE (edge) | Native PC agent | Lab PC |
+| AI_CENTRAL (central) | Native STB gateway | Private server |
+| AI_WEB_CENTRAL (web-central) | Authenticated browser | Private server |
+
+Use one explicit profile per deployment. Stop the old stack before switching. Keep backups and do not delete database volumes. Legacy installations with no explicit profile keep compatibility with the older native protocols; production and local Compose pass the profile explicitly.
+
+## Windows local development
+
+Prerequisites: Git, Python 3.11+, Node/npm as specified in apps/web/package.json, Docker Desktop and working WSL2. Run Mulai-Presensi-Web-Central.cmd or:
+
+    py -3 scripts/start-local.py --profile web-central
+
+This uses Docker for PostgreSQL/Core/AI and Vite on localhost. The existing Edge native launcher remains Edge-only. A browser on another device requires HTTPS with a trusted certificate; do not expose the local dev stack. The launcher creates the ignored .env and private service credentials if absent. It does not grant biometric approval automatically.
+
+To stop the local stack, first stop the Vite process (Ctrl+C), then:
+
+    py -3 scripts/dev.py dev-down
+
+Do not add -v to Compose down. Existing data remain in the database volume.
+
+## Ubuntu server
+
+Review docs/deployment.md and docs/security-and-privacy.md first. Use the production base compose.ai-edge.yml plus the browser overlay compose.ai-web-central.yml (the overlay explicitly sets web-central and adds the AI service). Do not combine the STB overlay and browser overlay.
+
+Copy infra/deployment/ai-web-central.env.example to a protected private environment file outside Git. Replace its placeholders and generate independent random Core/AI capture secret and configuration-sync secret. Store them in the school secret vault. Set the approved model directory, enrollment model version, database owner/application credentials and release tag.
+
+From repository root, for an operator-managed production deployment:
+
+    docker compose --project-directory . --env-file /secure/path/ai-web-central.env -f infra/deployment/compose.ai-edge.yml -f infra/deployment/compose.ai-web-central.yml config --quiet
+
+Use the production provisioning/migration/bootstrap steps in docs/deployment.md with those same Compose files and env file. Build/serve the Vue production bundle using the existing Nginx HTTPS vhost and same-origin /api/ proxy. Publish only the intended HTTPS frontend and API proxy; do not proxy /internal/web-capture or publish the AI service port. The browser binary burst is capped at about 2.5 MiB; allow a 3 MiB request body on the browser attempt route, avoid request-body logging and disk spooling, and keep an appropriate upstream timeout. Keep camera permissions restricted to the same origin. HTTPS is required except on localhost.
+
+## Release gates and use
+
+The capture switch PRESENSI_WEB_CAPTURE_APPROVED defaults to false. It is an operator deployment decision, not a test bypass or a substitute for school authorization, consent and data protection review. Set it true only after the school authorizes the use and the approved model, similarity/margin calibration, mandatory liveness configuration, and physical acceptance tests are ready. The AI worker pool refuses recognition when liveness is not enabled and required, or model configuration is not ready. Use approved anti-spoof models and thresholds; the repository does not prescribe guessed values. A passive liveness model cannot guarantee resistance to every presentation attack.
+
+Enroll approved participants in the appropriate class and open the scheduled session. Select the session detail and **Presensi kamera browser**. Select the camera, confirm supervised use, and click **Aktifkan kamera**. Use fullscreen if operating a supervised kiosk. Scan one participant at a time; local landmarks guide positioning, not identity decisions. If the browser does not support the landmark worker, use the explicit **Pindai peserta** control. A guest-facing public display does not receive capture permission; an authenticated operator is required. No automatic or unsupervised background recognition. Manual attendance is the fallback when consent, camera, model or network is unavailable.
+
+## Data flow and limits
+
+* Preview stays local. An attempt sends five distinct JPEG frames in an application/octet-stream body (big-endian count and length fields); browser edge long side up to 960 px.
+* Core checks user, scope, open session, lease, camera status and attempt ID. Leases expire after 5 minutes and renew every 30 seconds while active. A new operator lease supersedes the previous one. Stop/tab hide/account or session change closes the camera and revokes the lease.
+* Core sends only an exact roster revision and on cache miss its decrypted compatible templates to a private authenticated AI endpoint; never exposes templates to the browser. The gallery is restricted to that session, capped at 3,000 templates, and requires at least two distinct enrolled identities.
+* AI uses a bounded pool of independent workers (default 2, configurable 1-8); busy requests fail promptly rather than waiting in an unbounded queue. JPEG decode, multi-frame consensus, calibrated similarity/margin, and mandatory liveness run centrally. An exact normalized matrix cache expires after 30 seconds; cache entries are bounded. All images are handled in memory by the application.
+* Core rechecks the lease, scope, active gallery revision and operator before committing through the shared attendance decision path. Same attempt is idempotent; repeated successful scans return the original attendance timestamp and status. No automatic new upload on an ambiguous HTTP response: retrieve the attempt receipt. Closing the browser is not a transactional guarantee that an already committed scan is undone.
+* Browser receipt rows become eligible for cleanup 24h after the lease expires (on subsequent lease creation or the periodic retention sweep). Existing attendance and recognition retention policies remain authoritative.
+
+## Test / acceptance checklist
+
+Automated synthetic tests: binary framing, matcher ranking, private inference, authorization, session/lease/template revocation, duplicate receipts, malformed frames, multiple-face rejection, spoof-result rejection, worker admission and schema migration. UI unit/build and regressions cover shared app behavior. The synthetic tests do not establish actual biometric accuracy, model liveness quality, end-to-end latency with a physical camera, production HTTPS behavior or load capacity.
+
+Before a real lab deployment, verify model files and versions, consent and fallback, the actual Windows/Android browser and webcam, correct and repeated attendance, multiple people, denied permission, tab hide and session close, lighting, false acceptance/rejection and authorized presentation-attack testing. Measure p50/p95 from camera to receipt, success/error/busy counts and resource consumption at the expected concurrent station count. Compare baseline binary HTTPS with a progressive transport in a separately reviewed benchmark before adopting the more complex transport; baseline does not claim to be the fastest possible transport.
+
+Design background: docs/adr/ADR-004-browser-only-central-proposal.md. This implementation is a guarded pilot until real-world acceptance is complete.

@@ -1379,6 +1379,16 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       >
         <template #actions>
           <div class="sessions-view__detail-actions">
+            <RouterLink
+              v-if="
+                selected.browser_capture_available &&
+                canOperateSessions &&
+                ['active', 'manual_override'].includes(selected.status)
+              "
+              :to="{ name: 'browser-capture', params: { sessionId: selected.id } }"
+              class="st-btn st-btn--primary"
+              >Presensi kamera browser</RouterLink
+            >
             <span
               class="sessions-view__live-status"
               :data-state="detailLiveState"

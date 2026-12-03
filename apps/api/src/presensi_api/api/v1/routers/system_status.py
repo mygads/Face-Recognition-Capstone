@@ -15,6 +15,7 @@ from presensi_api.api.security.dependencies import require_permissions
 from presensi_api.api.security.roles import Permission
 from presensi_api.api.v1.schemas.system_status import AiReadinessResponse
 from presensi_api.db.session import get_db_session
+from presensi_api.deployment_profile import deployment_name
 from presensi_api.runtime_configuration import configuration_values
 
 router = APIRouter(prefix="/admin/system", tags=["system-status"])
@@ -47,8 +48,7 @@ def _central_sync_error_code(payload: dict[str, object]) -> str | None:
     dependencies=[Depends(require_permissions(Permission.MANAGE_SETTINGS))],
 )
 def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
-    raw_profile = os.getenv("PRESENSI_LOCAL_AI_PROFILE", "edge").strip().lower()
-    profile = "AI_CENTRAL" if raw_profile == "central" else "AI_EDGE"
+    profile = deployment_name()
 
     yunet_path = os.getenv("PRESENSI_ENROLLMENT_YUNET_MODEL_PATH", "").strip()
     sface_path = os.getenv("PRESENSI_ENROLLMENT_SFACE_MODEL_PATH", "").strip()
@@ -63,7 +63,7 @@ def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
     )
     enrollment_revision, _, _ = configuration_values(session, "enrollment")
 
-    if profile != "AI_CENTRAL":
+    if profile == "AI_EDGE":
         return AiReadinessResponse(
             deployment_profile="AI_EDGE",
             enrollment_models_ready=enrollment_ready,
@@ -119,7 +119,7 @@ def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
         if raw_sync_status == "disabled" and central_revision > 0:
             raw_sync_status = "pending"
         return AiReadinessResponse(
-            deployment_profile="AI_CENTRAL",
+            deployment_profile=profile,
             enrollment_models_ready=enrollment_ready,
             enrollment_model_version=enrollment_model_version,
             enrollment_quality_revision=enrollment_revision,
@@ -138,7 +138,7 @@ def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
         )
     except (OSError, URLError, TimeoutError, ValueError, json.JSONDecodeError):
         return AiReadinessResponse(
-            deployment_profile="AI_CENTRAL",
+            deployment_profile=profile,
             enrollment_models_ready=enrollment_ready,
             enrollment_model_version=enrollment_model_version,
             enrollment_quality_revision=enrollment_revision,

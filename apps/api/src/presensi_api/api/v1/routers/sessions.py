@@ -30,6 +30,7 @@ from presensi_api.api.v1.schemas.sessions import (
     TeacherOpeningPreference,
     TeacherOpeningPreferenceResponse,
 )
+from presensi_api.browser_capture_service import approved
 from presensi_api.db.models import (
     AttendanceRecord,
     AttendanceSession,
@@ -43,6 +44,7 @@ from presensi_api.db.models import (
     User,
 )
 from presensi_api.db.session import get_db_session
+from presensi_api.deployment_profile import deployment_mode
 from presensi_api.display_notify import (
     notify_display_changed,
     pg_notify_display_changed,
@@ -167,6 +169,7 @@ def _session_response(
         closed_at=as_utc(item.closed_at) if item.closed_at is not None else None,
         grace_period_minutes=item.grace_period_minutes,
         student_count=student_count,
+        browser_capture_available=deployment_mode() == "web-central" and approved(),
         subject=schedule.subject,
         class_name=school_class.name,
         laboratory_name=laboratory.name,

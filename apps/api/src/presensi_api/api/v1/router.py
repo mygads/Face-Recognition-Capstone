@@ -6,6 +6,7 @@ from presensi_api.api.v1.routers import (
     attendance,
     audit,
     auth,
+    browser_capture,
     device_runtime,
     enrollment_templates,
     health,
@@ -23,6 +24,7 @@ from presensi_api.api.v1.routers import (
 
 api_v1_router = APIRouter(prefix="/api/v1")
 api_v1_router.include_router(health.router)
+api_v1_router.include_router(browser_capture.router)
 api_v1_router.include_router(system_status.router)
 api_v1_router.include_router(ai_configuration.router)
 api_v1_router.include_router(auth.router)

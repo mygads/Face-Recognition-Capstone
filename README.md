@@ -433,3 +433,8 @@ Lihat [AGENTS.md](AGENTS.md).
 - Kalibrasi, persetujuan penggunaan biometrik, dan pengujian kamera fisik
   tetap wajib sebelum deployment. Lihat [Arsitektur](docs/architecture/overview.md)
   dan [Kiosk realtime](docs/kiosk-realtime.md).
+
+
+## AI Web Central (browser camera)
+
+Third deployment profile: [setup, safety gates, and testing](docs/ai-web-central.md). Run `py -3 scripts/start-local.py --profile web-central` for a local Docker-backed pilot. Existing AI Edge and STB profiles remain separate.

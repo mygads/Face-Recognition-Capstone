@@ -1,0 +1,570 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { useAuthStore } from '../stores/auth'
+import FaceOverlay from '../components/FaceOverlay.vue'
+import { useFaceLandmarks } from '../composables/useFaceLandmarks'
+import { ApiError } from '../api/client'
+import {
+  closeCaptureLease,
+  getCaptureCapabilities,
+  getCaptureReceipt,
+  openCaptureLease,
+  renewCaptureLease,
+  sendCaptureAttempt,
+  type CaptureLease,
+  type CaptureReceipt,
+} from '../api/browserCapture'
+import { captureFrameBurst, delay } from '../utils/browserCaptureFrames'
+
+const route = useRoute()
+const auth = useAuthStore()
+const sessionId = computed(() => String(route.params.sessionId ?? ''))
+const video = ref<HTMLVideoElement | null>(null)
+const station = ref<HTMLElement | null>(null)
+const stream = shallowRef<MediaStream | null>(null)
+const lease = shallowRef<CaptureLease | null>(null)
+const enabled = ref(false)
+const agreed = ref(false)
+const starting = ref(false)
+const scanning = ref(false)
+const available = ref(false)
+const cameras = ref<MediaDeviceInfo[]>([])
+const cameraId = ref('')
+const error = ref('')
+const notice = ref('Aktifkan kamera untuk memulai.')
+const receipt = shallowRef<CaptureReceipt | null>(null)
+const autoScan = ref(true)
+const armed = ref(true)
+const stable = ref(0)
+const absent = ref(0)
+const landmarks = useFaceLandmarks(video, enabled, { frameIntervalMs: 250 })
+let generation = 0
+let controller = new AbortController()
+let renewTimer: ReturnType<typeof setInterval> | undefined
+let receiptTimer: ReturnType<typeof setTimeout> | undefined
+let mounted = true
+
+const receiptSuccess = computed(
+  () => receipt.value?.outcome === 'recorded' || receipt.value?.outcome === 'already_recorded',
+)
+const receiptTime = computed(() =>
+  receipt.value?.attendance_at
+    ? new Intl.DateTimeFormat('id-ID', {
+        dateStyle: 'medium',
+        timeStyle: 'medium',
+        timeZone: 'Asia/Jakarta',
+      }).format(new Date(receipt.value.attendance_at))
+    : '',
+)
+const faceCount = computed(() => landmarks.faces.value.length)
+const help = computed(() =>
+  scanning.value
+    ? 'Sedang memverifikasi di server...'
+    : !enabled.value
+      ? notice.value
+      : landmarks.state.value !== 'ready'
+        ? 'Panduan wajah belum tersedia. Pindai secara manual.'
+        : faceCount.value > 1
+          ? 'Pastikan hanya satu peserta berada di depan kamera.'
+          : !armed.value
+            ? 'Peserta berikutnya: kosongkan area kamera terlebih dahulu.'
+            : faceCount.value === 0
+              ? 'Arahkan satu wajah ke kamera.'
+              : 'Posisikan wajah di tengah dan tahan sebentar.',
+)
+
+function message(err: unknown) {
+  if (err instanceof ApiError) return err.message
+  if (err instanceof DOMException && err.name === 'NotAllowedError')
+    return 'Izin kamera ditolak. Izinkan kamera di pengaturan browser.'
+  if (err instanceof DOMException && err.name === 'NotReadableError')
+    return 'Kamera sedang digunakan atau tidak dapat diakses.'
+  return err instanceof Error ? err.message : 'Terjadi kendala pada kamera.'
+}
+
+async function stop(text = 'Kamera dihentikan.') {
+  generation++
+  controller.abort()
+  controller = new AbortController()
+  if (renewTimer) clearInterval(renewTimer)
+  if (receiptTimer) clearTimeout(receiptTimer)
+  renewTimer = undefined
+  receiptTimer = undefined
+  const previous = lease.value
+  lease.value = null
+  enabled.value = false
+  scanning.value = false
+  starting.value = false
+  stream.value?.getTracks().forEach((track) => track.stop())
+  stream.value = null
+  if (video.value) video.value.srcObject = null
+  receipt.value = null
+  armed.value = true
+  stable.value = 0
+  absent.value = 0
+  notice.value = text
+  if (previous) {
+    try {
+      await closeCaptureLease(previous.id)
+    } catch {
+      /* expiry is the safety fallback */
+    }
+  }
+}
+
+async function renew(active: number) {
+  if (active !== generation || !lease.value) return
+  try {
+    const next = await renewCaptureLease(lease.value.id, controller.signal)
+    if (active === generation) lease.value = next
+  } catch (err) {
+    if (active === generation) {
+      error.value = message(err)
+      await stop('Izin kamera berakhir atau sesi ditutup.')
+    }
+  }
+}
+
+async function start() {
+  if (!available.value || !agreed.value || starting.value || enabled.value || document.hidden)
+    return
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    error.value = 'Kamera membutuhkan HTTPS atau localhost dan browser yang mendukung.'
+    return
+  }
+  starting.value = true
+  error.value = ''
+  const active = ++generation
+  const signal = controller.signal
+  try {
+    const selected = cameraId.value
+    const media = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: 960 },
+        height: { ideal: 720 },
+        frameRate: { ideal: 30, max: 30 },
+        ...(selected ? { deviceId: { exact: selected } } : { facingMode: { ideal: 'user' } }),
+      },
+    })
+    if (!mounted || active !== generation || signal.aborted) {
+      media.getTracks().forEach((track) => track.stop())
+      return
+    }
+    stream.value = media
+    if (!video.value) throw new Error('Elemen video belum siap.')
+    video.value.srcObject = media
+    await video.value.play()
+    if (active !== generation) return
+    const opened = await openCaptureLease(sessionId.value, signal)
+    if (!mounted || active !== generation) {
+      void closeCaptureLease(opened.id).catch(() => undefined)
+      return
+    }
+    lease.value = opened
+    cameras.value = (await navigator.mediaDevices.enumerateDevices()).filter(
+      (device) => device.kind === 'videoinput',
+    )
+    if (active !== generation) return
+    for (const track of media.getVideoTracks())
+      track.addEventListener(
+        'ended',
+        () => {
+          if (active === generation) void stop('Kamera terputus. Aktifkan kembali secara manual.')
+        },
+        { once: true },
+      )
+    enabled.value = true
+    armed.value = true
+    notice.value = 'Kamera siap.'
+    renewTimer = setInterval(() => void renew(active), 30000)
+  } catch (err) {
+    if (active === generation) {
+      error.value = message(err)
+      await stop('Kamera tidak dapat dimulai.')
+    }
+  } finally {
+    if (active === generation) starting.value = false
+  }
+}
+
+async function resolveReceipt(
+  leaseId: string,
+  attemptId: string,
+  signal: AbortSignal,
+): Promise<CaptureReceipt> {
+  for (let index = 0; index < 12; index++) {
+    signal.throwIfAborted()
+    try {
+      const result = await getCaptureReceipt(leaseId, attemptId, signal)
+      if (result.outcome !== 'checking') return result
+    } catch (err) {
+      if (err instanceof ApiError && ![0, 404, 503].includes(err.status)) throw err
+      signal.throwIfAborted()
+    }
+    await delay(500, signal)
+  }
+  throw new Error('Hasil belum terkonfirmasi. Periksa catatan sesi sebelum memindai ulang.')
+}
+
+async function scan() {
+  const current = lease.value
+  if (
+    !enabled.value ||
+    scanning.value ||
+    !armed.value ||
+    !current ||
+    !video.value ||
+    document.hidden
+  )
+    return
+  if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
+  const active = generation
+  const signal = controller.signal
+  scanning.value = true
+  armed.value = false
+  error.value = ''
+  receipt.value = null
+  if (receiptTimer) clearTimeout(receiptTimer)
+  try {
+    const attempt = crypto.randomUUID()
+    const bytes = await captureFrameBurst(video.value, current.frames_per_attempt ?? 5, signal)
+    if (active !== generation) return
+    let result: CaptureReceipt
+    try {
+      result = await sendCaptureAttempt(current.id, attempt, bytes, signal)
+    } catch (err) {
+      signal.throwIfAborted()
+      if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
+      result = await resolveReceipt(current.id, attempt, signal)
+    }
+    if (result.outcome === 'checking') result = await resolveReceipt(current.id, attempt, signal)
+    if (active !== generation) return
+    receipt.value = result
+    if (result.outcome === 'session_closed') {
+      await stop('Sesi sudah ditutup.')
+      return
+    }
+    notice.value =
+      result.outcome === 'busy'
+        ? 'Server sedang sibuk. Coba lagi setelah area kamera kosong.'
+        : result.outcome === 'unavailable'
+          ? 'AI belum siap. Gunakan presensi manual bila diperlukan.'
+          : result.outcome === 'retry'
+            ? 'Wajah belum terverifikasi. Atur posisi dan coba lagi.'
+            : 'Hasil presensi terkonfirmasi.'
+    receiptTimer = setTimeout(() => {
+      if (active === generation) receipt.value = null
+    }, 4500)
+  } catch (err) {
+    if (active === generation) {
+      error.value = message(err)
+      if (err instanceof ApiError && [401, 403, 409].includes(err.status))
+        await stop('Izin kamera atau sesi tidak aktif.')
+    }
+  } finally {
+    if (active === generation) {
+      scanning.value = false
+      stable.value = 0
+    }
+  }
+}
+
+watch(landmarks.faces, () => {
+  if (!enabled.value || scanning.value || landmarks.state.value !== 'ready') return
+  if (faceCount.value === 0) {
+    stable.value = 0
+    absent.value++
+    if (absent.value >= 2) armed.value = true
+  } else {
+    absent.value = 0
+    stable.value = faceCount.value === 1 ? stable.value + 1 : 0
+    if (autoScan.value && armed.value && stable.value >= 2) void scan()
+  }
+})
+watch(agreed, (value) => {
+  if (!value) void stop('Persetujuan dibatalkan.')
+})
+watch(sessionId, () => {
+  void stop('Sesi berubah. Aktifkan kembali secara manual.')
+})
+watch(
+  () => auth.account?.id,
+  () => {
+    void stop('Akun berubah. Aktifkan kembali secara manual.')
+  },
+)
+function visibilityChanged() {
+  if (document.hidden) void stop('Kamera dihentikan saat tab tidak terlihat.')
+}
+async function fullscreen() {
+  try {
+    if (document.fullscreenElement) await document.exitFullscreen()
+    else if (station.value?.requestFullscreen) await station.value.requestFullscreen()
+  } catch {
+    error.value = 'Mode layar penuh tidak tersedia pada browser ini.'
+  }
+}
+onMounted(async () => {
+  document.addEventListener('visibilitychange', visibilityChanged)
+  try {
+    const capabilities = await getCaptureCapabilities()
+    if (!mounted) return
+    available.value = capabilities.enabled
+    if (!available.value) notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
+  } catch (err) {
+    if (mounted) error.value = message(err)
+  }
+})
+onBeforeUnmount(() => {
+  mounted = false
+  document.removeEventListener('visibilitychange', visibilityChanged)
+  void stop()
+})
+</script>
+
+<template>
+  <section ref="station" class="capture-page">
+    <header class="capture-header">
+      <div>
+        <p class="eyebrow">AI WEB CENTRAL</p>
+        <h1>Presensi kamera browser</h1>
+        <p>Verifikasi langsung oleh server. Kamera hanya aktif selama Anda mengawasi peserta.</p>
+      </div>
+      <RouterLink :to="{ name: 'session-detail', params: { sessionId } }"
+        >Kembali ke sesi / presensi manual</RouterLink
+      >
+    </header>
+    <div class="capture-controls">
+      <label
+        ><input v-model="agreed" type="checkbox" /> Saya memastikan penggunaan biometrik telah
+        disetujui dan pemindaian diawasi.</label
+      >
+      <div class="capture-buttons">
+        <button
+          type="button"
+          :disabled="!available || !agreed || starting || enabled"
+          @click="start"
+        >
+          {{ starting ? 'Membuka kamera...' : 'Aktifkan kamera' }}
+        </button>
+        <button type="button" :disabled="!enabled && !starting" @click="stop()">Hentikan</button>
+        <button type="button" @click="fullscreen">Layar penuh</button>
+        <label v-if="cameras.length > 1"
+          >Kamera
+          <select v-model="cameraId" :disabled="enabled || starting">
+            <option value="">Otomatis</option>
+            <option
+              v-for="(camera, index) in cameras"
+              :key="camera.deviceId"
+              :value="camera.deviceId"
+            >
+              {{ camera.label || 'Kamera ' + (index + 1) }}
+            </option>
+          </select>
+        </label>
+      </div>
+      <label
+        ><input v-model="autoScan" type="checkbox" :disabled="scanning" /> Pindai otomatis satu
+        peserta pada satu waktu</label
+      >
+    </div>
+    <p v-if="error" class="capture-error" role="alert">{{ error }}</p>
+    <div class="capture-workspace">
+      <div class="capture-video">
+        <video ref="video" autoplay muted playsinline aria-label="Tampilan kamera langsung"></video>
+        <FaceOverlay
+          v-if="enabled"
+          class="capture-overlay"
+          :faces="landmarks.faces.value"
+          :image-width="video?.videoWidth"
+          :image-height="video?.videoHeight"
+          fit="contain"
+          :box-only="false"
+        />
+        <div v-if="!enabled" class="camera-placeholder">Kamera belum aktif</div>
+      </div>
+      <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
+        <p class="eyebrow">{{ enabled ? 'KAMERA AKTIF' : 'KAMERA NONAKTIF' }}</p>
+        <template v-if="receiptSuccess && receipt">
+          <h2>
+            {{ receipt.outcome === 'recorded' ? 'Presensi berhasil' : 'Sudah melakukan presensi' }}
+          </h2>
+          <p class="student-name">{{ receipt.student_name }}</p>
+          <p>{{ receipt.student_number }}</p>
+          <strong>{{ receipt.status === 'late' ? 'Terlambat' : 'Tepat waktu' }}</strong>
+          <p>{{ receiptTime }} WIB</p>
+        </template>
+        <template v-else>
+          <h2>{{ scanning ? 'Memverifikasi' : receipt ? notice : help }}</h2>
+          <p>{{ notice }}</p>
+        </template>
+        <button
+          v-if="enabled"
+          type="button"
+          :disabled="scanning || !armed || (landmarks.state.value === 'ready' && faceCount !== 1)"
+          @click="scan"
+        >
+          Pindai peserta
+        </button>
+        <button
+          v-if="enabled && !scanning && !armed && landmarks.state.value !== 'ready'"
+          type="button"
+          @click="armed = true"
+        >
+          Siapkan peserta berikutnya
+        </button>
+        <p class="capture-note">
+          Video lokal tidak direkam. Hanya frame terbatas dikirim untuk verifikasi; hasil berhasil
+          harus dikonfirmasi oleh server.
+        </p>
+      </aside>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+.capture-page {
+  display: grid;
+  gap: 1rem;
+  color: #14243a;
+  background: #f7f9fc;
+  padding: 1rem;
+  border-radius: 14px;
+}
+.capture-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.capture-header h1 {
+  margin: 0.25rem 0;
+  font-size: clamp(1.4rem, 3vw, 2rem);
+}
+.capture-header p {
+  margin: 0.25rem 0;
+}
+.eyebrow {
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #52667e;
+}
+.capture-controls {
+  display: grid;
+  gap: 0.75rem;
+  background: white;
+  padding: 1rem;
+  border: 1px solid #d8e2ef;
+  border-radius: 12px;
+}
+.capture-buttons {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+button {
+  background: #2155b5;
+  color: white;
+  padding: 0.7rem 1rem;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+select {
+  max-width: 18rem;
+  padding: 0.5rem;
+}
+.capture-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(14rem, 1fr);
+  gap: 1rem;
+}
+.capture-video {
+  min-height: 220px;
+  position: relative;
+  background: #111d2e;
+  border-radius: 12px;
+  overflow: hidden;
+  aspect-ratio: 4/3;
+}
+video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.capture-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.camera-placeholder {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #c2d1e6;
+}
+.capture-result {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 0.6rem;
+  background: white;
+  border: 1px solid #d8e2ef;
+  border-radius: 12px;
+  padding: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.capture-result.success {
+  border: 2px solid #16834f;
+}
+.capture-result.success h2,
+.capture-result.success strong {
+  color: #12643d;
+}
+.capture-result h2,
+.capture-result p {
+  margin: 0;
+}
+.student-name {
+  font-weight: 700;
+  font-size: 1.3rem;
+}
+.capture-note {
+  color: #52667e;
+  font-size: 0.85rem;
+}
+.capture-error {
+  color: #9b2525;
+  background: #fff0f0;
+  padding: 0.75rem;
+  border-radius: 8px;
+}
+.capture-page:fullscreen {
+  overflow: auto;
+  border-radius: 0;
+  padding: 1.5rem;
+}
+@media (max-width: 760px) {
+  .capture-workspace {
+    grid-template-columns: 1fr;
+  }
+  .capture-page {
+    padding: 0.5rem;
+  }
+}
+</style>

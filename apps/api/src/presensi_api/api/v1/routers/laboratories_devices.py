@@ -31,6 +31,7 @@ from presensi_api.api.v1.schemas.laboratories import (
 )
 from presensi_api.db.models import (
     AuditLog,
+    BrowserCaptureLease,
     Device,
     KioskScreen,
     Laboratory,
@@ -38,6 +39,7 @@ from presensi_api.db.models import (
 )
 from presensi_api.db.search import like_contains
 from presensi_api.db.session import get_db_session
+from presensi_api.deployment_profile import native_profile_allowed
 from presensi_api.device_health import (
     device_health_filter,
     device_health_status,
@@ -79,9 +81,11 @@ def _device_response(
         laboratory_code=laboratory.code,
         laboratory_name=laboratory.name,
         name=device.name,
-        device_type=cast(Literal["edge_pc", "camera_gateway"], device.device_type),
+        device_type=cast(
+            Literal["edge_pc", "camera_gateway", "browser_camera"], device.device_type
+        ),
         deployment_profile=cast(
-            Literal["AI_EDGE", "STB_GATEWAY"], device.deployment_profile
+            Literal["AI_EDGE", "STB_GATEWAY", "WEB_CAPTURE"], device.deployment_profile
         ),
         app_version=device.app_version,
         model_version=device.model_version,
@@ -273,7 +277,7 @@ def list_devices(
     offset: Annotated[int, Query(ge=0)] = 0,
     search: Annotated[str | None, Query(max_length=200)] = None,
     laboratory_id: UUID | None = None,
-    deployment_profile: Literal["AI_EDGE", "STB_GATEWAY"] | None = None,
+    deployment_profile: Literal["AI_EDGE", "STB_GATEWAY", "WEB_CAPTURE"] | None = None,
     is_active: bool | None = None,
     health_status: Literal["online", "offline", "warning"] | None = None,
 ) -> PageResponse[DeviceResponse]:
@@ -352,6 +356,8 @@ def create_device(
         raise _not_found("Laboratory")
     if not laboratory.is_active:
         raise ApiProblem(409, "laboratory_inactive", "Laboratorium sedang nonaktif.")
+    if not native_profile_allowed(request.deployment_profile):
+        raise ApiProblem(409, "profile_inactive", "Profil perangkat tidak aktif.")
     device = Device(**request.model_dump())
     session.add(device)
     session.flush()
@@ -388,6 +394,15 @@ def update_device(
     if device is None:
         raise _not_found("Device")
     values = request.model_dump(exclude_unset=True)
+    if (
+        device.deployment_profile == "WEB_CAPTURE"
+        and values.get("laboratory_id", device.laboratory_id) != device.laboratory_id
+    ):
+        raise ApiProblem(
+            409,
+            "browser_station_fixed",
+            "Laboratorium stasiun browser terikat pada sesi operator.",
+        )
     new_laboratory = session.get(
         Laboratory,
         values["laboratory_id"] if "laboratory_id" in values else device.laboratory_id,
@@ -397,7 +412,11 @@ def update_device(
     if "laboratory_id" in values and not new_laboratory.is_active:
         raise ApiProblem(409, "laboratory_inactive", "Laboratorium sedang nonaktif.")
     new_profile = values.get("deployment_profile", device.deployment_profile)
-    expected_profile = "AI_EDGE" if device.device_type == "edge_pc" else "STB_GATEWAY"
+    expected_profile = {
+        "edge_pc": "AI_EDGE",
+        "camera_gateway": "STB_GATEWAY",
+        "browser_camera": "WEB_CAPTURE",
+    }[device.device_type]
     if new_profile != expected_profile:
         raise ApiProblem(
             422,
@@ -533,11 +552,19 @@ def deactivate_device(
                 .where(KioskScreen.device_id == device.id)
             )
         )
-        if has_recognition_history or has_registered_screen:
+        has_capture_history = (
+            session.scalar(
+                select(BrowserCaptureLease.id)
+                .where(BrowserCaptureLease.device_id == device.id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_recognition_history or has_registered_screen or has_capture_history:
             raise ApiProblem(
                 409,
                 "device_has_history",
-                "Perangkat memiliki riwayat pengenalan atau layar kiosk. "
+                "Perangkat memiliki riwayat pengenalan, izin kamera, atau layar kiosk. "
                 "Perangkat tetap nonaktif agar riwayat dan relasinya terjaga.",
             )
         session.add(

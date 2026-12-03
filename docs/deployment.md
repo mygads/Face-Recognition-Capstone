@@ -12,6 +12,7 @@ REQUIRED**. Ganti semua hostname/IP/commit contoh sebelum menjalankan perintah.
 | --- | --- | --- | --- |
 | AI_EDGE + VPS | Satu native AI_EDGE agent + YuNet/SFace per PC lab; Ubuntu target dokumentasi | Ubuntu VPS: PostgreSQL + Core API (Compose production), Vue statis di Nginx/TLS | Bagian 3 |
 | AI_CENTRAL + STB | Satu native STB_GATEWAY per STB ARM64; burst JPEG via LAN tepercaya | Ubuntu server: PostgreSQL + Core API + AI service pusat; Nginx HTTPS | Bagian 4 |
+| AI_WEB_CENTRAL | Browser HTTPS dengan operator terautentikasi, tanpa agent/token native | Core + PostgreSQL + AI privat | [AI Web Central](ai-web-central.md) |
 | Satu komputer (dev) | Native edge-agent akses webcam lokal | PostgreSQL/Core API Compose lokal; Vite native; AI service opsional | Bagian 2 |
 | Satu host Ubuntu (demo/deploy terbatas) | Native systemd AI_EDGE di host yang sama | Compose production + Nginx + Vue build lokal | Bagian 2 lalu 3 |
 
