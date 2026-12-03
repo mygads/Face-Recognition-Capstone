@@ -689,12 +689,14 @@ def _count_queue_copy(db: Path) -> tuple[int, int]:
         deadline = time.monotonic() + 5
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 5000)
         conn.execute("PRAGMA trusted_schema=OFF")
-        conn.execute("PRAGMA query_only=ON")
+        # Reading sqlite_schema opens the disposable copy and lets older SQLite
+        # releases recover its WAL before enabling query-only mode.
         kind = conn.execute(
             "SELECT type FROM sqlite_schema WHERE name = 'edge_event_outbox'"
         ).fetchone()
         if kind != ("table",):
             raise ValueError("Unrecognized queue schema.")
+        conn.execute("PRAGMA query_only=ON")
         rows = conn.execute(
             """SELECT
                 coalesce(sum(status COLLATE BINARY = 'pending'), 0),
@@ -712,7 +714,7 @@ def _count_queue_copy(db: Path) -> tuple[int, int]:
 
 
 def _snapshot_queue(
-    files: tuple[Path, ...], private_root: Path
+    files: tuple[Path, ...], private_root: Path, *, diagnose: bool = False
 ) -> QueueSnapshot | None:
     names = {_SQLITE_QUEUE_NAME + suffix for suffix in ("", "-wal", "-shm", "-journal")}
     source = tuple(sorted(path for path in files if path.name in names))
@@ -739,7 +741,11 @@ def _snapshot_queue(
             (copy / f"{_SQLITE_QUEUE_NAME}-shm").unlink(missing_ok=True)
             pending, dead_letter = _count_queue_copy(copy / _SQLITE_QUEUE_NAME)
             return QueueSnapshot(pending, dead_letter, digest.hexdigest())
-    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError):
+    except (OSError, sqlite3.Error, subprocess.SubprocessError, ValueError) as exc:
+        if diagnose:
+            raise ValueError(
+                f"Queue snapshot diagnostic: {type(exc).__name__}"
+            ) from exc
         return None
 
 

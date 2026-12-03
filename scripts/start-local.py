@@ -551,7 +551,7 @@ def main() -> int:
         # Provision the optional browser model before the daily runtime.
         if (
             run(
-                ["node", "scripts/ensure-face-landmarker.mjs", "--allow-missing"],
+                ["node", "scripts/ensure-face-landmarker.mjs"],
                 cwd=WEB_ROOT,
             )
             != 0

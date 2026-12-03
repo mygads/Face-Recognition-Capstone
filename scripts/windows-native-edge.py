@@ -660,7 +660,6 @@ def setup(directory: Path, args: argparse.Namespace) -> int:
             [
                 "node.exe",
                 "apps/web/scripts/ensure-face-landmarker.mjs",
-                "--allow-missing",
             ],
             timeout=240,
             show=True,

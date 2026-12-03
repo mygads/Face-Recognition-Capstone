@@ -269,7 +269,7 @@ def isolate_fixture_acl(path: Path) -> None:
     require(acl.returncode == 0, "Cannot set private fixture owner ACL.")
 
 
-def pg_bin(tmp: Path, local_archive: Path | None) -> Path:
+def vendor_archive(tmp: Path, local_archive: Path | None) -> Path:
     archive = local_archive or tmp / "postgres-vendor.zip"
     if local_archive is None:
         with urlopen(PG_URL, timeout=60) as source, archive.open("xb") as output:
@@ -279,12 +279,7 @@ def pg_bin(tmp: Path, local_archive: Path | None) -> Path:
             hashlib.file_digest(source, "sha256").hexdigest() == PG_SHA256,
             "PostgreSQL archive does not match the vendor SHA-256.",
         )
-    out = tmp / "vendor"
-    extract(archive, out)
-    bin_dir = out / "pgsql" / "bin"
-    for name in ("pg_ctl", "initdb", "postgres", "psql"):
-        require((bin_dir / f"{name}.exe").is_file(), "Incomplete vendor package.")
-    return bin_dir
+    return archive
 
 
 def spare_ports() -> tuple[int, int, int]:
@@ -408,7 +403,7 @@ class Harness:
                     "A smoke-test loopback port is still listening.",
                 )
 
-    def prepare(self, binary: Path) -> dict[str, str]:
+    def prepare(self, vendor: Path) -> tuple[Path, dict[str, str]]:
         archive = self.temp / "candidate.zip"
         subprocess.run(
             [
@@ -433,8 +428,9 @@ class Harness:
             setup = subprocess.run(
                 self.command(
                     "setup",
-                    "--pg-bin",
-                    str(binary),
+                    "--auto-postgres",
+                    "--pg-archive",
+                    str(vendor),
                     "--pg-port",
                     str(self.pg),
                     "--api-port",
@@ -455,10 +451,12 @@ class Harness:
             report_setup_diagnostics(setup_log, self.state, setup.returncode)
             raise SmokeError("Native setup failed; inspect setup.log locally.")
         require((self.state / "setup-ready.json").is_file(), "Setup marker missing.")
-        self.ensure_stopped(binary)
         cfg = json.loads((self.state / "settings.json").read_bytes())
         if not isinstance(cfg, dict):
             raise SmokeError("Native fixture settings were not created.")
+        binary = self.state / "postgres-vendor" / "pgsql" / "bin"
+        require(cfg.get("bin") == str(binary), "Setup did not use private PostgreSQL.")
+        self.ensure_stopped(binary)
         bootstrap, db_password = cfg.get("bootstrap"), cfg.get("db_password")
         if not isinstance(bootstrap, str) or not isinstance(db_password, str):
             raise SmokeError("Native fixture secrets were not created.")
@@ -468,7 +466,7 @@ class Harness:
             and "Camera required but not paired" in absent_camera.stderr,
             "Camera-required start did not refuse the unpaired fixture.",
         )
-        return {"bootstrap": bootstrap, "db_password": db_password}
+        return binary, {"bootstrap": bootstrap, "db_password": db_password}
 
     def desired_migration(self) -> str:
         python = self.state / "venv" / "Scripts" / "python.exe"
@@ -624,9 +622,9 @@ def main() -> int:
     ).resolve()
     try:
         isolate_fixture_acl(temp)
-        binary = pg_bin(temp, args.pg_archive)
+        vendor = vendor_archive(temp, args.pg_archive)
         fixture = Harness(temp)
-        cfg = fixture.prepare(binary)
+        binary, cfg = fixture.prepare(vendor)
         new_password = "Smoke-" + secrets.token_urlsafe(26) + "-9aZ"
         expected = fixture.desired_migration()
         fixture.cycle(binary, cfg, new_password, 1, expected)
@@ -644,7 +642,8 @@ def main() -> int:
         print(f"FAIL {info}; isolated evidence retained at {temp}", file=sys.stderr)
         return 1
     print(
-        "PASS native setup, same-origin health/login, two clean starts/stops, "
+        "PASS automatic private PostgreSQL/native setup, same-origin health/login, "
+        "two clean starts/stops, "
         "and changed synthetic admin password persistence; camera not run."
     )
     return 0

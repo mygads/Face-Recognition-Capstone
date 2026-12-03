@@ -376,7 +376,7 @@ def test_windows_count_includes_copied_wal_without_opening_source(
         shutil.copyfile(producer, db)
         shutil.copyfile(producer.with_name(f"{producer.name}-wal"), wal)
     original = (db.read_bytes(), wal.read_bytes())
-    snapshot = setup._snapshot_queue((db, wal), private)
+    snapshot = setup._snapshot_queue((db, wal), private, diagnose=True)
     assert snapshot is not None and (snapshot.pending, snapshot.dead_letter) == (1, 0)
     assert (db.read_bytes(), wal.read_bytes()) == original
     assert sorted(path.name for path in staged.iterdir()) == sorted((db.name, wal.name))

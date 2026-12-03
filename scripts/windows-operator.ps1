@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -30,6 +30,7 @@ Write-Host '9. Nyalakan melalui autostart'
 Write-Host '10. Matikan melalui autostart'
 Write-Host '11. Cek status autostart'
 Write-Host '12. Hapus autostart (setelah berhenti)'
+Write-Host '13. Restart manual'
 Write-Host '0. Keluar'
 $choice = Read-Host 'Pilih menu'
 switch ($choice) {
@@ -63,6 +64,11 @@ switch ($choice) {
     '10' { & $scheduler -Mode $mode -Action Stop }
     '11' { & $scheduler -Mode $mode -Action Status }
     '12' { & $scheduler -Mode $mode -Action Remove }
+    '13' {
+        & py -3 $runtime stop
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        & py -3 $runtime start
+    }
     '0' { return }
     default { throw 'Pilihan tidak dikenal.' }
 }

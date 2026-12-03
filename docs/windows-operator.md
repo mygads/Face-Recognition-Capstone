@@ -1,4 +1,4 @@
-﻿# Panduan cepat operator Windows (AI Edge lokal)
+# Panduan cepat operator Windows (AI Edge lokal)
 
 Panduan ini untuk **uji/development pada satu PC Windows**, dengan alamat
 loopback. Bukan pengganti [runbook produksi sekolah](deployment.md) atau
@@ -63,7 +63,7 @@ Ganti password saat diminta. Setup berulang tidak mereset admin yang sudah ada.
 | Matikan | Matikan-Presensi-Tanpa-Docker.cmd | Matikan-Presensi-Docker.cmd |
 | Cek status | Cek-Presensi-Tanpa-Docker.cmd | Cek-Presensi-Docker.cmd |
 
-Untuk restart, matikan, pastikan runtime berhenti, lalu nyalakan kembali.
+Untuk restart, gunakan menu 13 atau matikan, pastikan runtime berhenti, lalu nyalakan kembali.
 Launcher hanya menghentikan proses/project miliknya dan **tidak menghapus
 volume atau database**. Biarkan terminal start tetap terbuka. Start harian
 tidak mengulang instalasi, migrasi, atau bootstrap. Setup/upgrade eksplisit
