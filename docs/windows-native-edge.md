@@ -97,9 +97,10 @@ startup (default `http://127.0.0.1:18000`). Jangan gunakan bundle sekolah.
 py -3 scripts/windows-native-edge.py camera-setup --bundle $bundlePath
 ```
 
-Isi `$bundlePath` dengan path bundle sebelum menjalankan perintah. Ikuti wizard;
-hentikan agent sementara bila wizard menjalankannya dan
-restart stack agar hanya ada satu proses kamera. Untuk menolak startup
+Isi `$bundlePath` dengan path bundle sebelum menjalankan perintah. Pairing
+native menyimpan binding; wizard kamera terpisah dijalankan melalui
+`camera-configure` ketika stack berhenti. Restart stack agar hanya ada satu
+proses kamera. Untuk menolak startup
 tanpa kamera yang sudah dipasangkan, jalankan `start --require-camera`.
 Pastikan perangkat **Online** dan preview bergerak. Status software tidak
 menggantikan kalibrasi, pemeriksaan heartbeat, dan uji presensi di lab.
@@ -108,6 +109,13 @@ hentikan stack lalu nyalakan dengan `start --without-camera`; status
 menunjukkan `Camera=Bypassed`. Untuk memilih kamera saat stack berhenti,
 jalankan `py -3 scripts/windows-native-edge.py camera-configure`.
 Setelah diperbaiki, hentikan dan jalankan `start --require-camera` lagi.
+
+### Ganti perangkat
+
+Untuk device yang sudah dicabut, gunakan menu 7 sesuai
+[panduan penggantian perangkat dan antrean](windows-operator.md#penggantian-perangkat-dan-antrean).
+Jangan ulangi pairing biasa atau hapus SQLite. Ganti webcam saja tidak
+memerlukan pencabutan device; gunakan `camera-configure`.
 
 ## Autostart opsional
 

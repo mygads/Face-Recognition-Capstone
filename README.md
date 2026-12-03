@@ -32,24 +32,62 @@ PostgreSQL 16 · Python + OpenCV + ONNX Runtime via `libs/recognition-core`.
 
 ## 3. Mulai dari clone GitHub
 
-### Windows: mulai dengan satu klik
+### Windows: mulai dengan satu klik (direkomendasikan)
 
-Untuk instalasi AI Edge lokal pada satu PC, buka **Presensi.cmd** dan pilih
-Docker atau native. Setup native dapat menyiapkan PostgreSQL 16 portable
-(checksum vendor diverifikasi), migrasi, dependensi, admin dan runtime.
-Ada shortcut start, stop dan status untuk kedua mode serta autostart opsional
-setelah login Windows. Gunakan [panduan cepat operator Windows](docs/windows-operator.md).
-Launcher lokal bukan deployment production dan tidak membuka akses LAN.
+Untuk satu PC Windows yang menjalankan web, Core API, database, dan kamera uji,
+gunakan **Presensi.cmd**. Ini adalah launcher lokal/loopback, bukan deployment
+production. Siapkan Git, Python 3.11+ dengan perintah `py -3`, dan Node.js/npm
+sesuai [package.json](apps/web/package.json). Untuk mode Docker, siapkan juga
+Docker Desktop (WSL2, Linux containers); untuk native, PostgreSQL 16 dapat
+disiapkan otomatis oleh launcher.
 
-### Pilih cara menjalankan AI Edge di Windows
+```powershell
+git clone --branch main https://github.com/mygads/Face-Recognition-Capstone.git
+cd Face-Recognition-Capstone
+```
+
+Klik dua kali `Presensi.cmd`, pilih **1 Tanpa Docker** atau **2 Dengan Docker**,
+lalu pilih menu **1 Setup pertama dan nyalakan**. Setup menyiapkan dependensi
+aplikasi, migrasi database, admin development pada database kosong, dan
+model browser yang checksum-nya diverifikasi.
+
+| Kegiatan | Menu di Presensi.cmd |
+| --- | --- |
+| Setup awal | 1 |
+| Nyalakan / matikan / status | 2 / 3 / 4 |
+| Nyalakan tanpa kamera | 5 |
+| Pairing awal / penggantian perangkat | 6 / 7 |
+| Pasang autostart setelah login | 8 |
+| Start / stop / status autostart | 9 / 10 / 11 |
+| Hapus autostart | 12 |
+| Restart manual | 13 |
+
+| Mode | Web default | Core API default |
+| --- | --- | --- |
+| Native | http://127.0.0.1:15173 | http://127.0.0.1:18000 |
+| Docker terkelola | http://127.0.0.1:5173 | http://127.0.0.1:8000 |
+
+Baca [panduan operator Windows](docs/windows-operator.md) untuk shortcut CMD,
+akun awal, pemilihan port, pairing, [penggantian perangkat dan antrean
+SQLite](docs/windows-operator.md#penggantian-perangkat-dan-antrean), autostart,
+dan pemecahan masalah. Jangan mencampur launcher lama dan launcher terkelola
+pada checkout/port yang sama atau menghapus volume untuk mengganti mode.
+Peralihan mode menggunakan checkout berbeda; migrasi data memerlukan
+backup/restore tersendiri.
+
+### Pilih lokasi deployment AI Edge
 
 | Lokasi | Cara menjalankan |
 | --- | --- |
-| Satu PC Windows, tanpa Docker | PostgreSQL 16, Core API, web dan agent kamera berjalan langsung di Windows. Ikuti [setup, restart dan autostart tanpa Docker](docs/windows-native-edge.md). |
-| Satu PC Windows, dengan Docker | PostgreSQL dan Core API di Docker Desktop; web dan agent di Windows. Ikuti langkah Docker di bawah. |
-| PC kamera lab dengan server sekolah terpisah | Tidak perlu Docker atau database di PC kamera. Ikuti [panduan Windows lab](docs/windows-lab-pilot.md). |
+| Satu PC Windows, tanpa Docker | [Launcher native](docs/windows-native-edge.md) |
+| Satu PC Windows, dengan Docker | [Launcher Docker terkelola](docs/windows-operator.md) |
+| PC kamera lab dengan Core sekolah terpisah | [Panduan Windows lab](docs/windows-lab-pilot.md); tidak perlu Docker/database di PC kamera. |
 
-### Instalasi lokal dengan Docker
+### Instalasi Docker manual (Ubuntu atau launcher Windows lama)
+
+Bagian ini merupakan alternatif untuk pengguna Linux atau checkout Windows
+yang sebelumnya sudah memakai `scripts/start-local.py` / `Mulai-Presensi-Lokal.cmd`.
+Untuk instalasi Windows baru, gunakan menu Presensi.cmd di atas.
 
 Prasyarat: Git, Python 3.11+, Node.js/npm sesuai
 [`apps/web/package.json`](apps/web/package.json), dan Docker Compose v2
@@ -95,11 +133,10 @@ stack Compose yang sama setelah migrasi/bootstrap, maksimal 120 detik.
 Jika gagal, ikuti perintah `docker compose ... ps` yang ditampilkan;
 jangan hapus volume. Pemeriksaan ini tidak membuktikan kamera, model,
 atau presensi otomatis siap. Bila unduhan model tertunda, UI/API tetap bisa diperiksa;
-pendaftaran/pengenalan tidak dianggap siap. Pada pengembangan lokal, bila
-aset overlay mesh Face Landmarker belum ada dan server unduhan tidak
-terjangkau, Vite tetap berjalan tanpa overlay setelah percobaan unduh
-maksimal 10 detik. CI menjalankan build produksi; build tetap memerlukan
-aset checksum-terverifikasi. Berkas model yang sudah ada tetapi
+pendaftaran/pengenalan tidak dianggap siap. Setup Windows terkelola/wizard dan build produksi mewajibkan aset
+Face Landmarker terverifikasi. Jalur Vite development biasa (`npm run dev`)
+masih mengizinkan fallback tanpa mesh bila aset belum ada dan unduhan gagal;
+ini bukan bukti bahwa setup terkelola telah selesai. Berkas model yang sudah ada tetapi
 rusak tidak dipakai saat unduh penggantinya gagal.
 
 Buka URL loopback yang ditampilkan Vite (default
@@ -185,7 +222,9 @@ Compose, atau override `PRESENSI_BOOTSTRAP_PASSWORD` dari shell.
 ### Akun awal dan penggantian kata sandi
 
 Untuk database development kosong, email awalnya `admin@local.test`.
-Dengan `--windows-edge-setup`, startup membuat password sementara acak jika
+Native: ikuti [cara melihat password awal native](docs/windows-native-edge.md#login-pertama).
+Pada Docker terkelola (atau launcher lama dengan `--windows-edge-setup`),
+setup membuat password sementara acak jika
 `PRESENSI_BOOTSTRAP_PASSWORD` kosong. Nilainya disimpan di `.env` yang diabaikan
 Git, **bukan** dicetak ke log startup. Bila nilai sudah diatur di `.env`,
 jalur ini memakainya, bukan menggantinya. Untuk menampilkan **hanya** nilai
@@ -229,7 +268,8 @@ seed admin, atau hapus volume hanya untuk menyalakan aplikasi.
 | Instalasi awal | Setelah login Windows | Cara cek |
 | --- | --- | --- |
 | Lokal tanpa Docker | Klik dua kali **Mulai-Presensi-Tanpa-Docker.cmd**. Launcher menyalakan PostgreSQL, Core API dan web, serta agent jika sudah dipasangkan. | Klik **Cek-Presensi-Tanpa-Docker.cmd**. Ikuti [panduan setup dan autostart opsional setelah login](docs/windows-native-edge.md). |
-| Lokal dengan Docker | Klik dua kali **Mulai-Presensi-Lokal.cmd**. Launcher menunggu Docker Desktop Linux, lalu menyalakan PostgreSQL, Core API, web, dan agent yang telah dipasangkan. Jika Docker Desktop belum siap, buka aplikasinya lalu ulangi. | Jalankan `docker compose --project-name presensi-local-dev ps` dari checkout dan buka alamat web yang dicetak launcher. Ganti nama proyek dengan yang dipakai saat setup. |
+| Docker terkelola | Klik **Mulai-Presensi-Docker.cmd**. | Klik **Cek-Presensi-Docker.cmd**. Untuk berhenti, klik **Matikan-Presensi-Docker.cmd**. |
+| Docker launcher lama | Klik dua kali **Mulai-Presensi-Lokal.cmd**. Launcher menunggu Docker Desktop Linux, lalu menyalakan PostgreSQL, Core API, web, dan agent yang telah dipasangkan. Jika Docker Desktop belum siap, buka aplikasinya lalu ulangi. | Jalankan `docker compose --project-name presensi-local-dev ps` dari checkout dan buka alamat web yang dicetak launcher. Ganti nama proyek dengan yang dipakai saat setup. |
 | PC yang hanya menjalankan kamera lab | Setelah pairing, klik dua kali **Mulai-Kamera-Lab.cmd**. PostgreSQL, Core API, dan web tetap berjalan di server sekolah, bukan di PC kamera. | Di panel perangkat, pastikan status **Online** dan preview bergerak sebelum presensi. |
 
 Jika container Docker lama sudah dihapus, jalankan
@@ -237,9 +277,17 @@ Jika container Docker lama sudah dihapus, jalankan
 proyek yang sama seperti saat instalasi awal, agar volume yang masih ada
 bisa dipakai kembali. Restart tidak mengembalikan volume yang sudah dihapus.
 
-### Wizard kamera lokal vs PC lab dengan Core sekolah
+### Kamera lokal vs PC lab dengan Core sekolah
 
-- **Lokal**: tunggu Vite, ganti password, buat lab/perangkat **AI Edge uji**,
+- **Lokal terkelola (native/Docker)**: jalankan menu 5, unduh bundle perangkat
+  AI Edge uji dengan URL Core sesuai mode (lihat tabel di atas), dan gunakan
+  menu 6 di jendela Presensi.cmd lain. Setelah pairing, stop dan start lagi.
+  Untuk mengubah webcam tanpa mengganti identitas, ikuti konfigurasi kamera
+  pada [panduan operator](docs/windows-operator.md).
+  Jika device lama dicabut atau dihapus, gunakan
+  [menu 7 dan review antrean](docs/windows-operator.md#penggantian-perangkat-dan-antrean),
+  bukan pairing biasa atau penghapusan SQLite.
+- **Lokal launcher lama**: tunggu Vite, ganti password, buat lab/perangkat **AI Edge uji**,
   lalu unduh bundle dengan Core URL persis `http://127.0.0.1:8000` (atau port
   API pilihan). Masukkan path bundle ke wizard di jendela lain. Jangan pakai
   bundle sekolah; jalur lokal memakai loopback dan menyimpan config/token/outbox
@@ -261,7 +309,8 @@ bisa dipakai kembali. Restart tidak mengembalikan volume yang sudah dihapus.
 `$bundlePath` adalah path lokal ke berkas rahasia yang dikeluarkan Core sekolah.
 Ikuti [pilot Windows](docs/windows-lab-pilot.md) untuk TLS, akses dan rollback.
 
-Untuk berhenti, tekan Ctrl+C pada startup Vite, lalu jalankan
+Untuk berhenti pada launcher Docker lama, tekan Ctrl+C pada startup Vite,
+lalu jalankan
 `py -3 scripts/dev.py dev-down --compose-project presensi-local-dev`
 (Windows) atau `python3 scripts/dev.py dev-down --compose-project presensi-local-dev`
 (Ubuntu). Gunakan **nama proyek yang sama**; operasi ini tidak menghapus volume.

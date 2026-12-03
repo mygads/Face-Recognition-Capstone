@@ -14,7 +14,7 @@ Jangan memakai data biometrik siswa nyata untuk UAT.
 - Untuk native: PostgreSQL 16 tidak perlu dipasang manual. Launcher memakai
   PostgreSQL 16 resmi yang sudah tersedia atau mengunduh ZIP vendor yang
   dipin SHA-256 ke data privat checkout. Tidak membuat Windows Service.
-  Alternatif offline: `py -3 scripts/windows-native-edge.py setup --auto-postgres --pg-archive "D:\\postgresql-16.16-2-windows-x64-binaries.zip"`.
+  Alternatif offline: `py -3 scripts/windows-native-edge.py setup --auto-postgres --pg-archive "D:\postgresql-16.16-2-windows-x64-binaries.zip"`.
 - Siapkan koneksi internet untuk Python/npm, model dan Docker image. Model
   YuNet/SFace untuk evaluasi memerlukan persetujuan lisensi dan kalibrasi
   sebelum penggunaan operasional. Web/API bisa diperiksa tanpa kamera.
@@ -63,7 +63,8 @@ Ganti password saat diminta. Setup berulang tidak mereset admin yang sudah ada.
 | Matikan | Matikan-Presensi-Tanpa-Docker.cmd | Matikan-Presensi-Docker.cmd |
 | Cek status | Cek-Presensi-Tanpa-Docker.cmd | Cek-Presensi-Docker.cmd |
 
-Untuk restart, gunakan menu 13 atau matikan, pastikan runtime berhenti, lalu nyalakan kembali.
+Untuk restart, gunakan menu 13 atau matikan, pastikan runtime berhenti,
+lalu nyalakan kembali.
 Launcher hanya menghentikan proses/project miliknya dan **tidak menghapus
 volume atau database**. Biarkan terminal start tetap terbuka. Start harian
 tidak mengulang instalasi, migrasi, atau bootstrap. Setup/upgrade eksplisit
@@ -73,34 +74,116 @@ Docker terkelola memakai project tetap per checkout, berbeda dari launcher
 lama `Mulai-Presensi-Lokal.cmd`. Jika checkout sudah mempunyai project lama,
 gunakan launcher asal atau checkout terpisah; jangan menimpa volume.
 
-## 4. Pasangkan atau ganti perangkat
+## 4. Kamera dan perangkat
 
-1. Nyalakan stack tanpa kamera dari menu 5 (matikan runtime yang sedang
-   berjalan dahulu). Buat lab/perangkat AI Edge di dashboard dan unduh bundle
-   Core lokal sesuai alamat pada tabel atau port konfigurasi.
-2. Menu 6 pada jendela Presensi.cmd lain untuk pairing. Setelah selesai,
-   hentikan runtime dan mulai kembali. Periksa status Online dan preview
-   bergerak; status ready software bukan validasi kamera fisik.
-3. Webcam saja berubah: jangan cabut device, gunakan konfigurasi kamera.
-   Native: stop lalu `py -3 scripts/windows-native-edge.py camera-configure`.
-   Docker: gunakan wizard installer dengan identitas yang sama setelah agent
-   berhenti.
-4. Device UUID berubah: tutup sesi, hentikan agent, rekonsiliasi event tertunda
-   dengan kredensial lama sebelum pencabutan bila memungkinkan. Cabut device
-   lama di dashboard, buat perangkat baru. Nyalakan web/API tanpa kamera.
-   Gunakan menu 7, masukkan bundle dan UUID lama; tinjau jumlah event tertunda
-   dan dead-letter, lalu konfirmasi `ARCHIVE` atau `ARCHIVE ANYWAY` bila jumlah
-   tidak dapat diperiksa. Menekan Enter membatalkan. Arsip tidak direplay
-   dengan device baru; jangan salin SQLite lama ke state baru.
-   Bila penulisan konfigurasi atau token gagal, journal mencoba memulihkan
-   konfigurasi dan antrean lama. Jika terjadi interupsi, jalankan recovery
-   sesuai pesan sebelum mencoba kembali.
-5. Verifikasi device baru Online, kamera test terpisah dari presensi,
-   enrollment, dan kiosk dengan sesi sintetis.
+### Pairing pertama
+
+1. Pilih mode yang sama seperti setup. Jalankan menu 5 agar Core/web hidup
+   tanpa agent kamera. Biarkan terminal itu terbuka.
+2. Login admin, buat laboratorium dan perangkat AI Edge uji, unduh bundle
+   perangkat dari dashboard. Gunakan URL Core pada tabel bagian 1, bukan URL
+   web atau URL server sekolah.
+3. Buka Presensi.cmd di jendela lain, pilih mode yang sama dan menu 6. Masukkan
+   path file bundle. Setelah berhasil, hentikan stack dengan menu 3.
+4. Native: untuk memilih kamera ketika stack berhenti, jalankan
+   `py -3 scripts/windows-native-edge.py camera-configure`.
+   Docker: ikuti wizard pemilihan kamera pada installer; gunakan perintah
+   configure-camera yang dicetak installer bila perlu mengubah pilihan.
+5. Nyalakan kembali dengan menu 2, cek menu 4, pastikan perangkat Online dan
+   preview bergerak. Hapus bundle unduhan yang mengandung rahasia setelah
+   verifikasi. Jangan menganggap preview/heartbeat sebagai bukti kalibrasi.
+
+### Penggantian perangkat dan antrean
+
+**Webcam saja berubah?** Jangan hapus device dan jangan reset antrean.
+Hentikan agent dan konfigurasi ulang indeks/resolusi/FPS dengan identitas
+yang sama.
+
+**Device lama dinonaktifkan/dicabut dan ingin mendaftarkan device baru?**
+Gunakan alur berikut, bukan memaksa pairing biasa:
+
+1. Akhiri sesi aktif. Bila antrean lama masih harus dikirim, sinkronkan
+   melalui device lama sebelum kredensial dicabut. Cek pending/dead-letter
+   pada panel perangkat. Dead-letter tidak otomatis dikirim ulang.
+2. Hentikan stack (menu 3 atau menu 10 bila memakai autostart). Pastikan
+   agent berhenti dan tidak ada tugas/jadwal lain yang memulainya lagi.
+   Jika antrean masih dibuka proses lain, tutup proses tersebut secara normal.
+3. Nyalakan Core/web melalui menu 5. Cabut perangkat lama di dashboard jika
+   belum dicabut, buat perangkat baru, dan unduh bundle baru dari Core yang
+   sama. Catat UUID lengkap perangkat lama.
+4. Buka menu 7 pada terminal lain. Masukkan path bundle dan UUID lama
+   yang diminta. Installer akan menolak konfigurasi/path yang tidak aman
+   atau kredensial pengganti yang tidak valid.
+5. Tinjau jumlah antrean yang ditampilkan:
+
+   | Kondisi | Tindakan |
+   | --- | --- |
+   | Masih perlu mengirim event lama | Tekan Enter untuk batal; rekonsiliasi dengan admin. |
+   | Jumlah pending dan dead-letter diketahui; siap mengarsipkan | Ketik `ARCHIVE`. |
+   | Jumlah tidak bisa diverifikasi | Tekan Enter; periksa penyebab. Gunakan `ARCHIVE ANYWAY` hanya dengan persetujuan admin bahwa event lama mungkin tidak tersinkron. |
+   | Agent/SQLite masih aktif | Berhenti; matikan agent dan tutup pemakai SQLite, lalu ulangi menu 7. |
+
+6. Jika berhasil, file SQLite lama, sidecar terkait, dan cache perangkat
+   lama dipindah ke folder `state-archive-*` dalam direktori data privat
+   instalasi. Konfigurasi sekarang menunjuk UUID baru. Agent baru membuat
+   antrean SQLite baru; **arsip lama tidak diputar ulang dengan device baru**.
+   Absensi yang sebelumnya tercatat di Core tetap tersimpan.
+7. Matikan stack, periksa/pilih kembali webcam bila diperlukan, lalu nyalakan
+   dengan menu 2. Pastikan device baru Online dan preview bergerak. Untuk
+   menolak startup tanpa kamera, jalankan `start --require-camera` pada
+   launcher Python sesuai mode. Cek enrollment/kiosk dengan data sintetis
+   dan kalibrasi sebelum menggunakan presensi nyata.
+
+Arsip adalah data sensitif. Simpan sesuai kebijakan sekolah; jangan hapus,
+edit, atau menyalin SQLite lama ke antrean baru untuk memulihkan event.
+Apabila device lama sudah dicabut, event yang belum terkirim memerlukan
+rekonsiliasi oleh admin, bukan replay otomatis dengan kredensial baru.
+
+### Troubleshooting penggantian
+
+| Gejala | Solusi |
+| --- | --- |
+| Pairing biasa menolak existing outbox | Gunakan menu 7 setelah memenuhi prasyarat di atas. |
+| Core tidak dapat memverifikasi device baru | Cek Core hidup di menu 5, URL bundle sesuai port, perangkat aktif, dan bundle baru berasal dari Core yang sama. |
+| Old UUID atau path tidak cocok | Periksa apakah checkout, mode, dan akun Windows sama. Jangan mengubah lokasi data/SQLite secara manual. |
+| Ada pesan setup journal/recovery | Jangan start agent. Minta admin menjalankan recovery installer terhadap config dan token instalasi yang sama. Jangan hapus journal atau arsip. |
+| Perangkat terpasang tetapi readiness gagal | Periksa model, konfigurasi, kamera, Core dan log. Jika aktivasi berhasil, jangan ulangi replacement; periksa binding baru dan perbaiki readiness. |
+
+Jika perlu pemulihan journal, jalankan dari checkout yang sama dan dalam
+terminal privat, ketika agent berhenti. Gunakan interpreter venv instalasi
+serta path config dan token yang benar dari instalasi tersebut:
+
+```powershell
+& $pythonVenv scripts/apply_device_setup.py --config $configPath --token-file $tokenPath --recover-only
+```
+
+Isi ketiga variabel path sesuai instalasi, tanpa membaca atau membagikan isi
+berkas rahasia. Perintah ini hanya memulihkan transaksi setup yang terputus,
+bukan mengganti identitas atau memulihkan absensi. Bila recovery menolak,
+jangan paksa reset; pertahankan data untuk pemeriksaan admin.
+
+### Preview kiosk
 
 Kiosk memperlihatkan mesh 478 titik bila satu wajah cocok dengan kamera
 berpasangan, frame segar dan sesi aktif. Mesh visual hanya berada di browser,
 maksimum 4 FPS, tidak menentukan presensi; fallback kotak tetap tersedia.
+
+### Uji ulang penggantian (developer / UAT)
+
+Tes integrasi Windows menggunakan Core API asli melalui HTTP loopback,
+database Core in-memory yang terisolasi, data perangkat sintetis, dan
+EventOutbox SQLite asli dalam direktori sementara. Tidak menjalankan kamera,
+agent produksi atau mengakses database sekolah. Gunakan venv development
+dengan dependensi API dan pytest terpasang (lihat requirements-dev.txt):
+
+```powershell
+python -m pytest -q apps/api/tests/test_windows_replacement_live.py
+```
+
+Jalankan dari root repository. Tes ini mencakup mode native dan Docker,
+penolakan database yang masih terbuka, kredensial baru tidak valid, batal
+arsip, pengarsipan byte-for-byte, antrean baru kosong, serta heartbeat
+perangkat baru. Pengujian hardware dan akurasi di lab tetap diperlukan.
 
 ## 5. Autostart opsional
 
