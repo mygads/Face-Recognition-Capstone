@@ -210,3 +210,47 @@ configuration is promising for heavy load, but not uniformly better at
 small concurrency. Production remains at its reviewed configuration.
 No claim is made for 16 live cameras, WAN, accepted-face latency,
 operational accuracy, or full school capacity.
+
+## Live pilot audit (2026-12-05)
+
+Runtime db25d15c: all four Compose services healthy, restart count zero,
+no OOM, 4 vCPU and 6144 MiB hard limits including no additional swap.
+Database and AI have no published ports; Core and Nginx host bindings are
+loopback only. All four use unless-stopped restart policy. Idle memory
+snapshot: DB 40 MiB, Core 116.1 MiB, AI 49.14 MiB, Nginx 11.2 MiB.
+This is not model-loaded production memory usage.
+
+Twenty sequential fresh curl HTTPS /health requests from the Windows PC:
+20/20 HTTP 200, median 186.70 ms, nearest-rank p95 216.43 ms, max
+245.66 ms. Twenty sequential origin health requests from Ubuntu:
+20/20 HTTP 200, median 6.54 ms, p95 7.22 ms, max 8.25 ms.
+Chrome headless desktop/mobile viewport, one cold visit and reload per
+viewport: login visible at 728/758 ms cold and 216/224 ms reload; cold
+resource transfer 356 KiB in each viewport. Chrome observed HTTP/2 cold
+and HTTP/3 reload, secure context and no horizontal overflow.
+These are small smoke samples, not SLA or attendance measurements.
+
+Public / and /health return 200; /api/v1/auth/me, browser-capture/capabilities,
+sessions and admin/system/ai-readiness return 401 anonymously. /docs,
+/redoc, /openapi.json and /internal/web-capture/metrics return 404.
+HSTS (86400s), frame denial, nosniff, no-referrer and camera-only
+Permissions-Policy present. No CSP observed; review report-only CSP and
+explicit private/no-store caching of authenticated API responses before
+wider rollout. Authenticated public UAT was not performed in this audit.
+
+The latest prior CI (c9181366) had 19 failing tests at the WIB date boundary:
+the shared device/runtime fixture created an active session with opened_at
+two minutes before now, which can be on the previous local date. Existing
+production expiration logic correctly closed that fixture session. Test
+fixtures now choose a clock with sufficient time before/after local midnight;
+the fixed Jakarta preview scenario still explicitly uses Jakarta. Added
+20 boundary cases and aligned adjacent-preview/correction fixtures. Targeted
+regression: 60 passed, no skips with disposable PostgreSQL, one dependency
+deprecation warning. Only tests/docs changed; runtime behavior unchanged.
+
+Live AI profile AI_WEB_CENTRAL, models_ready true, managed configuration
+applied, thresholds_configured false, recognition_ready false, capture
+approval false, liveness disabled/not required. Two workers, one ORT
+intra-op thread. Do not use health latency or previous synthetic benchmarks
+as evidence of operational recognition accuracy. Keep capture guarded until
+consented evaluation, licensing and actual physical-camera acceptance.

@@ -45,7 +45,7 @@ from presensi_api.db.session import get_db_session
 from presensi_api.device_health import device_health_status
 from presensi_api.main import app
 from presensi_api.retention import apply_recognition_event_retention
-from presensi_api.session_lifecycle import as_utc
+from presensi_api.session_lifecycle import as_utc, scheduled_end_at
 
 DEVICE_ID = UUID("91d79367-8f2a-479e-8ae2-b820f7a0e6f8")
 OTHER_DEVICE_ID = UUID("b9773dfd-653e-457c-a9ce-55a818663aed")
@@ -55,6 +55,30 @@ LAB_ID = UUID("0bcdbd9c-6328-4e39-8158-e0bb85e54210")
 TOKEN = "t" + secrets.token_urlsafe(48)
 MODEL_NAME = "opencv-zoo-sface"
 MODEL_VERSION = "synthetic-v1"
+
+
+def _safe_runtime_clock(now: datetime) -> tuple[str, datetime]:
+    """Keep live-clock synthetic schedules away from the local-day boundary."""
+    for timezone_name in ("Asia/Jakarta", "UTC"):
+        local_now = now.astimezone(ZoneInfo(timezone_name))
+        if time(1, 0) <= local_now.time() <= time(22, 0):
+            return timezone_name, local_now
+    raise AssertionError("No safe fixture time zone")
+
+
+@pytest.mark.parametrize("utc_hour", [0, 16, 17, 18, 23])
+@pytest.mark.parametrize("minute", [0, 1, 58, 59])
+def test_runtime_fixture_session_does_not_expire_at_midnight(
+    utc_hour: int, minute: int
+) -> None:
+    now = datetime(2026, 12, 4, utc_hour, minute, tzinfo=UTC)
+    timezone_name, local_now = _safe_runtime_clock(now)
+    opened_at = now - timedelta(minutes=2)
+    schedule = PracticumSchedule(
+        timezone_name=timezone_name, start_time=time(0, 1), end_time=time(23, 59)
+    )
+    assert opened_at.astimezone(ZoneInfo(timezone_name)).date() == local_now.date()
+    assert scheduled_end_at(schedule, opened_at) > now + timedelta(hours=1)
 
 
 @pytest.fixture
@@ -93,7 +117,7 @@ def runtime_database(
     app.dependency_overrides[get_db_session] = override_db
     app.state.request_rate_limiter = SlidingWindowRateLimiter()
     now = datetime.now(UTC)
-    local_now = now.astimezone(ZoneInfo("Asia/Jakarta"))
+    timezone_name, local_now = _safe_runtime_clock(now)
     start = time(0, 1)
     end = time(23, 59)
     opened_at = now - timedelta(minutes=2)
@@ -134,7 +158,7 @@ def runtime_database(
         weekday=local_now.weekday(),
         start_time=start,
         end_time=end,
-        timezone_name="Asia/Jakarta",
+        timezone_name=timezone_name,
         effective_from=local_now.date() - timedelta(days=1),
     )
     attendance_session = AttendanceSession(
@@ -430,6 +454,7 @@ def test_preview_gallery_is_lab_and_schedule_scoped_without_an_active_session(
     with factory.begin() as session:
         schedule = session.scalars(select(PracticumSchedule)).one()
         schedule.weekday = 0
+        schedule.timezone_name = "Asia/Jakarta"
         schedule.start_time = time(9, 0)
         schedule.end_time = time(11, 0)
         schedule.effective_from = fixed_now.astimezone(ZoneInfo("Asia/Jakarta")).date()
@@ -1008,12 +1033,7 @@ def test_adjacent_preview_windows_do_not_duplicate_stored_templates(
     runtime_database: tuple[sessionmaker[Session], dict[str, Any]],
 ) -> None:
     factory, _ = runtime_database
-    now = datetime.now(ZoneInfo("Asia/Jakarta"))
-    timezone_name = "Asia/Jakarta"
-    # Set a fixture with enough room on either side of local midnight.
-    if not time(0, 10) <= now.time() <= time(23, 25):
-        now = now.astimezone(UTC)
-        timezone_name = "UTC"
+    timezone_name, now = _safe_runtime_clock(datetime.now(UTC))
     local_date = now.date()
     next_start = (now + timedelta(minutes=5)).time()
     with factory.begin() as session:
@@ -1081,9 +1101,10 @@ def test_edge_retry_after_closed_correction_returns_full_current_record(
     now = datetime.now(UTC).replace(microsecond=0)
     with factory.begin() as db:
         schedule = db.scalars(select(PracticumSchedule)).one()
-        schedule.timezone_name = (
-            "UTC" if time(0, 5) <= now.time() <= time(23, 50) else "Asia/Jakarta"
-        )
+        timezone_name, local_now = _safe_runtime_clock(now)
+        schedule.timezone_name = timezone_name
+        schedule.weekday = local_now.weekday()
+        schedule.effective_from = local_now.date() - timedelta(days=1)
         teacher_id = schedule.teacher_user_id
         running = db.get(AttendanceSession, SESSION_ID)
         assert running is not None
