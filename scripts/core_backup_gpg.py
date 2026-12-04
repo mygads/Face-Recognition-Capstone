@@ -15,6 +15,8 @@ class BackupCredentialError(ValueError):
 
 
 def _open_credential(path: str) -> int:
+    if sys.platform != "linux":
+        raise BackupCredentialError("The protected backup helper requires GNU/Linux.")
     if not os.path.isabs(path):
         raise BackupCredentialError("Provide an absolute backup credential file path.")
     if not stat.S_ISREG(os.lstat(path).st_mode):

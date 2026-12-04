@@ -197,7 +197,7 @@ def _write_staged(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     with os.fdopen(fd, "wb") as output:
-        if os.name != "nt":
+        if sys.platform != "win32":
             os.fchmod(output.fileno(), mode)
         output.write(data)
         output.flush()

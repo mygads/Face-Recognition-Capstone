@@ -277,8 +277,9 @@ def save_local_env_setting(name: str, value: str) -> None:
         with os.fdopen(fd, "wb") as output:
             output.write(updated)
             output.flush()
-            if target_stat is not None and os.name != "nt":
-                os.fchmod(output.fileno(), stat.S_IMODE(target_stat.st_mode))
+            if sys.platform != "win32":
+                if target_stat is not None:
+                    os.fchmod(output.fileno(), stat.S_IMODE(target_stat.st_mode))
             os.fsync(output.fileno())
         staged.replace(target)
     finally:
