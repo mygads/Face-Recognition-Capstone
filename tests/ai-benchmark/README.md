@@ -216,3 +216,29 @@ with disjoint calibration/holdout subjects. Include normal, low-light,
 backlight, pose, distance and occlusion conditions. Report FPIR/FNIR,
 unscored/quality failures, APCER/BPCER, support counts, and model hashes;
 never tune a threshold using holdout or school production data.
+
+## HTTP admission rehearsal
+
+`http_admission_benchmark.py` exercises a real private AI Service over loopback
+HTTP in a disposable network-disabled Docker container with read-only evaluation
+models. It never connects to Core, PostgreSQL, a school roster, or a camera.
+It creates five synthetic non-person JPEG frames and 6000 synthetic unit vectors
+(no identity data), requires rejection without a returned identity, and verifies
+authorization, malformed burst rejection, missing gallery, cold cache, and
+bounded busy retry at 1, 2, 4, 8 and 16 simultaneous simulated stations.
+The service loads the actual models; because inputs contain no human face,
+liveness/embedding stages are not guaranteed to execute. For their isolated
+compute cost use capacity_benchmark.py.
+
+Example from PowerShell on the Docker build workstation:
+
+    $models = (Resolve-Path models/weights).Path
+    $bench = (Resolve-Path tests/ai-benchmark/http_admission_benchmark.py).Path
+    docker run --rm --network none --cpus 2.5 --memory 3g --memory-swap 3g -e OPENBLAS_NUM_THREADS=1 -e OMP_NUM_THREADS=1 -e PRESENSI_ORT_INTRA_OP_THREADS=1 --mount "type=bind,source=$models,target=/models,readonly" --mount "type=bind,source=$bench,target=/http_admission_benchmark.py,readonly" --entrypoint python presensi-central-ai:db25d15c /http_admission_benchmark.py --models /models --workers 2
+
+Repeat with --workers 3. The model thresholds inside this harness are synthetic
+rejection fixtures, never production calibration. Do not configure the real
+application from these settings. Record both cold-cache time and final
+P95 with retry; first-response P95 includes busy replies and is not final
+attendance latency. This benchmark cannot establish capacity for 16 physical
+cameras, TLS/network latency, full attendance success, or biometric accuracy.

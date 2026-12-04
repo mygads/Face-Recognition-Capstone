@@ -144,3 +144,69 @@ adalah kandidat evaluasi, bukan konfigurasi produksi yang sudah tervalidasi.
 Model anti-spoof MN3 dan SFace masih perlu review lisensi operasional sekolah.
 Kalibrasi 1:N dan liveness harus menggunakan data relawan berizin dan holdout
 representatif; tidak ada threshold baru yang diaktifkan.
+
+## Follow-up release verification
+
+Commit db25d15c passed push CI (1078 Python tests, 5 skips; 571 Vue unit
+tests; 83 Playwright). Manual CI also passed the native Windows smoke with
+private PostgreSQL setup, two start/stop cycles and changed synthetic admin
+password persistence. The production API and AI images were rebuilt on
+the workstation, checked with pip check, and transferred using SHA-256.
+Source and image archives were verified before deployment. Unchanged frontend
+assets were reused from the previously reviewed release.
+
+On the Ubuntu guarded pilot, the release was upgraded to db25d15c.
+A controlled rollback to 0b1183d1 and return to db25d15c succeeded only after
+checking no active attendance sessions. PostgreSQL container ID was unchanged
+throughout. The script's automatic failure-triggered rollback path was not
+fault-injected on the public service. All four containers are healthy,
+4 vCPU/6144 MiB runtime caps remain in place, and public health returns 200.
+Models are present, managed configuration applied, thresholds not configured
+and recognition not ready. No biometric approval or threshold was changed.
+
+The rebuilt Core image also passed a disposable PostgreSQL schema migration,
+seed, backup/restore and restart rehearsal. Chrome on the PC verified login
+redirect, responsive login form and reload without horizontal overflow on local
+and public origins at 1366x768 and 390x844. This was unauthenticated testing;
+the local bootstrap-credential login call still requires interactive approval.
+
+For license review, OpenCV Zoo describes YuNet as MIT and SFace as Apache
+2.0; the original MN3 model is MIT according to Open Model Zoo. The MN3
+training dataset CelebA-Spoof limits use to non-commercial research and
+restricts use of derived data. Retain the evaluation-only decision until
+model provenance, exact asset license, school governance, and applicable
+data protection requirements are reviewed. These notices alone do not approve
+a production school biometric system.
+
+Sources:
+- https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet
+- https://github.com/opencv/opencv_zoo/tree/main/models/face_recognition_sface
+- https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/public/anti-spoof-mn3
+- https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebA_Spoof.html
+
+### Real private HTTP admission rehearsal (synthetic inputs)
+
+Image db25d15c, network-disabled Docker on PC, 2.5 CPU/3 GiB, actual
+YuNet/SFace/MN3 loaded, five non-person JPEGs/burst, 6000 synthetic vectors,
+three rounds per group. No Core, DB, camera, or identity data. All 93 station
+requests completed in each run, returning no student identity. Two deliberately
+invalid requests in each run were rejected. Cold-cache and retry time are
+reported separately by the harness.
+
+| Concurrent simulated stations | 2 workers P95 final ms | 3 workers P95 final ms |
+| ---: | ---: | ---: |
+| 1 | 437.60 | 417.30 |
+| 2 | 1182.57 | 1828.76 |
+| 4 | 1763.40 | 1835.90 |
+| 8 | 4660.43 | 3078.52 |
+| 16 | 7309.19 | 4665.23 |
+
+Busy responses summed across all load groups: 145 (2 workers), 99 (3).
+An earlier run during simultaneous Docker build timed out when warming
+the expired gallery before the 16-station group. The harness now uses a
+new cache revision per group and both isolated reruns finished successfully.
+The 5-second service inference timeout was not increased. A 3-worker
+configuration is promising for heavy load, but not uniformly better at
+small concurrency. Production remains at its reviewed configuration.
+No claim is made for 16 live cameras, WAN, accepted-face latency,
+operational accuracy, or full school capacity.
