@@ -428,8 +428,8 @@ onBeforeUnmount(() => {
       >
       <div class="capture-buttons">
         <button
-          type="button"
           v-if="!diagnosticOnly"
+          type="button"
           :disabled="!available || !agreed || starting || enabled"
           @click="start(false)"
         >

@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Core API foundation for the practicum attendance system"
 requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.115,<1.0",
+  # FastAPI 0.165.1 calls the pre-1.46 OpenTelemetry logger signature.
+  # Keep the verified runtime pair until a compatible upgrade is tested.
+  "fastapi==0.165.1",
+  "opentelemetry-api==1.45.3",
   "uvicorn[standard]>=0.34,<1.0",
   "SQLAlchemy>=2.0,<3.0",
   "alembic>=1.13,<2.0",

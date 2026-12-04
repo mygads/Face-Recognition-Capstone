@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Central AI inference service for profile AI_CENTRAL"
 requires-python = ">=3.11"
 dependencies = [
-  "fastapi>=0.115,<1.0",
+  # FastAPI 0.165.1 calls the pre-1.46 OpenTelemetry logger signature.
+  # Keep the verified runtime pair until a compatible upgrade is tested.
+  "fastapi==0.165.1",
+  "opentelemetry-api==1.45.3",
   "Pillow>=10,<13",
   "httpx>=0.27,<1.0",
   "uvicorn[standard]>=0.34,<1.0",

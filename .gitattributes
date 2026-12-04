@@ -1,2 +1,12 @@
 # POSIX deployment scripts must remain LF even on Windows.
 *.sh text eol=lf
+
+# Match Prettier's endOfLine=lf on all frontend checkouts.
+apps/web/**/*.ts text eol=lf
+apps/web/**/*.vue text eol=lf
+apps/web/**/*.css text eol=lf
+apps/web/**/*.scss text eol=lf
+apps/web/**/*.js text eol=lf
+apps/web/**/*.mjs text eol=lf
+apps/web/**/*.json text eol=lf
+apps/web/**/*.html text eol=lf
