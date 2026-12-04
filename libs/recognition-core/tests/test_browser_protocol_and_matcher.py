@@ -64,3 +64,24 @@ def test_prepared_exact_distinct_rank_and_ties() -> None:
         )
     with pytest.raises(ValueError):
         matcher.match(_embedding((1.0, 0.0, 0.0)), tuple(reversed(gallery)))
+
+
+def test_prepared_school_size_gallery_matches_reference_with_ties() -> None:
+    np = pytest.importorskip("numpy")
+    rng = np.random.default_rng(1234)
+    vectors = rng.normal(size=(6000, 8))
+    vectors[0] = vectors[1] = vectors[2] = np.array([1.0] + [0.0] * 7)
+    gallery = tuple(
+        GalleryEntry(UUID(int=(index // 2) + 1), _embedding(tuple(row)))
+        for index, row in enumerate(vectors)
+    )
+    probe = _embedding((1.0,) + (0.0,) * 7)
+    reference = CosineSimilarityMatcher().match(probe, gallery, limit=len(gallery))
+    distinct: dict[UUID, float] = {}
+    for match in reference:
+        distinct.setdefault(match.student_id, match.similarity)
+    actual = PreparedExactMatcher(gallery).match(probe, gallery, limit=10)
+    assert [item.student_id for item in actual] == list(distinct)[:10]
+    assert [item.similarity for item in actual] == pytest.approx(
+        list(distinct.values())[:10], abs=1e-12
+    )

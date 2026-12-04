@@ -89,10 +89,10 @@ backup/restore tersendiri.
 | Profil | Cara instalasi yang tersedia |
 | --- | --- |
 | AI Edge | Presensi.cmd: Docker atau native, setup/start/stop/status/autostart terkelola |
-| AI Central | Docker; jalankan py -3 scripts/start-local.py --profile central untuk development, ikuti runbook produksi untuk server + STB |
-| AI Web Central | Docker; klik Mulai-Presensi-Web-Central.cmd atau jalankan py -3 scripts/start-local.py --profile web-central untuk development; lihat panduan produksi terisolasi |
+| AI Central | Presensi.cmd > AI Central: Docker demo lokal, setup/start/stop/status/restart/autostart Docker |
+| AI Web Central | Presensi.cmd > AI Web Central: Docker demo lokal, setup/start/stop/status/restart/autostart Docker; lihat panduan produksi terisolasi |
 
-Native terkelola dan autostart Windows untuk dua profil central belum disatukan dalam wizard; jangan menjalankan launcher Edge untuk profil central.
+Untuk dua profil central, launcher Windows menggunakan project Docker lokal dan environment privat terpisah, port web default 19002. Autostart Docker memakai restart policy dan memerlukan Docker Desktop start saat login. Native hanya didukung untuk Edge; jangan mencampur profil atau checkout. Lihat [panduan operator](docs/windows-operator.md#profil-central-docker-lokal).
 
 ### Pilih lokasi deployment AI Edge
 

@@ -1,9 +1,10 @@
 # AGENTS.md — Presensi Face Recognition
 
 ## Project purpose
-Sistem presensi praktikum SMA berbasis face recognition. Ada dua deployment profile yang harus tetap didukung oleh core yang sama:
+Sistem presensi praktikum SMA berbasis face recognition. Ada tiga deployment profile eksklusif yang harus tetap didukung oleh core yang sama:
 1. `AI_EDGE`: recognition berjalan di PC tiap laboratorium.
 2. `AI_CENTRAL`: STB di lab menjadi camera gateway, recognition berjalan di central AI server.
+3. `AI_WEB_CENTRAL`: kamera browser operator mengirim burst ke Core dan AI Service privat; hanya Core mencatat presensi.
 
 ## Mandatory architecture
 - Frontend: Vue 3 + Vite + TypeScript.
@@ -11,7 +12,7 @@ Sistem presensi praktikum SMA berbasis face recognition. Ada dua deployment prof
 - Backend: FastAPI.
 - Database: PostgreSQL. pgvector opsional untuk embedding storage/search.
 - AI: Python + OpenCV + ONNX Runtime melalui `libs/recognition-core`.
-- Edge and central mode MUST reuse recognition-core and attendance API/domain rules.
+- All three profiles MUST reuse recognition-core and attendance API/domain rules.
 - `recognition_events` != `attendance_records`.
 - Attendance final hanya dibuat setelah session/roster/business validation.
 

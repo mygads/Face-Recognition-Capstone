@@ -7,7 +7,33 @@ if (-not (Get-Command py.exe -ErrorAction SilentlyContinue)) {
     throw 'Pasang Python 3.11+ dengan py launcher. Lihat README.md.'
 }
 Write-Host ''
+Write-Host '=== PRESENSI LAB - PILIH PROFIL INSTALASI ==='
+Write-Host '1. AI Edge (kamera dan inferensi lokal)'
+Write-Host '2. AI Central (STB Gateway, Docker lokal)'
+Write-Host '3. AI Web Central (kamera browser, Docker lokal)'
+Write-Host '0. Keluar'
+$profileChoice = Read-Host 'Pilih profil (1/2/3)'
+if ($profileChoice -notin @('1','2','3')) { return }
+if ($profileChoice -in @('2','3')) {
+    $centralProfile = if ($profileChoice -eq '2') { 'central' } else { 'web-central' }
+    $centralRuntime = Join-Path $PSScriptRoot 'windows-central-docker.py'
+    Write-Host "Profil $centralProfile - Docker Desktop lokal, bukan server produksi."
+    Write-Host '1. Setup pertama dan nyalakan'
+    Write-Host '2. Nyalakan'
+    Write-Host '3. Matikan (data dipertahankan)'
+    Write-Host '4. Cek status'
+    Write-Host '5. Restart'
+    Write-Host '6. Aktifkan autostart Docker'
+    Write-Host '7. Nonaktifkan autostart Docker'
+    Write-Host '0. Keluar'
+    $centralMenu = Read-Host 'Pilih menu'
+    $actions = @{ '1'='setup'; '2'='start'; '3'='stop'; '4'='status'; '5'='restart'; '6'='autostart-on'; '7'='autostart-off' }
+    if ($centralMenu -notin $actions.Keys) { return }
+    & py -3 $centralRuntime $actions[$centralMenu] --profile $centralProfile
+    exit $LASTEXITCODE
+}
 Write-Host '=== PRESENSI LAB - AI EDGE WINDOWS ==='
+
 Write-Host '1. Tanpa Docker (PostgreSQL portable/lokal)'
 Write-Host '2. Dengan Docker Desktop'
 $selection = Read-Host 'Pilih mode (1/2)'

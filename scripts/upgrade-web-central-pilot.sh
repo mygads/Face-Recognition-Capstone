@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Upgrade the guarded pilot without database migrations or volume recreation.
+# Run on the Linux host after staging reviewed source, images and frontend.
+set -euo pipefail
+umask 077
+base="$(realpath "$HOME/presensi-web-central")"
+project=presensi-web-central
+rev="${1:?Usage: upgrade-web-central-pilot.sh REVISION}"
+[[ "$rev" =~ ^[a-f0-9]{8,40}$ ]] || { echo "Invalid revision"; exit 2; }
+target="$base/releases/$rev"
+envfile="$base/production.env"
+override="$base/release-overrides.env"
+test "$(stat -c %a "$envfile")" = 600
+exec 9>"$base/.upgrade.lock"
+flock -n 9 || { echo "Another upgrade is active"; exit 3; }
+current_image="$(docker inspect "$project-api-1" --format '{{.Config.Image}}')"
+[[ "$current_image" =~ ^presensi-core-api:([a-f0-9]{8,40})$ ]] || exit 4
+oldrev="${BASH_REMATCH[1]}"
+old="$base/releases/$oldrev"
+[[ "$oldrev" != "$rev" ]] || { echo "Already at requested revision"; exit 0; }
+test "$(docker inspect "$project-ai-service-1" --format '{{.Config.Image}}')" = "presensi-central-ai:$oldrev"
+test "$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)" = false
+for dir in "$old" "$target"; do
+    test -s "$dir/apps/web/dist/index.html"
+    test -s "$dir/infra/deployment/compose.ai-web-central.yml"
+done
+diff -qr "$old/apps/api/migrations" "$target/apps/api/migrations"
+cmp "$old/apps/api/alembic.ini" "$target/apps/api/alembic.ini"
+cmp "$old/apps/api/src/presensi_api/db/models.py" "$target/apps/api/src/presensi_api/db/models.py"
+docker image inspect "presensi-core-api:$rev" "presensi-central-ai:$rev" >/dev/null
+docker image inspect "presensi-core-api:$oldrev" "presensi-central-ai:$oldrev" >/dev/null
+db_id="$(docker inspect "$project-db-1" --format '{{.Id}}')"
+test "$(docker inspect "$project-db-1" --format '{{.State.Health.Status}}')" = healthy
+subnet="$(python3 - <<'PY'
+import ipaddress, json, subprocess
+network = json.loads(subprocess.check_output(
+    ["docker", "network", "inspect", "presensi-web-central_default"], text=True
+))[0]
+assert network["Labels"]["com.docker.compose.project"] == "presensi-web-central"
+cidrs = [ipaddress.ip_network(x["Subnet"]) for x in network["IPAM"]["Config"]]
+assert cidrs and all(x.version == 4 and x.is_private and x.prefixlen >= 16 for x in cidrs)
+print(",".join(map(str, cidrs)))
+PY
+)"
+newvars="$(mktemp "$base/.upgrade-new.XXXXXX")"
+oldvars="$(mktemp "$base/.upgrade-old.XXXXXX")"
+write_overrides() {
+    printf '%s\n' "PRESENSI_RELEASE_TAG=$1" \
+        "PRESENSI_WEB_DIST_DIR=$base/releases/$1/apps/web/dist" \
+        "PRESENSI_TRUSTED_PROXY_CIDR=$subnet" \
+        "PRESENSI_WEB_CAPTURE_APPROVED=false" >"$2"
+}
+write_overrides "$rev" "$newvars"
+write_overrides "$oldrev" "$oldvars"
+dc() {
+    local release="$1" vars="$2"
+    shift 2
+    docker compose --project-name "$project" --project-directory "$release" \
+        --env-file "$envfile" --env-file "$vars" \
+        -f "$release/infra/deployment/compose.ai-edge.yml" \
+        -f "$release/infra/deployment/compose.ai-web-central.yml" \
+        -f "$release/infra/deployment/compose.web-frontend.yml" \
+        -f "$release/infra/deployment/compose.cloudflare-origin.yml" \
+        -f "$release/infra/deployment/compose.resources-4c6g.yml" "$@"
+}
+touched=0
+cleanup() {
+    local result=$?
+    trap - EXIT
+    if (( result != 0 && touched == 1 )); then
+        echo "Upgrade failed; restoring previous application release."
+        if dc "$target" "$newvars" stop web ai-service api &&
+           dc "$old" "$oldvars" up -d --no-build --no-deps --wait --wait-timeout 120 api &&
+           dc "$old" "$oldvars" up -d --no-build --no-deps --wait --wait-timeout 120 ai-service web &&
+           curl -fsS --max-time 8 http://127.0.0.1:18080/health >/dev/null; then
+            echo "Previous release restored."
+        else
+            echo "Rollback failed; operator intervention required." >&2
+        fi
+    fi
+    rm -f "$newvars" "$oldvars"
+    exit "$result"
+}
+trap cleanup EXIT
+dc "$old" "$oldvars" config --quiet
+dc "$target" "$newvars" config --quiet
+docker exec "$project-web-1" getent hosts cloudflared >/dev/null
+echo "Preflight passed: unchanged schema, approved image tags and healthy database."
+touched=1
+dc "$old" "$oldvars" stop web ai-service
+dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 api
+dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 ai-service web
+test "$db_id" = "$(docker inspect "$project-db-1" --format '{{.Id}}')"
+docker exec "$project-web-1" nginx -t
+test "$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)" = false
+python3 - "$rev" <<'PY'
+import json, subprocess, sys, urllib.request, urllib.error
+rev = sys.argv[1]
+project = "presensi-web-central"
+names = [f"{project}-{s}-1" for s in ("db", "api", "ai-service", "web")]
+items = json.loads(subprocess.check_output(["docker", "inspect", *names], text=True))
+assert all(i["State"]["Health"]["Status"] == "healthy" and not i["State"]["OOMKilled"] for i in items)
+assert sum(i["HostConfig"]["NanoCpus"] for i in items) == 4_000_000_000
+assert sum(i["HostConfig"]["Memory"] for i in items) == 6 * 1024**3
+assert all(i["HostConfig"]["MemorySwap"] == i["HostConfig"]["Memory"] for i in items)
+assert items[1]["Config"]["Image"] == "presensi-core-api:" + rev
+assert items[2]["Config"]["Image"] == "presensi-central-ai:" + rev
+assert not items[0]["HostConfig"]["PortBindings"] and not items[2]["HostConfig"]["PortBindings"]
+for path, expected in (("/", 200), ("/health", 200), ("/api/v1/auth/me", 401),
+                       ("/api/v1/browser-capture/capabilities", 401),
+                       ("/docs", 404), ("/internal/web-capture/metrics", 404)):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:18080" + path, timeout=8) as response:
+            code = response.status
+            if path == "/":
+                assert response.headers.get("Strict-Transport-Security")
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+    assert code == expected, (path, code, expected)
+    print(f"PASS {path}: {code}")
+print("PASS runtime limits, release images, private services, no OOM.")
+PY
+mv "$newvars" "$override"
+touched=0
+echo "Upgrade complete: $rev. Database container unchanged; capture approval remains false."
+echo "Use both production.env and release-overrides.env for subsequent Compose operations."

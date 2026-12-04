@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import io
+import queue
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -202,3 +206,56 @@ def test_busy_worker_rejects_before_decode(tmp_path: Path) -> None:
     metadata, frames = _input()
     assert pool.infer(pack_internal(metadata, frames))["accepted"] is True
     assert pool.metrics.snapshot()["counts"] == {"processed": 1, "busy": 1, "error": 1}
+
+
+def test_fifo_waiters_cannot_be_overtaken(tmp_path: Path) -> None:
+    pool = _pool(tmp_path)
+    # Test actual admission independent of model execution time.
+    # Generous test-only deadline avoids depending on the OS scheduler speed.
+    pool._wait_seconds = 3.0
+    held = pool._claim()
+    order: list[int] = []
+    first_release = threading.Event()
+
+    def wait_for_count(count: int) -> None:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            with pool._condition:
+                if len(pool._waiters) == count:
+                    return
+            time.sleep(0.001)
+        pytest.fail("Waiter was not admitted")
+
+    def take(index: int) -> None:
+        worker = pool._claim()
+        try:
+            order.append(index)
+            if index == 1:
+                assert first_release.wait(2.0)
+        finally:
+            pool._release(worker)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        a = executor.submit(take, 1)
+        wait_for_count(1)
+        b = executor.submit(take, 2)
+        wait_for_count(2)
+        pool._release(held)
+        first_release.set()
+        a.result(timeout=1)
+        b.result(timeout=1)
+    assert order == [1, 2]
+    assert not pool._waiters
+
+
+def test_bounded_admission_timeout_releases_ticket(tmp_path: Path) -> None:
+    pool = _pool(tmp_path)
+    worker = pool._claim()
+    try:
+        with pytest.raises(queue.Empty):
+            pool._claim()
+        assert not pool._waiters
+    finally:
+        pool._release(worker)
+    worker = pool._claim()
+    pool._release(worker)

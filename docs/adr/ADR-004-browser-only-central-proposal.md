@@ -1,7 +1,7 @@
 # ADR-004 (proposal) ? Browser-only central recognition
 
-Status: PROPOSED, not implemented. Date: 2026-12-03.
-Scope: design only for a third mutually exclusive installation profile. Existing
+Status: ACCEPTED, guarded pilot implemented and merged in PR #11. Operational biometric approval remains pending. Original proposal date: 2026-12-03.
+Scope: third mutually exclusive installation profile; the context below preserves the original proposal baseline. Existing
 AI_EDGE and AI_CENTRAL code stays supported. PR #9 and its regression fixes are
 separate implementation work; this proposal does not assert physical attendance
 accuracy or that the central-preview gap is closed.

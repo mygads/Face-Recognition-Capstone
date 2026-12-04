@@ -1,4 +1,4 @@
-# Panduan cepat operator Windows (AI Edge lokal)
+# Panduan cepat operator Windows (tiga profil lokal)
 
 Panduan ini untuk **uji/development pada satu PC Windows**, dengan alamat
 loopback. Bukan pengganti [runbook produksi sekolah](deployment.md) atau
@@ -27,7 +27,7 @@ git clone --branch main https://github.com/mygads/Face-Recognition-Capstone.git
 cd Face-Recognition-Capstone
 ```
 
-Klik **Presensi.cmd** lalu pilih mode dan menu **1. Setup pertama dan nyalakan**.
+Klik **Presensi.cmd**, pilih AI Edge lalu mode native/Docker, atau pilih salah satu profil central. Untuk Edge, pilih menu **1. Setup pertama dan nyalakan**. Panduan Edge berikut tetap berlaku.
 Alternatif: klik dua kali `Setup-Presensi-Tanpa-Docker.cmd` atau
 `Setup-Presensi-Docker.cmd`. Setup menginstal dependensi, memigrasikan database
 dan membuat akun admin hanya pada DB kosong; kemudian launcher menyalakan
@@ -198,3 +198,29 @@ harus dapat aktif pada akun tersebut.
 Untuk produksi, gunakan konfigurasi HTTPS, backup/restore terverifikasi,
 persetujuan model, kalibrasi dan UAT hardware di lab. Jangan membuka stack
 development ini ke LAN atau internet.
+
+
+## Profil Central Docker lokal
+
+Klik Presensi.cmd dan pilih AI Central (STB) atau AI Web Central (browser).
+Menu menawarkan Setup, Start, Stop, Status, Restart, Aktifkan dan Nonaktifkan
+autostart Docker. Kedua profil central tidak menggunakan launcher native Edge.
+Default web http://127.0.0.1:19002, Core 19000, AI 19001, PostgreSQL 19003.
+Semua port terikat loopback. Ini untuk demo lokal, bukan origin publik atau
+gateway STB eksternal; gunakan runbook produksi untuk pemasangan di lab.
+
+Satu checkout central memakai satu profil dan satu project Compose tersendiri.
+Gunakan checkout lain untuk profil berbeda; stop instalasi lama terlebih dahulu.
+State dan runtime.env berada di LocalAppData/PresensiCentralLocal/<project>/.
+Setup membuat password admin acak hanya pada database baru, simpan file ini
+secara privat dan ganti password pertama saat login. Jangan unggah runtime.env.
+Model yang sudah diverifikasi dapat dipakai untuk evaluasi; approval capture
+selalu false pada launcher demo. Jika model belum ada, ikuti docs/models.md.
+
+CLI: py -3 scripts/windows-central-docker.py setup --profile web-central
+(opsi --base-port 19000 pada setup pertama). Ganti action dengan start, stop,
+status, restart, autostart-on, autostart-off sesuai kebutuhan. Profil central
+memakai --profile central. Autostart-on memakai restart policy unless-stopped;
+Docker Desktop harus disetel start saat login Windows. Stop manual tetap
+menghentikan container setelah reboot sampai Start berikutnya. Tidak ada
+pendaftaran Scheduled Task central atau Windows Service; native hanya Edge.

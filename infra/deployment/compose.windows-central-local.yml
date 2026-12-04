@@ -1,0 +1,10 @@
+# Managed central development/demo only, never a public production origin.
+services:
+  db:
+    restart: "${PRESENSI_LOCAL_RESTART_POLICY:-no}"
+  api:
+    restart: "${PRESENSI_LOCAL_RESTART_POLICY:-no}"
+  ai-service:
+    restart: "${PRESENSI_LOCAL_RESTART_POLICY:-no}"
+  web:
+    restart: "${PRESENSI_LOCAL_RESTART_POLICY:-no}"

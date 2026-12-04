@@ -66,11 +66,12 @@ class PreparedExactMatcher:
         scores = np.clip(self._matrix @ (vector / norm), -1.0, 1.0)
         maxima: Any = np.full(len(self._students), -np.inf, dtype=np.float64)
         np.maximum.at(maxima, self._groups, scores)
-        ranked = sorted(
-            range(len(self._students)),
-            key=lambda i: (-float(maxima[i]), self._students[i].int),
-        )
+        # Student UUIDs are already ascending. Stable NumPy sorting preserves
+        # the original exact tie-break without thousands of Python key calls.
+        ranked = np.argsort(-maxima, kind="stable")
         return tuple(
-            CandidateMatch(student_id=self._students[i], similarity=float(maxima[i]))
+            CandidateMatch(
+                student_id=self._students[int(i)], similarity=float(maxima[int(i)])
+            )
             for i in ranked[:limit]
         )

@@ -91,7 +91,56 @@ Open https://absen.genfity.my.id/ directly, then use the initial admin account a
 - Menu Preview Kamera menentukan profil melalui endpoint capability yang sudah terautentikasi. Edge memakai preview yang ada; Web Central membuka uji kamera lokal tanpa lease atau upload; Central/STB menampilkan batasan yang benar dan link ke Perangkat. Profil tidak diketahui gagal tertutup. Ini bukan implementasi identifikasi lintas kelas pada STB.
 - AI Setup membedakan keberadaan file model, kesiapan inferensi dan izin capture. Web Central tidak mengambil konfigurasi Edge/STB untuk perangkat virtual browser. Status lama ditandai jika refresh gagal.
 - Jika landmark tersedia, pemindaian browser menghentikan pengambilan burst sebelum upload saat wajah berubah/hilang atau bertambah. Bila worker landmark tidak tersedia, pemindaian manual tetap melalui validasi server. Landmark tidak menggantikan liveness atau quality gate backend. Target worker visual mengikuti budget bersama 15 FPS, bukan jaminan FPS fisik.
-- AI Service memiliki metrik agregat internal (GET /internal/web-capture/metrics dengan service credential): processed, busy, error, dan p50/p95 per tahap unpack, gallery, decode, inference dan total. Maksimum 256 sampel per tahap, reset saat pool direbuild. Tidak menyimpan frame, embedding, nama, NIM atau ID peserta. Jangan publish endpoint tersebut. P95 internal tidak mencakup jaringan browser, capture atau commit DB. Admission tetap nonblocking, bounded retry dan satu pemindaian aktif per stasiun; fairness formal masih perlu pengujian beban nyata.
+- AI Service memiliki metrik agregat internal (GET /internal/web-capture/metrics dengan service credential): processed, busy, error, dan p50/p95 per tahap queue_wait, unpack, gallery, decode, inference dan total. Maksimum 256 sampel per tahap, reset saat pool direbuild. Tidak menyimpan frame, embedding, nama, NIM atau ID peserta. Jangan publish endpoint tersebut. P95 internal tidak mencakup jaringan browser, capture atau commit DB. Admission AI memakai FIFO dengan maksimum enam penunggu dan batas tunggu 250 ms; permintaan lain mendapat busy. Core tetap membatasi satu attempt per stasiun dan delapan admission serentak. Retry terbatas tetap berlaku; pemerataan end-to-end pada kamera fisik masih perlu diuji.
 - Reproduksi smoke proxy secara terisolasi: python scripts/test-web-origin.py (Docker aktif; membuat network dan container sintetis sementara). Ini bukan penetration test terhadap hostname publik.
 
 Kesiapan release: CI dan tes sintetis dapat membuktikan behavior kode; jangan menetapkan threshold atau mengaktifkan capture berdasarkan synthetic input. Uji kamera fisik, validasi liveness dengan dataset berizin, identifikasi lintas kelas STB, load nyata dan backup/restore rehearsal harus dinilai terpisah.
+
+
+## Upgrade pilot dan hasil verifikasi
+
+Rilis 0b1183d1 menggantikan fe1a838a dengan script upgrade-web-central-pilot.sh.
+CI lulus sebelum deployment. Container PostgreSQL tetap sama; schema migrasi
+tidak berubah. Empat container healthy, total 4 vCPU/6144 MiB, tanpa OOM.
+HTTPS langsung tetap 200 pada halaman awal/health, API privat 401 dan
+docs/internal 404; HSTS aktif. Capture approval tetap false.
+
+Untuk upgrade tanpa perubahan schema: stage source/image/frontend dari commit
+yang telah ditinjau di direktori releases/<revision>, lalu jalankan
+bash scripts/upgrade-web-central-pilot.sh <revision> pada Ubuntu. Script
+memverifikasi schema, revision, project dan health, tidak menghapus volume,
+dan mencoba kembali ke image lama jika health check gagal. Tidak menjalankan
+migrasi. Backup DB yang sah harus tersedia sebelum upgrade schema.
+Setelah upgrade, operasi Compose wajib memakai dua --env-file: production.env
+(rahasia asli) dan release-overrides.env (revision, dist, proxy CIDR, approval).
+Jangan mengulang installer awal atau memakai file override dari release lain.
+Rollback dapat memakai script yang sama menuju revision sebelumnya yang
+kompatibel dan masih tersedia; rehearsal kegagalan rollback belum dilakukan.
+
+UAT Chrome headful pada PC: tiga camera input fisik berhasil mengirim video ke
+elemen video lokal 640x480 pada konfigurasi 15 FPS dan track dilepas setelah
+pengujian; tidak ada frame disimpan atau diupload. Ini uji akses hardware,
+bukan uji pengenalan peserta. HP fisik dan login publik autentik belum diuji.
+
+Rehearsal PostgreSQL disposable: migrasi head, seed 3 role, 1 laboratorium
+sintetis, pg_dump 465ms, pg_restore 1024ms, restart 3.12s. Count dan revision
+sumber/restored sama. Jalankan python scripts/test-db-recovery.py --api-image
+presensi-core-api:<tag> untuk mengulang. Script tidak menyentuh data produksi.
+
+Benchmark forced compute: model asli YuNet/SFace/MN3, input non-person,
+6000 template sintetis, 5 frame/burst, 2.5 CPU/3 GiB, 3 ronde per jumlah
+stasiun. P95 termasuk antrean executor, bukan presensi end-to-end.
+
+| Stasiun | 2 worker P95 ms | 3 worker P95 ms |
+| ---: | ---: | ---: |
+| 1 | 633.95 | 708.48 |
+| 2 | 1089.42 | 735.20 |
+| 4 | 2077.71 | 1601.11 |
+| 8 | 3703.60 | 2361.08 |
+| 16 | 5966.53 | 4608.26 |
+
+Benchmark awal memakai matcher sebelum optimasi stable NumPy sort. Tiga worker
+adalah kandidat evaluasi, bukan konfigurasi produksi yang sudah tervalidasi.
+Model anti-spoof MN3 dan SFace masih perlu review lisensi operasional sekolah.
+Kalibrasi 1:N dan liveness harus menggunakan data relawan berizin dan holdout
+representatif; tidak ada threshold baru yang diaktifkan.

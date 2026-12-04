@@ -16,6 +16,10 @@ test -s "$base/models/anti-spoof-mn3.onnx"
 docker image inspect "presensi-core-api:$revision" "presensi-central-ai:$revision" >/dev/null
 docker network inspect genfity-edge >/dev/null
 envfile="$base/production.env"
+if [ -f "$base/release-overrides.env" ]; then
+    echo "Pilot has been upgraded; use the explicit upgrade/operations runbook."
+    exit 3
+fi
 python3 - "$base" "$release" "$revision" <<'PY'
 import base64
 import json

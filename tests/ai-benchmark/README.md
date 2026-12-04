@@ -191,3 +191,28 @@ multi-frame consensus, liveness, network or PostgreSQL. Its p95 excludes
 physical camera/capture and kiosk feedback. Use the actual pilot gates before
 enabling automatic attendance. See
 [NIST FRTE 1:N metrics](https://pages.nist.gov/frvt/html/frvt1N.html).
+
+
+## Capacity benchmark (no personal data)
+
+capacity_benchmark.py uses the actual installed YuNet, SFace and MN3 adapters
+with deterministic non-person random pixels, JPEG decode and a synthetic
+exact gallery of 40/500/6000 templates. It forces the expensive crop
+liveness/embedding stages even when the detector finds no face; it never
+makes an attendance or identity decision. It reports aggregate per-stage
+P95 and throughput for 1, 2, 4, 8 and 16 submitted bursts. Queue time here is
+executor backlog, not the application's bounded admission queue. No real
+images, embeddings or identifiers are written.
+
+Run locally with the verified evaluation models:
+python tests/ai-benchmark/capacity_benchmark.py --models models/weights --workers 2 --rounds 3 --gallery-size 6000
+
+Repeat under the same resource cap and workload with --workers 3. Use
+network-disabled Docker and readonly models for an isolated run. Do not use
+this result to derive recognition or liveness thresholds. For operational
+1:N accuracy use roster_benchmark.py and separately validate a representative
+holdout set; for liveness use liveness_benchmark.py and a consented manifest
+with disjoint calibration/holdout subjects. Include normal, low-light,
+backlight, pose, distance and occlusion conditions. Report FPIR/FNIR,
+unscored/quality failures, APCER/BPCER, support counts, and model hashes;
+never tune a threshold using holdout or school production data.

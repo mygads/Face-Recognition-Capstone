@@ -1,12 +1,11 @@
 # Arsitektur Presensi Face Recognition
 
 Pintu masuk sistem: presensi praktikum SMA. Satu Vue SPA, satu Core API FastAPI,
-satu PostgreSQL, satu pipeline recognition (`libs/recognition-core`). Dua
-deployment profile memakai core yang sama; bedanya hanya lokasi inference.
+satu PostgreSQL, satu pipeline recognition (`libs/recognition-core`). Tiga profil eksklusif memakai core yang sama; berbeda lokasi capture dan inferensi.
 
 ```text
 kamera lab -> edge-agent/STB -> Core API + PostgreSQL -> dashboard guru
-                (AI_EDGE: inference di PC lab | AI_CENTRAL: inference di server pusat)
+AI_EDGE: AI di PC lab | AI_CENTRAL: STB dan AI server | AI_WEB_CENTRAL: browser dan AI server
 ```
 
 `recognition_events` mencatat keluaran pengenalan (audit, selalu disimpan).
@@ -28,10 +27,10 @@ benchmark. Lihat [ADR-001](../adr/ADR-001-shared-recognition-core.md),
 | --- | --- | --- | --- |
 | VPS + PC edge lab | AI_EDGE | PostgreSQL, Core API, Vue statis/reverse proxy | Native AI_EDGE edge-agent + YuNet/SFace per PC Ubuntu |
 | Server pusat + STB | AI_CENTRAL | PostgreSQL, Core API, Vue, AI service pusat | Native STB_GATEWAY per STB ARM64; tanpa model identitas |
+| Browser guru/laboran | AI_WEB_CENTRAL | PostgreSQL, Core, Vue, AI Service privat | Browser HTTPS/localhost; tanpa agent |
 | Satu komputer | Biasanya AI_EDGE (AI_CENTRAL bisa diuji) | Compose lokal + web | Native edge-agent membuka webcam komputer yang sama |
 
-Single-computer adalah topologi development/demo yang memakai salah satu
-profile, bukan profile recognition ketiga. Untuk development, Docker menampung
+Single-computer adalah topologi development/demo, bukan profil recognition tambahan. Untuk development, Docker menampung
 PostgreSQL/Core API, Vite native untuk HMR, edge-agent/webcam native. Target
 deployment PC edge dan semua server pusat: Ubuntu. Windows hanya untuk
 development lokal dan demo supervised. Detail runbook: [deployment](../deployment.md).
@@ -73,6 +72,18 @@ flowchart LR
   Web[Vue SPA] --> API
   API --> DB[(PostgreSQL)]
 ```
+
+## Profile C - AI Web Central
+
+Browser operator terautentikasi membuka lease pada sesi aktif dan mengirim burst
+JPEG biner ke Core. Core memvalidasi permission, scope, lease dan revision
+snapshot roster. AI Service privat menjalankan recognition-core dengan
+worker pool dan cache galeri terbatas. Core melakukan pemeriksaan ulang sebelum
+commit idempoten dan mengembalikan receipt, termasuk presensi yang sudah tercatat.
+Tidak ada template atau token perangkat yang diberikan ke browser. Uji kamera
+lokal tidak membuat lease, upload, recognition event, atau attendance record.
+Profil ini sudah diimplementasikan sebagai guarded pilot; akurasi dan
+persetujuan biometrik operasional masih terpisah. Lihat [panduan](../ai-web-central.md).
 
 ## Batas domain dan aliran data
 

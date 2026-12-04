@@ -68,7 +68,14 @@ class BrowserStageMetrics:
         self._counts = {"processed": 0, "busy": 0, "error": 0}
         self._samples: dict[str, deque[float]] = {
             stage: deque(maxlen=256)
-            for stage in ("unpack", "gallery", "decode", "inference", "total")
+            for stage in (
+                "queue_wait",
+                "unpack",
+                "gallery",
+                "decode",
+                "inference",
+                "total",
+            )
         }
 
     def record(self, outcome: str, timings: dict[str, float]) -> None:
@@ -97,9 +104,26 @@ class BrowserStageMetrics:
 
 
 class BrowserPool:
-    def __init__(self, settings: AISettings, workers: list[RecognitionRunner]) -> None:
+    def __init__(
+        self,
+        settings: AISettings,
+        workers: list[RecognitionRunner],
+        *,
+        max_waiting: int = 6,
+        wait_seconds: float = 0.25,
+    ) -> None:
         if not workers:
             raise ValueError("At least one model worker is required.")
+        if (
+            not 0 <= max_waiting <= 6
+            or not math.isfinite(wait_seconds)
+            or not 0 <= wait_seconds <= 0.25
+        ):
+            raise ValueError("Invalid bounded browser worker admission.")
+        self._condition = threading.Condition()
+        self._waiters: deque[object] = deque()
+        self._max_waiting = max_waiting
+        self._wait_seconds = wait_seconds
         self.settings = settings
         self._available: queue.LifoQueue[RecognitionRunner] = queue.LifoQueue()
         for worker in workers:
@@ -152,16 +176,55 @@ class BrowserPool:
                 self._cache.popitem(last=False)
         return gallery
 
+    def _claim(self) -> RecognitionRunner:
+        """Bounded FIFO admission. New arrivals cannot overtake admitted waiters."""
+        deadline = time.monotonic() + self._wait_seconds
+        with self._condition:
+            if not self._waiters:
+                try:
+                    return self._available.get_nowait()
+                except queue.Empty:
+                    pass
+            if len(self._waiters) >= self._max_waiting or not self._wait_seconds:
+                raise queue.Empty
+            ticket = object()
+            self._waiters.append(ticket)
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty
+                    if self._waiters[0] is ticket:
+                        try:
+                            runner = self._available.get_nowait()
+                        except queue.Empty:
+                            pass
+                        else:
+                            self._waiters.popleft()
+                            self._condition.notify_all()
+                            return runner
+                    self._condition.wait(remaining)
+            finally:
+                if ticket in self._waiters:
+                    self._waiters.remove(ticket)
+                    self._condition.notify_all()
+
+    def _release(self, runner: RecognitionRunner) -> None:
+        with self._condition:
+            self._available.put_nowait(runner)
+            self._condition.notify_all()
+
     def infer(self, body: bytes) -> dict[str, Any]:
+        arrival = time.monotonic()
         try:
-            runner = self._available.get_nowait()
+            runner = self._claim()
         except queue.Empty as exc:
-            self.metrics.record("busy", {})
+            self.metrics.record("busy", {"queue_wait": time.monotonic() - arrival})
             raise HTTPException(
                 503, "inference_busy", headers={"Retry-After": "1"}
             ) from exc
         started = time.monotonic()
-        timings: dict[str, float] = {}
+        timings: dict[str, float] = {"queue_wait": started - arrival}
         outcome = "error"
         track_id: str | None = None
         old_matcher = runner.pipeline.matcher
@@ -244,8 +307,8 @@ class BrowserPool:
                 runner.pipeline.temporal_decision.reset_track(track_id)
                 runner.pipeline.target_tracker.clear(track_id)
             runner.pipeline.matcher = old_matcher
-            self._available.put_nowait(runner)
-            timings["total"] = time.monotonic() - started
+            self._release(runner)
+            timings["total"] = time.monotonic() - arrival
             self.metrics.record(outcome, timings)
 
 
