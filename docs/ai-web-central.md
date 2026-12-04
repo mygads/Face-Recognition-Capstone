@@ -254,3 +254,38 @@ approval false, liveness disabled/not required. Two workers, one ORT
 intra-op thread. Do not use health latency or previous synthetic benchmarks
 as evidence of operational recognition accuracy. Keep capture guarded until
 consented evaluation, licensing and actual physical-camera acceptance.
+
+## Follow-up release audit (2026-12-05)
+
+Candidate changes: Core API enforces private/no-store on /api/ responses
+and preserves repeated headers instead of collapsing them into a dict.
+Nginx applies the same cache policy on proxied API responses and its own
+login rate-limit errors. The initial CSP is report-only (no external
+collector); enforcement is not claimed. Validate WebAssembly, workers,
+camera and native loopback preview before enforcing it.
+
+Windows targeted regression: 131 passed, 2 skipped (no disposable PostgreSQL
+URL in that initial run). Nginx isolated smoke passed including cache headers,
+report-only CSP, rejection of untrusted forwarded-IP headers, and login rate
+limiting (9/20 synthetic requests blocked; not a capacity benchmark).
+Platform guards address Windows mypy errors from Linux backup and POSIX
+permission helpers; the non-Linux GPG helper fails closed. Targeted installer
+and backup-platform tests: 55 passed, 16 Linux-only skips.
+
+Separate database recovery rehearsal with existing db25d15c image and
+disposable synthetic PostgreSQL: migrations/seed, schema and row-count
+restore passed (dump 1184 ms, restore 1720 ms), restart preserved both
+databases (5.51 s). Not a production backup, keyring restore or school
+PC power-loss test.
+
+Live public Chromium headless smoke from Windows, isolated contexts:
+1440x900 login visible at 1226 ms; 390x844 at 761 ms. Both HTTP 200,
+secure context, camera API present, no horizontal overflow or page error,
+anonymous auth/me 401. No camera was opened and no credentials entered.
+SSH showed all four existing db25d15c pilot containers healthy. The
+candidate cache/CSP changes were tested locally; do not treat the old live
+deployment as evidence of those changes.
+
+See capstone-report-sync.md for the academic revision and acceptance
+evidence matrix. Biometric approval, thresholds and production data were
+not changed during this audit.
