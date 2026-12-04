@@ -120,3 +120,26 @@ def test_api_responses_carry_minimal_hardening_headers() -> None:
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert response.headers["Referrer-Policy"] == "no-referrer"
     assert response.headers["X-Frame-Options"] == "DENY"
+
+
+@pytest.mark.parametrize("status", [200, 304, 401, 403, 422])
+def test_private_api_cache_policy_preserves_repeated_headers(status: int) -> None:
+    from starlette.responses import Response
+
+    app = FastAPI()
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.get("/api/v1/example")
+    def example() -> Response:
+        response = Response(status_code=status, headers={"Cache-Control": "public"})
+        response.set_cookie("first", "synthetic")
+        response.set_cookie("second", "synthetic")
+        response.headers.append("Vary", "Origin")
+        response.headers.append("Vary", "Accept-Encoding")
+        return response
+
+    response = TestClient(app).get("/api/v1/example")
+    assert response.status_code == status
+    assert response.headers.get_list("cache-control") == ["private, no-store"]
+    assert len(response.headers.get_list("set-cookie")) == 2
+    assert response.headers.get_list("vary") == ["Origin", "Accept-Encoding"]

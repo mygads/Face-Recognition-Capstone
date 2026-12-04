@@ -3,6 +3,7 @@ from __future__ import annotations
 from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
+from starlette.datastructures import MutableHeaders
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -106,13 +107,16 @@ class SecurityHeadersMiddleware:
 
         async def hardened_send(message: Message) -> None:
             if message["type"] == "http.response.start":
-                headers = dict(message.get("headers", []))
+                # Preserve repeated headers such as Set-Cookie and Vary.
+                headers = MutableHeaders(raw=list(message.get("headers", [])))
                 for name, value in self.HARDENING_HEADERS:
-                    if name.lower().encode("latin-1") not in headers:
-                        headers[name.lower().encode("latin-1")] = value.encode(
-                            "latin-1"
-                        )
-                message = {**message, "headers": list(headers.items())}
+                    if name not in headers:
+                        headers[name] = value
+                if scope.get("path", "").startswith("/api/"):
+                    # API responses can contain personal data, session credentials
+                    # and biometric templates. Do not allow HTTP caches to store them.
+                    headers["Cache-Control"] = "private, no-store"
+                message = {**message, "headers": headers.raw}
             await send(message)
 
         await self.app(scope, receive, hardened_send)

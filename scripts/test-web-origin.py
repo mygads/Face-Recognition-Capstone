@@ -23,6 +23,7 @@ class Handler(BaseHTTPRequestHandler):
                            "real_ip":self.headers.get("X-Real-IP")}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "public, max-age=60")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -129,6 +130,11 @@ def main() -> None:
         )
         assert headers["Strict-Transport-Security"] == "max-age=86400"
         assert headers["X-Frame-Options"] == "DENY"
+        policy = headers["Content-Security-Policy-Report-Only"]
+        assert "object-src 'none'" in policy
+        assert "frame-ancestors 'none'" in policy
+        assert "wasm-unsafe-eval" in policy
+        assert headers.get("Content-Security-Policy") is None
         print("PASS untrusted forwarded-IP spoof rejected; security headers present")
         trusted = docker(
             "exec",
@@ -142,15 +148,23 @@ def main() -> None:
         )
         assert json.loads(trusted) == {"forwarded": spoof, "real_ip": spoof}
         print("PASS only the configured connector can assert client IP")
+        for path in (
+            "/api/v1/example",
+            "/api/v1/browser-capture/leases/test/attempts/test",
+        ):
+            code, headers, _ = request(base + path)
+            assert code == 200
+            assert headers.get_all("Cache-Control") == ["private, no-store"]
         with ThreadPoolExecutor(max_workers=16) as workers:
-            codes = list(
+            responses = list(
                 workers.map(
-                    lambda _: request(base + "/api/v1/auth/login", data=b"synthetic=1")[
-                        0
-                    ],
+                    lambda _: request(base + "/api/v1/auth/login", data=b"synthetic=1"),
                     range(20),
                 )
             )
+        codes = [code for code, _, _ in responses]
+        for _, headers, _ in responses:
+            assert headers.get_all("Cache-Control") == ["private, no-store"]
         assert 200 in codes and 429 in codes, codes
         assert all(code in (200, 429) for code in codes), codes
         assert request(base + "/health")[0] == 200

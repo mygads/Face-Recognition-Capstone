@@ -1270,7 +1270,7 @@ def test_identity_preview_gallery_requires_both_credentials_and_is_session_indep
                 active.status = "closed"
         response = _request("GET", url, operator_token=admin_token)
         assert response.status_code == 200, response.text
-        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["cache-control"] == "private, no-store"
         roster = response.json()["roster"]
         assert {row["student_id"] for row in roster} == {str(STUDENT_ID), str(other_id)}
         assert next(row for row in roster if row["student_id"] == str(other_id))[
