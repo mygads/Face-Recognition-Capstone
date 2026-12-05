@@ -843,6 +843,7 @@ export async function listPublicLaboratories(): Promise<PublicLaboratory[]> {
 
 export interface DisplaySession {
   display_token: string
+  capture_token?: string | null
   expires_in_seconds: number
   snapshot: PublicDisplay
 }
@@ -851,9 +852,15 @@ export async function openPublicDisplaySession(
   laboratoryId: string,
   pin: string,
   light = true,
+  supervisedCapture = false,
 ): Promise<DisplaySession> {
   const result = await apiClient.POST('/api/v1/public/display/session', {
-    body: { laboratory_id: laboratoryId, pin, light },
+    body: {
+      laboratory_id: laboratoryId,
+      pin,
+      light,
+      supervised_capture: supervisedCapture,
+    },
   })
   return unwrap(result)
 }
@@ -1600,27 +1607,34 @@ export async function browserCaptureRequest<T>(
   method = 'GET',
   body?: ArrayBuffer | Record<string, unknown>,
   signal?: AbortSignal,
+  kioskGrant?: string,
 ): Promise<T> {
   const headers = new Headers()
-  const token = authHandlers.getAccessToken()
+  const token = kioskGrant ?? authHandlers.getAccessToken()
   if (token) headers.set('Authorization', 'Bearer ' + token)
   if (body instanceof ArrayBuffer) headers.set('Content-Type', 'application/octet-stream')
   else if (body !== undefined) headers.set('Content-Type', 'application/json')
-  const request = new Request(new URL('/api/v1/browser-capture/' + path, window.location.origin), {
-    method,
-    headers,
-    body:
-      body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body),
-    signal,
-    cache: 'no-store',
-  })
+  const request = new Request(
+    new URL(
+      '/api/v1/browser-capture/' + (kioskGrant ? 'kiosk/' : '') + path,
+      window.location.origin,
+    ),
+    {
+      method,
+      headers,
+      body:
+        body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body),
+      signal,
+      cache: 'no-store',
+    },
+  )
   let response: Response
   try {
     response = await fetchWithTimeout(request, method === 'GET' ? 2500 : 20000)
   } catch (err) {
     throw toTransportError(err)
   }
-  if (response.status === 401) authHandlers.onUnauthorized()
+  if (response.status === 401 && !kioskGrant) authHandlers.onUnauthorized()
   if (response.status === 204) return undefined as T
   const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) throw toApiError(response.status, payload)

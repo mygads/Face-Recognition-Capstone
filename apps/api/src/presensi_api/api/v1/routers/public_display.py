@@ -33,6 +33,7 @@ from presensi_api.api.security.dependencies import (
     get_auth_settings,
     issue_display_token,
 )
+from presensi_api.api.security.kiosk_capture import issue_kiosk_capture_grant
 from presensi_api.api.security.passwords import verify_password
 from presensi_api.api.v1.schemas.common import ApiSchema
 from presensi_api.attendance_decision import (
@@ -173,6 +174,7 @@ class PublicKioskOption(ApiSchema):
 class LabDisplaySessionRequest(ApiSchema):
     laboratory_id: UUID
     pin: str
+    supervised_capture: bool = False
     # Default ringan: roster tidak pernah keluar untuk kiosk kecuali
     # diminta eksplisit (?light=false hanya untuk operator).
     light: bool = True
@@ -187,6 +189,7 @@ class KioskDisplaySessionRequest(ApiSchema):
 
 class DisplaySessionResponse(ApiSchema):
     display_token: str
+    capture_token: str | None = None
     expires_in_seconds: int
     snapshot: PublicDisplayResponse
 
@@ -784,7 +787,11 @@ def open_lab_display_session(
     session: DbSession,
     settings: AuthDep,
 ) -> DisplaySessionResponse:
-    lab = session.get(Laboratory, request.laboratory_id)
+    lab = session.scalar(
+        select(Laboratory)
+        .where(Laboratory.id == request.laboratory_id)
+        .with_for_update()
+    )
     if lab is None or not lab.is_active:
         raise ApiProblem(404, "laboratory_not_found", "Laboratorium tidak ditemukan.")
     try:
@@ -792,10 +799,16 @@ def open_lab_display_session(
     except ApiProblem:
         session.commit()
         raise
-    session.commit()
     token, ttl = issue_display_token("lab", lab.id, lab.id, settings)
+    capture_token = (
+        issue_kiosk_capture_grant(lab, settings, ttl)
+        if deployment_name() == "AI_WEB_CENTRAL" and request.supervised_capture
+        else None
+    )
+    session.commit()
     return DisplaySessionResponse(
         display_token=token,
+        capture_token=capture_token,
         expires_in_seconds=ttl,
         snapshot=_build_snapshot(lab, session, light=request.light),
     )

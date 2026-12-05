@@ -10,12 +10,17 @@ from typing import Annotated, Any, cast
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Body, Depends, Request, Response
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.dependencies import get_current_user, require_permissions
+from presensi_api.api.security.kiosk_capture import (
+    KioskCaptureGrant,
+    get_kiosk_capture_grant,
+    validate_grant,
+)
 from presensi_api.api.security.roles import (
     AuthenticatedUser,
     Permission,
@@ -71,6 +76,9 @@ Db = Annotated[Session, Depends(get_db_session)]
 Operator = Annotated[
     AuthenticatedUser, Depends(require_permissions(Permission.SESSION_OPERATE))
 ]
+CapturePrincipal = AuthenticatedUser | KioskCaptureGrant
+KioskOperator = Annotated[KioskCaptureGrant, Depends(get_kiosk_capture_grant)]
+MAX_KIOSK_LEASES_PER_LAB = 8
 LEASE_SECONDS = 300
 ATTEMPT_DEADLINE = 16.0
 MIN_ATTEMPT_INTERVAL = 0.75
@@ -89,7 +97,7 @@ def _require_approved() -> None:
 
 
 def _scope(
-    db: Session, principal: AuthenticatedUser, session_id: UUID, *, running: bool
+    db: Session, principal: CapturePrincipal, session_id: UUID, *, running: bool
 ) -> tuple[AttendanceSession, PracticumSchedule]:
     session = db.get(AttendanceSession, session_id)
     schedule = (
@@ -99,12 +107,37 @@ def _scope(
     )
     if session is None or schedule is None:
         raise ApiProblem(404, "session_not_found", "Sesi tidak ditemukan.")
-    ensure_schedule_operate(db, principal, schedule)
+    if isinstance(principal, KioskCaptureGrant):
+        validate_grant(db, principal)
+        if schedule.laboratory_id != principal.laboratory_id:
+            raise ApiProblem(404, "session_not_found", "Sesi tidak ditemukan.")
+        if running:
+            active = db.scalars(
+                select(AttendanceSession.id)
+                .join(
+                    PracticumSchedule,
+                    PracticumSchedule.id == AttendanceSession.practicum_schedule_id,
+                )
+                .where(
+                    PracticumSchedule.laboratory_id == principal.laboratory_id,
+                    PracticumSchedule.is_active.is_(True),
+                    AttendanceSession.closed_at.is_(None),
+                    AttendanceSession.status.in_(("active", "manual_override")),
+                )
+                .limit(2)
+            ).all()
+            if list(active) != [session_id]:
+                raise ApiProblem(
+                    409, "session_inactive", "Sesi laboratorium belum siap."
+                )
+    else:
+        ensure_schedule_operate(db, principal, schedule)
     if running:
         lab = db.get(Laboratory, schedule.laboratory_id)
         now = datetime.now(UTC)
         if (
             session.status not in {"active", "manual_override"}
+            or session.closed_at is not None
             or now >= scheduled_end_at(schedule, session.opened_at)
             or lab is None
             or not lab.is_active
@@ -117,17 +150,25 @@ def _scope(
 
 def _lease(
     db: Session,
-    principal: AuthenticatedUser,
+    principal: CapturePrincipal,
     lease_id: UUID,
     *,
     lock: bool = False,
     running: bool = True,
 ) -> BrowserCaptureLease:
+    if isinstance(principal, KioskCaptureGrant):
+        # All kiosk mutations take the laboratory lock before the lease.
+        # A concurrent PIN change cannot race the final attendance commit.
+        validate_grant(db, principal, lock=lock)
     query = select(BrowserCaptureLease).where(BrowserCaptureLease.id == lease_id)
     if lock:
         query = query.with_for_update().execution_options(populate_existing=True)
     lease = db.scalar(query)
-    if lease is None or lease.actor_id != principal.id:
+    if lease is None or (
+        lease.kiosk_grant_id != principal.id or lease.actor_id is not None
+        if isinstance(principal, KioskCaptureGrant)
+        else lease.actor_id != principal.id or lease.kiosk_grant_id is not None
+    ):
         raise ApiProblem(404, "lease_not_found", "Izin kamera tidak ditemukan.")
     _, schedule = _scope(db, principal, lease.session_id, running=running)
     if running:
@@ -268,16 +309,55 @@ def capabilities(
 def create_lease(
     payload: BrowserCaptureLeaseRequest, principal: Operator, db: Db, response: Response
 ) -> BrowserCaptureLeaseResponse:
+    return _create_lease(payload, principal, db, response)
+
+
+def _create_lease(
+    payload: BrowserCaptureLeaseRequest,
+    principal: CapturePrincipal,
+    db: Session,
+    response: Response,
+) -> BrowserCaptureLeaseResponse:
     _require_approved()
+    kiosk = isinstance(principal, KioskCaptureGrant)
+    if isinstance(principal, KioskCaptureGrant):
+        validate_grant(db, principal, lock=True)
     _, schedule = _scope(db, principal, payload.session_id, running=True)
     now = datetime.now(UTC)
-    # Serialize issuance per operator; a second tab revokes the first lease.
-    user = db.scalar(select(User).where(User.id == principal.id).with_for_update())
-    if user is None or not user.is_active:
-        raise ApiProblem(403, "operator_inactive", "Operator tidak aktif.")
-    station_id = uuid5(
-        NAMESPACE_URL, f"presensi-web-capture:{principal.id}:{schedule.laboratory_id}"
-    )
+    if kiosk:
+        # One logical kiosk device per lab, not a manually registered device
+        # per browser or per PIN activation. Separate leases isolate grants.
+        station_id = uuid5(
+            NAMESPACE_URL, f"presensi-web-kiosk:{schedule.laboratory_id}"
+        )
+        existing = (
+            db.scalar(
+                select(func.count())
+                .select_from(BrowserCaptureLease)
+                .where(
+                    BrowserCaptureLease.device_id == station_id,
+                    BrowserCaptureLease.kiosk_grant_id != principal.id,
+                    BrowserCaptureLease.revoked_at.is_(None),
+                    BrowserCaptureLease.expires_at > now,
+                )
+            )
+            or 0
+        )
+        if existing >= MAX_KIOSK_LEASES_PER_LAB:
+            raise ApiProblem(
+                409, "station_limit", "Batas kamera presensi laboratorium tercapai."
+            )
+        owner = BrowserCaptureLease.kiosk_grant_id == principal.id
+    else:
+        # Serialize issuance per staff operator; a second tab revokes the first lease.
+        user = db.scalar(select(User).where(User.id == principal.id).with_for_update())
+        if user is None or not user.is_active:
+            raise ApiProblem(403, "operator_inactive", "Operator tidak aktif.")
+        station_id = uuid5(
+            NAMESPACE_URL,
+            f"presensi-web-capture:{principal.id}:{schedule.laboratory_id}",
+        )
+        owner = BrowserCaptureLease.actor_id == principal.id
     device = db.get(Device, station_id)
     if device is None:
         device = Device(
@@ -300,7 +380,7 @@ def create_lease(
     db.execute(
         update(BrowserCaptureLease)
         .where(
-            BrowserCaptureLease.actor_id == principal.id,
+            owner,
             BrowserCaptureLease.revoked_at.is_(None),
         )
         .values(revoked_at=now)
@@ -308,14 +388,15 @@ def create_lease(
     # Receipts remain available for 24h; historical attendance events are not removed.
     db.execute(
         delete(BrowserCaptureLease).where(
-            BrowserCaptureLease.actor_id == principal.id,
+            owner,
             BrowserCaptureLease.expires_at < now - timedelta(hours=24),
         )
     )
     lease = BrowserCaptureLease(
         id=uuid4(),
         device_id=station_id,
-        actor_id=principal.id,
+        actor_id=None if kiosk else principal.id,
+        kiosk_grant_id=principal.id if kiosk else None,
         session_id=payload.session_id,
         expires_at=now + timedelta(seconds=LEASE_SECONDS),
     )
@@ -324,12 +405,17 @@ def create_lease(
     db.add(lease)
     db.add(
         AuditLog(
-            actor_user_id=principal.id,
-            action="browser_capture.started",
+            actor_user_id=None if kiosk else principal.id,
+            action="browser_capture.kiosk_started"
+            if kiosk
+            else "browser_capture.started",
             entity_type="device",
             entity_id=station_id,
             before_state=None,
-            after_state={"session_id": str(payload.session_id)},
+            after_state={
+                "session_id": str(payload.session_id),
+                "authorization": "lab_pin" if kiosk else "staff",
+            },
         )
     )
     db.commit()
@@ -345,6 +431,12 @@ def create_lease(
 def renew_lease(
     lease_id: UUID, principal: Operator, db: Db, response: Response
 ) -> BrowserCaptureLeaseResponse:
+    return _renew_lease(lease_id, principal, db, response)
+
+
+def _renew_lease(
+    lease_id: UUID, principal: CapturePrincipal, db: Session, response: Response
+) -> BrowserCaptureLeaseResponse:
     _require_approved()
     lease = _lease(db, principal, lease_id, lock=True)
     lease.expires_at = datetime.now(UTC) + timedelta(seconds=LEASE_SECONDS)
@@ -359,6 +451,10 @@ def renew_lease(
 
 @router.delete("/leases/{lease_id}", status_code=204, responses=OPENAPI_ERROR_RESPONSES)
 def revoke_lease(lease_id: UUID, principal: Operator, db: Db) -> Response:
+    return _revoke_lease(lease_id, principal, db)
+
+
+def _revoke_lease(lease_id: UUID, principal: CapturePrincipal, db: Session) -> Response:
     require_web_profile()
     lease = _lease(db, principal, lease_id, lock=True, running=False)
     if lease.revoked_at is None:
@@ -374,6 +470,16 @@ def revoke_lease(lease_id: UUID, principal: Operator, db: Db) -> Response:
 )
 def receipt(
     lease_id: UUID, attempt_id: UUID, principal: Operator, db: Db, response: Response
+) -> BrowserCaptureReceipt:
+    return _read_receipt(lease_id, attempt_id, principal, db, response)
+
+
+def _read_receipt(
+    lease_id: UUID,
+    attempt_id: UUID,
+    principal: CapturePrincipal,
+    db: Session,
+    response: Response,
 ) -> BrowserCaptureReceipt:
     require_web_profile()
     lease = _lease(db, principal, lease_id, running=False)
@@ -407,7 +513,7 @@ def _fail_attempt(
 
 def _process_attempt(
     db: Session,
-    principal: AuthenticatedUser,
+    principal: CapturePrincipal,
     lease_id: UUID,
     attempt_id: UUID,
     frames: tuple[bytes, ...],
@@ -434,10 +540,12 @@ def _process_attempt(
     version = model_version()
     revision = gallery_revision(db, lease.session_id, version)
     station_id, session_id = lease.device_id, lease.session_id
-    actor = db.get(User, principal.id)
-    if actor is None or not actor.is_active:
-        raise ApiProblem(403, "operator_inactive", "Operator tidak aktif.")
-    token_version = actor.auth_token_version
+    token_version = None
+    if isinstance(principal, AuthenticatedUser):
+        actor = db.get(User, principal.id)
+        if actor is None or not actor.is_active:
+            raise ApiProblem(403, "operator_inactive", "Operator tidak aktif.")
+        token_version = actor.auth_token_version
     lease.active_attempt_id, lease.started_at = attempt_id, now
     db.add(
         BrowserCaptureAttempt(
@@ -470,18 +578,26 @@ def _process_attempt(
             templates_loader=templates_loader,
         )
         db.expire_all()
-        actor = db.scalar(select(User).where(User.id == principal.id).with_for_update())
-        if (
-            actor is None
-            or not actor.is_active
-            or actor.must_change_password
-            or actor.auth_token_version != token_version
-        ):
-            raise ApiProblem(403, "operator_inactive", "Izin operator telah berubah.")
-        current = principal_for_user(db, actor)
-        if Permission.SESSION_OPERATE not in current.permissions:
-            raise ApiProblem(403, "operator_inactive", "Izin operator telah berubah.")
-        # In production, row locking below prevents a revocation during commit.
+        current: CapturePrincipal = principal
+        if isinstance(principal, AuthenticatedUser):
+            actor = db.scalar(
+                select(User).where(User.id == principal.id).with_for_update()
+            )
+            if (
+                actor is None
+                or not actor.is_active
+                or actor.must_change_password
+                or actor.auth_token_version != token_version
+            ):
+                raise ApiProblem(
+                    403, "operator_inactive", "Izin operator telah berubah."
+                )
+            current = principal_for_user(db, actor)
+            if Permission.SESSION_OPERATE not in current.permissions:
+                raise ApiProblem(
+                    403, "operator_inactive", "Izin operator telah berubah."
+                )
+        # Revalidate PIN/expiry or staff authorization and lock before commit.
         lease = _lease(db, current, lease_id, lock=True)
         attempt = db.get(BrowserCaptureAttempt, attempt_id)
         if (
@@ -562,6 +678,18 @@ def submit_attempt(
     db: Db,
     body: Annotated[bytes, Body(media_type="application/octet-stream")],
 ) -> BrowserCaptureReceipt:
+    return _submit_attempt(lease_id, attempt_id, request, response, principal, db, body)
+
+
+def _submit_attempt(
+    lease_id: UUID,
+    attempt_id: UUID,
+    request: Request,
+    response: Response,
+    principal: CapturePrincipal,
+    db: Session,
+    body: bytes,
+) -> BrowserCaptureReceipt:
     _require_approved()
     response.headers["Cache-Control"] = "no-store"
     if (
@@ -583,6 +711,85 @@ def submit_attempt(
         return _process_attempt(db, principal, lease_id, attempt_id, frames)
     finally:
         _ADMISSION.release()
+
+
+@router.get(
+    "/kiosk/capabilities",
+    response_model=BrowserCaptureCapabilities,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def kiosk_capabilities(
+    principal: KioskOperator, response: Response
+) -> BrowserCaptureCapabilities:
+    response.headers["Cache-Control"] = "no-store"
+    return BrowserCaptureCapabilities(
+        deployment_profile="AI_WEB_CENTRAL", enabled=approved()
+    )
+
+
+@router.post(
+    "/kiosk/leases",
+    response_model=BrowserCaptureLeaseResponse,
+    status_code=201,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def create_kiosk_lease(
+    payload: BrowserCaptureLeaseRequest,
+    principal: KioskOperator,
+    db: Db,
+    response: Response,
+) -> BrowserCaptureLeaseResponse:
+    return _create_lease(payload, principal, db, response)
+
+
+@router.post(
+    "/kiosk/leases/{lease_id}/renew",
+    response_model=BrowserCaptureLeaseResponse,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def renew_kiosk_lease(
+    lease_id: UUID, principal: KioskOperator, db: Db, response: Response
+) -> BrowserCaptureLeaseResponse:
+    return _renew_lease(lease_id, principal, db, response)
+
+
+@router.delete(
+    "/kiosk/leases/{lease_id}", status_code=204, responses=OPENAPI_ERROR_RESPONSES
+)
+def revoke_kiosk_lease(lease_id: UUID, principal: KioskOperator, db: Db) -> Response:
+    return _revoke_lease(lease_id, principal, db)
+
+
+@router.get(
+    "/kiosk/leases/{lease_id}/attempts/{attempt_id}",
+    response_model=BrowserCaptureReceipt,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def kiosk_receipt(
+    lease_id: UUID,
+    attempt_id: UUID,
+    principal: KioskOperator,
+    db: Db,
+    response: Response,
+) -> BrowserCaptureReceipt:
+    return _read_receipt(lease_id, attempt_id, principal, db, response)
+
+
+@router.post(
+    "/kiosk/leases/{lease_id}/attempts/{attempt_id}",
+    response_model=BrowserCaptureReceipt,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def submit_kiosk_attempt(
+    lease_id: UUID,
+    attempt_id: UUID,
+    request: Request,
+    response: Response,
+    principal: KioskOperator,
+    db: Db,
+    body: Annotated[bytes, Body(media_type="application/octet-stream")],
+) -> BrowserCaptureReceipt:
+    return _submit_attempt(lease_id, attempt_id, request, response, principal, db, body)
 
 
 @router.post(

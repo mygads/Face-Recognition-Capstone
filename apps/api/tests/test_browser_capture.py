@@ -22,6 +22,7 @@ from test_device_runtime import (  # noqa: F401
 )
 
 from presensi_api.api.security.dependencies import get_current_user
+from presensi_api.api.security.passwords import hash_password
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
 from presensi_api.api.v1.routers import browser_capture
 from presensi_api.biometric_crypto import FaceTemplateKeyring
@@ -33,6 +34,7 @@ from presensi_api.db.models import (
     ClassStudent,
     Device,
     FaceTemplate,
+    Laboratory,
     PracticumSchedule,
     RecognitionEvent,
     Role,
@@ -434,3 +436,129 @@ def test_identity_preview_does_not_disclose_out_of_scope_response(
     )
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "preview_scope_changed"
+
+
+def test_pin_grant_is_separate_from_display_and_staff_and_records_once(
+    web_db: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, factory, _ = web_db
+    monkeypatch.setenv("JWT_SECRET", "synthetic-pin-capture-test-secret-1234567890")
+    with factory.begin() as db:
+        session = db.get(AttendanceSession, SESSION_ID)
+        assert session is not None
+        schedule = db.get(PracticumSchedule, session.practicum_schedule_id)
+        assert schedule is not None
+        lab = db.get(Laboratory, schedule.laboratory_id)
+        assert lab is not None
+        lab.display_pin_hash = hash_password("7329")
+        lab_id = lab.id
+        other = Laboratory(
+            code="PIN-OTHER",
+            name="Other synthetic lab",
+            display_pin_hash=hash_password("7329"),
+        )
+        db.add(other)
+        db.flush()
+        other_id = other.id
+
+    def activate(laboratory_id: UUID, supervised: bool = True) -> dict[str, Any]:
+        response = client.post(
+            "/api/v1/public/display/session",
+            json={
+                "laboratory_id": str(laboratory_id),
+                "pin": "7329",
+                "supervised_capture": supervised,
+            },
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert activate(lab_id, False)["capture_token"] is None
+    activation = activate(lab_id)
+    grant = {"Authorization": "Bearer " + activation["capture_token"]}
+    other_grant = {"Authorization": "Bearer " + activate(other_id)["capture_token"]}
+    display = {"Authorization": "Bearer " + activation["display_token"]}
+    payload = {"session_id": str(SESSION_ID), "supervised": True}
+    root = ROOT + "/kiosk"
+    assert client.get(root + "/capabilities").status_code == 401
+    assert client.get(root + "/capabilities", headers=display).status_code == 401
+    assert client.get(root + "/capabilities", headers=grant).json()["enabled"]
+    assert (
+        client.post(root + "/leases", headers=other_grant, json=payload).status_code
+        == 404
+    )
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_APPROVED", "false")
+    assert client.post(root + "/leases", headers=grant, json=payload).status_code == 409
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_APPROVED", "true")
+    # The actual staff-auth dependency must not accept the purpose-specific token.
+    app.dependency_overrides.pop(get_current_user, None)
+    assert client.get(ROOT + "/capabilities", headers=grant).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=grant).status_code == 401
+    assert client.get("/api/v1/public/display", headers=grant).status_code == 401
+    assert (
+        client.post(
+            ROOT + "/identity-preview?supervised=true",
+            content=BODY,
+            headers={**BINARY, **grant},
+        ).status_code
+        == 401
+    )
+    opened = client.post(root + "/leases", headers=grant, json=payload)
+    assert opened.status_code == 201, opened.text
+    lease_id = opened.json()["id"]
+    with factory() as db:
+        lease = db.get(BrowserCaptureLease, UUID(lease_id))
+        assert (
+            lease is not None
+            and lease.actor_id is None
+            and lease.kiosk_grant_id is not None
+        )
+    monkeypatch.setattr(browser_capture, "request_inference", _fake)
+    attempt = uuid4()
+    route = f"{root}/leases/{lease_id}/attempts/{attempt}"
+    result = client.post(route, content=BODY, headers={**BINARY, **grant})
+    assert result.status_code == 200, result.text
+    assert result.json()["outcome"] == "recorded", result.text
+    assert result.json()["student_number"] == "STUDENT-RUNTIME"
+    assert (
+        client.post(route, content=BODY, headers={**BINARY, **grant}).json()
+        == result.json()
+    )
+    assert client.get(route, headers=other_grant).status_code == 404
+    with factory() as db:
+        assert db.query(AttendanceRecord).count() == 1
+    # Refresh replaces only this grant's lease, not another browser's grant.
+    reopened = client.post(root + "/leases", headers=grant, json=payload)
+    assert reopened.status_code == 201, reopened.text
+    assert reopened.json()["id"] != lease_id
+    with factory() as db:
+        old = db.get(BrowserCaptureLease, UUID(lease_id))
+        assert old is not None and old.revoked_at is not None
+    with factory.begin() as db:
+        lab = db.get(Laboratory, lab_id)
+        assert lab is not None
+        lab.display_pin_hash = hash_password("8429")
+    assert client.get(root + "/capabilities", headers=grant).status_code == 401
+    assert client.post(root + "/leases", headers=grant, json=payload).status_code == 401
+
+
+def test_identity_preview_can_run_with_no_attendance_session_open(
+    preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, factory, _ = preview_admin
+    with factory.begin() as db:
+        session = db.get(AttendanceSession, SESSION_ID)
+        assert session is not None
+        session.status = "closed"
+        session.closed_at = datetime.now(UTC)
+    monkeypatch.setattr(browser_capture, "request_inference", _fake)
+    result = client.post(
+        ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["outcome"] == "verified"
+    with factory() as db:
+        assert db.query(AttendanceRecord).count() == 0
+        assert db.query(RecognitionEvent).count() == 0

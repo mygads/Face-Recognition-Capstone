@@ -44,6 +44,25 @@ The capture switch PRESENSI_WEB_CAPTURE_APPROVED defaults to false. It is an ope
 
 Enroll approved participants in the appropriate class and open the scheduled session. Select the session detail and **Presensi kamera browser**. Select the camera, confirm supervised use, and click **Aktifkan kamera**. Use fullscreen if operating a supervised kiosk. Scan one participant at a time; local landmarks guide positioning, not identity decisions. If the browser does not support the landmark worker, use the explicit **Pindai peserta** control. A guest-facing public display does not receive capture permission; an authenticated operator is required. No automatic or unsupervised background recognition. Manual attendance is the fallback when consent, camera, model or network is unavailable.
 
+## Laboratory PIN kiosk and preview
+
+On /presensi, choose the laboratory and enter its PIN to authorize the
+supervised kiosk. No staff login or manual device registration is required.
+The camera starts automatically; an approved active session enables
+attendance, otherwise the camera waits for the session. Refresh in the same
+tab restores an unexpired activation. A separate scoped capture grant is
+issued on PIN activation; the older read-only display token cannot be used
+for capture. The grant has a fixed expiry and is invalidated by PIN changes.
+Fullscreen hides the camera selector and reset action; the X exits fullscreen.
+The picker is shown only when more than one physical camera is available.
+Authenticated enrollment operators can use identity-only preview even when
+no attendance session is open, subject to the global AI approval and model
+readiness gates. Public anonymous preview remains local-only.
+
+The PIN capture lease schema adds migration b24d9e0f5123. Do not use the
+no-schema-change pilot upgrade script for this migration; schedule a
+controlled backed-up maintenance window with no open sessions.
+
 ## Data flow and limits
 
 * Preview stays local. An attempt sends five distinct JPEG frames in an application/octet-stream body (big-endian count and length fields); browser edge long side up to 960 px.

@@ -441,3 +441,31 @@ A frontend-only promotion may retain a previously approved Core image.
 The optional identity_preview_enabled capability fails closed when absent.
 Always distinguish the served frontend artifact from the deployed Core/AI
 image versions; do not claim live recognition from mocked receipt tests.
+
+
+## PIN-authorized Web Central kiosk (follow-up)
+
+The laboratory PIN activates a kiosk, not a staff login. A successful
+supervised lab PIN activation issues a separate purpose-specific
+web_kiosk_capture token in addition to the read-only display token.
+No grant is issued by preview, ordinary display activation, or another AI
+profile. A grant carries one lab, a unique activation ID, a keyed PIN
+revision fingerprint and a fixed expiration. Never put it in a URL or log.
+The same tab restores its activation using sessionStorage; a changed PIN,
+inactive lab or expired grant requires reactivation. Rotating the read-only
+display token never extends the capture grant. The kiosk opens and renews
+a short-lived lease only for the unique active attendance session in its
+lab and only when the deployment approval gate is enabled. It uses the
+same inference, roster validation and idempotent attendance transaction
+as staff capture. The grant cannot access staff routes, another grant's
+leases, preview identities, or the gallery. Explicit reset exits the
+camera and revokes its lease; page exit releases media tracks. Database
+migration b24d9e0f5123 distinguishes staff-owned and PIN-owned leases
+instead of attributing a kiosk scan to a fake staff account. PIN rotation,
+session closure, expiry and revocation are rechecked before commit.
+Public preview without operator authorization remains local-only.
+Recognition and liveness approval remain mandatory; synthetic test
+receipts do not establish actual accuracy. Apply the additive migration
+only after backup and restore rehearsal in an approved maintenance
+window with no active sessions. Do not downgrade a schema containing
+PIN-grant leases.

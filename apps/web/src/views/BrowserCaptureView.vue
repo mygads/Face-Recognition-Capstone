@@ -24,6 +24,7 @@ const props = defineProps<{
   previewOnly?: boolean
   publicPreview?: boolean
   kioskMode?: boolean
+  kioskGrant?: string
   kioskSessionId?: string
   kioskContext?: string
   kioskStats?: string
@@ -34,16 +35,13 @@ const sessionId = computed(() =>
   props.kioskMode ? (props.kioskSessionId ?? '') : String(route.params.sessionId ?? ''),
 )
 const automaticCamera = computed(() => Boolean(props.previewOnly || props.kioskMode))
-const canOperate = computed(() =>
-  Boolean(
-    auth.account &&
-    auth.hasActiveSession() &&
-    (auth.account.roles.includes('ADMIN') || auth.account.permissions.includes('session_operate')),
-  ),
-)
+const hasKioskGrant = computed(() => Boolean(props.kioskMode && props.kioskGrant))
+const kioskGrantInvalid = ref(false)
 const kioskAuthorized = computed(
-  () => props.kioskMode && canOperate.value && available.value && !!sessionId.value && agreed.value,
+  () => props.kioskMode && hasKioskGrant.value && available.value && !!sessionId.value,
 )
+let kioskConfiguration = 0
+let leaseGrant: string | undefined
 let capabilityGeneration = 0
 let automaticGeneration = 0
 let returning = false
@@ -244,6 +242,8 @@ async function stop(text = 'Kamera dihentikan.') {
   renewTimer = undefined
   receiptTimer = undefined
   const previous = lease.value
+  const previousGrant = leaseGrant
+  leaseGrant = undefined
   lease.value = null
   enabled.value = false
   diagnosticMode.value = false
@@ -261,7 +261,7 @@ async function stop(text = 'Kamera dihentikan.') {
   notice.value = text
   if (previous) {
     try {
-      await closeCaptureLease(previous.id)
+      await closeCaptureLease(previous.id, previousGrant)
     } catch {
       /* expiry is the safety fallback */
     }
@@ -271,7 +271,7 @@ async function stop(text = 'Kamera dihentikan.') {
 async function renew(active: number) {
   if (active !== generation || !lease.value) return
   try {
-    const next = await renewCaptureLease(lease.value.id, controller.signal)
+    const next = await renewCaptureLease(lease.value.id, controller.signal, leaseGrant)
     if (active === generation) lease.value = next
   } catch (err) {
     if (active === generation) {
@@ -283,7 +283,10 @@ async function renew(active: number) {
 
 async function start(localTest = false) {
   if (
-    (!localTest && (!available.value || !agreed.value || diagnosticOnly.value)) ||
+    (!localTest &&
+      (props.kioskMode
+        ? !kioskAuthorized.value
+        : !available.value || !agreed.value || diagnosticOnly.value)) ||
     starting.value ||
     enabled.value ||
     document.hidden
@@ -300,6 +303,7 @@ async function start(localTest = false) {
   error.value = ''
   const active = ++generation
   const signal = controller.signal
+  const grant = props.kioskMode ? props.kioskGrant : undefined
   try {
     const selected = cameraId.value
     const media = await navigator.mediaDevices.getUserMedia({
@@ -331,11 +335,12 @@ async function start(localTest = false) {
       return
     }
     if (!localTest) {
-      const opened = await openCaptureLease(sessionId.value, signal)
+      const opened = await openCaptureLease(sessionId.value, signal, grant)
       if (!mounted || active !== generation) {
-        void closeCaptureLease(opened.id).catch(() => undefined)
+        void closeCaptureLease(opened.id, grant).catch(() => undefined)
         return
       }
+      leaseGrant = grant
       lease.value = opened
     }
     // The camera selector is optional. Some mobile browsers reject device
@@ -391,11 +396,12 @@ async function resolveReceipt(
   leaseId: string,
   attemptId: string,
   signal: AbortSignal,
+  grant?: string,
 ): Promise<CaptureReceipt> {
   for (let index = 0; index < 12; index++) {
     signal.throwIfAborted()
     try {
-      const result = await getCaptureReceipt(leaseId, attemptId, signal)
+      const result = await getCaptureReceipt(leaseId, attemptId, signal, grant)
       if (result.outcome !== 'checking') return result
     } catch (err) {
       if (err instanceof ApiError && ![0, 404, 503].includes(err.status)) throw err
@@ -421,6 +427,7 @@ async function scan() {
   if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
   const active = generation
   const signal = controller.signal
+  const grant = leaseGrant
   let receiptUnresolved = false
   scanning.value = true
   retryInterrupted = false
@@ -452,14 +459,14 @@ async function scan() {
         let result: CaptureReceipt
         try {
           receiptUnresolved = true
-          result = await sendCaptureAttempt(current.id, attempt, bytes, signal)
+          result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
         } catch (err) {
           signal.throwIfAborted()
           if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
-          result = await resolveReceipt(current.id, attempt, signal)
+          result = await resolveReceipt(current.id, attempt, signal, grant)
         }
         if (result.outcome === 'checking')
-          result = await resolveReceipt(current.id, attempt, signal)
+          result = await resolveReceipt(current.id, attempt, signal, grant)
         receiptUnresolved = false
         return result
       },
@@ -555,25 +562,28 @@ async function changeCamera() {
   if (automaticCamera.value) await restartAutomaticCamera()
 }
 watch(agreed, (value) => {
-  if (props.kioskMode) void restartAutomaticCamera()
-  else if (!value) void stop('Persetujuan dibatalkan.')
+  if (!props.kioskMode && !value) void stop('Persetujuan dibatalkan.')
 })
-watch(sessionId, () => {
-  if (props.kioskMode) {
-    if (agreed.value) agreed.value = false
-    else void restartAutomaticCamera()
-    void refreshCapabilities()
-  } else void stop('Sesi berubah. Aktifkan kembali secara manual.')
+async function configureKiosk() {
+  const current = ++kioskConfiguration
+  automaticGeneration++
+  available.value = false
+  await stop('Menyiapkan kamera...')
+  if (!mounted || current !== kioskConfiguration) return
+  await refreshCapabilities()
+  if (!mounted || current !== kioskConfiguration) return
+  if (!document.hidden) await restartAutomaticCamera()
+  else returning = true
+}
+watch([sessionId, () => props.kioskGrant], () => {
+  if (props.kioskMode) void configureKiosk()
+  else void stop('Sesi berubah. Aktifkan kembali secara manual.')
 })
 watch(
   () => auth.account?.id,
   () => {
-    if (props.kioskMode) {
-      available.value = false
-      if (agreed.value) agreed.value = false
-      else void restartAutomaticCamera()
-      void refreshCapabilities()
-    } else if (props.previewOnly) {
+    if (props.kioskMode) return
+    if (props.previewOnly) {
       previewAgreed.value = false
       clearIdentityPreview()
       void refreshCapabilities()
@@ -635,11 +645,17 @@ async function refreshCapabilities() {
   available.value = false
   identityPreviewReady.value = false
   capabilityLoading.value = false
-  if ((diagnosticOnly.value && !canPreviewIdentity.value) || (props.kioskMode && !canOperate.value))
+  kioskGrantInvalid.value = false
+  if (
+    (diagnosticOnly.value && !canPreviewIdentity.value) ||
+    (props.kioskMode && !hasKioskGrant.value)
+  )
     return
   capabilityLoading.value = true
   try {
-    const capabilities = await getCaptureCapabilities()
+    const capabilities = await getCaptureCapabilities(
+      props.kioskMode ? props.kioskGrant : undefined,
+    )
     if (!mounted || active !== capabilityGeneration) return
     identityPreviewReady.value =
       canPreviewIdentity.value && capabilities.identity_preview_enabled === true
@@ -647,8 +663,11 @@ async function refreshCapabilities() {
     if (!available.value && !props.kioskMode && !diagnosticOnly.value)
       notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
   } catch (err) {
-    if (mounted && active === capabilityGeneration && !props.kioskMode && !diagnosticOnly.value)
-      error.value = message(err)
+    if (mounted && active === capabilityGeneration) {
+      if (props.kioskMode && err instanceof ApiError && [401, 403].includes(err.status))
+        kioskGrantInvalid.value = true
+      if (!props.kioskMode && !diagnosticOnly.value) error.value = message(err)
+    }
   } finally {
     if (active === capabilityGeneration) capabilityLoading.value = false
   }
@@ -659,6 +678,10 @@ onMounted(() => {
   document.addEventListener('fullscreenchange', syncFullscreen)
   window.addEventListener('pagehide', pageHidden)
   window.addEventListener('pageshow', pageShown)
+  if (props.kioskMode) {
+    void configureKiosk()
+    return
+  }
   void refreshCapabilities()
   if (automaticCamera.value) {
     if (document.hidden) returning = true
@@ -729,7 +752,6 @@ onBeforeUnmount(() => {
         !automaticCamera ||
         (!kioskMode && !fullscreenActive) ||
         (canPreviewIdentity && identityPreviewReady) ||
-        (kioskMode && sessionId && canOperate && available) ||
         (!enabled && !starting)
       "
       class="capture-controls"
@@ -738,7 +760,7 @@ onBeforeUnmount(() => {
         <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-consent" />
         Pemeriksaan identitas diawasi dan telah disetujui.
       </label>
-      <label v-if="!diagnosticOnly && (!kioskMode || (sessionId && canOperate && available))"
+      <label v-if="!diagnosticOnly && !kioskMode"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
         penggunaan biometrik telah disetujui.</label
       >
@@ -856,23 +878,23 @@ onBeforeUnmount(() => {
               kioskMode
                 ? !sessionId
                   ? 'Menunggu sesi'
-                  : !canOperate
-                    ? 'Petugas belum masuk'
+                  : !hasKioskGrant || kioskGrantInvalid
+                    ? 'Aktivasi ulang diperlukan'
                     : capabilityLoading
                       ? 'Memeriksa kesiapan AI'
                       : !available
                         ? 'Presensi wajah belum aktif'
-                        : 'Menunggu persetujuan petugas'
+                        : 'Menyiapkan presensi'
                 : 'Preview kamera'
             }}
           </h2>
-          <p v-if="kioskMode && sessionId && !canOperate">
-            <RouterLink :to="{ name: 'login', query: { redirect: '/presensi' } }"
-              >Masuk sebagai petugas</RouterLink
-            >
+          <p v-if="kioskMode && sessionId && (!hasKioskGrant || kioskGrantInvalid)">
+            Pilih Ganti layar dan masukkan PIN laboratorium untuk mengaktifkan presensi.
           </p>
-          <p v-else-if="kioskMode && sessionId && canOperate && !available && !capabilityLoading">
-            Gunakan presensi manual sampai AI siap.
+          <p
+            v-else-if="kioskMode && sessionId && hasKioskGrant && !available && !capabilityLoading"
+          >
+            Pengenalan wajah belum siap. Hubungi petugas.
           </p>
           <p>
             {{

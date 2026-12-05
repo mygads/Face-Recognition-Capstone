@@ -760,12 +760,20 @@ class AuditLog(UUIDPrimaryKey, Base):
 
 class BrowserCaptureLease(UUIDPrimaryKey, Base):
     __tablename__ = "browser_capture_leases"
+    __table_args__ = (
+        CheckConstraint(
+            "(actor_id IS NOT NULL AND kiosk_grant_id IS NULL) OR "
+            "(actor_id IS NULL AND kiosk_grant_id IS NOT NULL)",
+            name="credential_owner",
+        ),
+    )
     device_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("devices.id", ondelete="RESTRICT"), index=True
     )
-    actor_id: Mapped[UUID] = mapped_column(
+    actor_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), index=True
     )
+    kiosk_grant_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True), index=True)
     session_id: Mapped[UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("attendance_sessions.id", ondelete="RESTRICT")
     )

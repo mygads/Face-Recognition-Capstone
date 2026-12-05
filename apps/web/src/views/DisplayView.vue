@@ -49,6 +49,7 @@ const DISPLAY_SESSION_STORAGE_KEY = 'presensi.display_session.v1'
 
 interface PersistedDisplaySession {
   token: string
+  captureToken?: string
   laboratoryId: string
   deviceId: string
   expiresAt: number
@@ -78,6 +79,11 @@ function readPersistedDisplaySession(): PersistedDisplaySession | null {
 
 const storedSession = readPersistedDisplaySession()
 const restoredSession = props.browserMode && storedSession?.deviceId ? null : storedSession
+const captureGrant = ref(
+  props.browserMode && typeof restoredSession?.captureToken === 'string'
+    ? restoredSession.captureToken
+    : '',
+)
 
 function persistDisplaySession(token: string, expiresInSeconds: number | undefined): void {
   if (!expiresInSeconds || expiresInSeconds <= 0) return
@@ -86,6 +92,7 @@ function persistDisplaySession(token: string, expiresInSeconds: number | undefin
       DISPLAY_SESSION_STORAGE_KEY,
       JSON.stringify({
         token,
+        ...(props.browserMode && captureGrant.value ? { captureToken: captureGrant.value } : {}),
         laboratoryId: labId.value,
         deviceId: deviceId.value,
         expiresAt: Date.now() + expiresInSeconds * 1000,
@@ -689,6 +696,7 @@ function expireDisplaySession(): void {
   stopLive()
   clearPersistedDisplaySession()
   displayToken.value = ''
+  captureGrant.value = ''
   display.value = null
   live.value = null
   error.value =
@@ -1397,8 +1405,9 @@ async function submit(): Promise<void> {
   try {
     const opened = device
       ? await openKioskDisplaySession(device, pin.value)
-      : await openPublicDisplaySession(lab, pin.value)
+      : await openPublicDisplaySession(lab, pin.value, true, props.browserMode)
     if (!isCurrent()) return
+    captureGrant.value = props.browserMode ? (opened.capture_token ?? '') : ''
     displayToken.value = opened.display_token
     clearPersistedDisplaySession()
     persistDisplaySession(opened.display_token, opened.expires_in_seconds)
@@ -1673,6 +1682,7 @@ function resetSession(): void {
   stopLocalCamera()
   clearPersistedDisplaySession()
   displayToken.value = ''
+  captureGrant.value = ''
   display.value = null
   live.value = null
 }
@@ -1901,7 +1911,10 @@ onBeforeUnmount(() => {
             </p>
           </fieldset>
           <label class="kiosk__field kiosk__pin">
-            <span>PIN Petugas <span aria-hidden="true">*</span></span>
+            <span
+              >{{ browserMode ? 'PIN Laboratorium' : 'PIN Petugas' }}
+              <span aria-hidden="true">*</span></span
+            >
             <small class="kiosk__muted">{{
               !hasVerifiedSelection
                 ? 'Tunggu sampai daftar layar tersedia.'
@@ -1923,6 +1936,9 @@ onBeforeUnmount(() => {
               required
             />
           </label>
+          <p v-if="browserMode" class="kiosk__muted">
+            Dengan memulai, petugas mengonfirmasi izin dan pengawasan presensi wajah.
+          </p>
           <p v-if="error" class="kiosk__error" role="alert">{{ error }}</p>
           <p v-if="fullscreenError" class="kiosk__error" role="alert">
             {{ fullscreenError }}
@@ -1979,6 +1995,7 @@ onBeforeUnmount(() => {
         v-if="browserMode"
         kiosk-mode
         :kiosk-session-id="browserSessionActive ? live?.session_id || '' : ''"
+        :kiosk-grant="captureGrant"
         :kiosk-context="sessionDetailsLabel"
         :kiosk-stats="sessionStatsLabel"
       />

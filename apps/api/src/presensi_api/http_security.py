@@ -147,7 +147,12 @@ class RequestBodySizeLimitMiddleware:
             and (
                 path == "/api/v1/browser-capture/identity-preview"
                 or (
-                    path.startswith("/api/v1/browser-capture/leases/")
+                    path.startswith(
+                        (
+                            "/api/v1/browser-capture/leases/",
+                            "/api/v1/browser-capture/kiosk/leases/",
+                        )
+                    )
                     and "/attempts/" in path
                 )
             )
