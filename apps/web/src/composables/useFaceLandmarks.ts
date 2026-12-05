@@ -1,11 +1,27 @@
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vue'
 import type { OverlayFace } from '../components/FaceOverlay.vue'
+import type { DomFaceLandmarker } from '../utils/domFaceLandmarker'
 import { FACE_MESH_TARGET_FPS, getFaceMeshInputSize } from '../utils/faceMeshPerformance'
 
 // Diagnostic UI only. A stalled browser worker must not retain old annotations.
 const INITIALIZE_TIMEOUT_MS = 30_000
 const FRAME_TIMEOUT_MS = 2_000
 const FRAME_INTERVAL_MS = 1000 / FACE_MESH_TARGET_FPS
+const DOM_FRAME_INTERVAL_MS = 250
+
+export function preferDomFaceMesh(
+  userAgent: string,
+  platform: string,
+  touchPoints: number,
+): boolean {
+  const appleMobile =
+    /iPhone|iPad|iPod/i.test(userAgent) || (/Mac/i.test(platform) && touchPoints > 1)
+  const safari =
+    /AppleWebKit/i.test(userAgent) &&
+    /Safari/i.test(userAgent) &&
+    !/Chrome|Chromium|Edg|OPR|Android/i.test(userAgent)
+  return appleMobile || safari
+}
 
 type WorkerResponse =
   | { type: 'ready'; delegate: 'GPU' | 'CPU' }
@@ -54,6 +70,16 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
   const delegate = ref<'GPU' | 'CPU' | null>(null)
   const errorMessage = ref<string | null>(null)
   let worker: Worker | null = null
+  let domMesh: DomFaceLandmarker | null = null
+  let domController: AbortController | null = null
+  const useDomMesh = preferDomFaceMesh(
+    navigator.userAgent,
+    navigator.platform,
+    navigator.maxTouchPoints,
+  )
+  const captureInterval = useDomMesh
+    ? Math.max(DOM_FRAME_INTERVAL_MS, frameIntervalMs)
+    : frameIntervalMs
   let workerSource: LandmarkSource | null = null
   let frameTimer: ReturnType<typeof setTimeout> | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
@@ -81,6 +107,14 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     clearWatchdog()
     worker?.terminate()
     worker = null
+    domController?.abort()
+    domController = null
+    try {
+      domMesh?.close()
+    } catch {
+      // A lost WebGL context must not prevent camera cleanup.
+    }
+    domMesh = null
     workerSource = null
     frameInFlight = false
     clearOverlay()
@@ -101,10 +135,10 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     }, delay)
   }
 
-  function scheduleCapture(activeGeneration: number, delay = frameIntervalMs): void {
+  function scheduleCapture(activeGeneration: number, delay = captureInterval): void {
     if (
       activeGeneration !== generation ||
-      !worker ||
+      (!worker && !domMesh) ||
       frameTimer !== undefined ||
       state.value !== 'ready' ||
       document.hidden
@@ -120,9 +154,10 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
   async function captureFrame(activeGeneration: number): Promise<void> {
     const source = workerSource
     const activeWorker = worker
+    const activeDomMesh = domMesh
     if (
       activeGeneration !== generation ||
-      !activeWorker ||
+      (!activeWorker && !activeDomMesh) ||
       frameInFlight ||
       document.hidden ||
       !source ||
@@ -141,6 +176,23 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
 
     frameInFlight = true
     frameStartedAt = performance.now()
+    if (activeDomMesh) {
+      // Synchronous MediaPipe inference on the DOM thread. Use small frames,
+      // one inference at a time, and at least as much rest as work.
+      try {
+        const result = activeDomMesh.detect(source, frame.width, frame.height, frameStartedAt)
+        if (activeGeneration !== generation || activeDomMesh !== domMesh) return
+        publishResult(result.faces, result.width, result.height)
+        const elapsed = performance.now() - frameStartedAt
+        frameInFlight = false
+        scheduleCapture(activeGeneration, Math.max(captureInterval - elapsed, elapsed, 50))
+      } catch {
+        if (activeGeneration === generation)
+          fail('Panduan wajah tidak dapat diproses di browser ini. Kamera tetap berjalan.')
+      }
+      return
+    }
+    if (!activeWorker) return
     armWatchdog(
       activeGeneration,
       FRAME_TIMEOUT_MS,
@@ -177,11 +229,67 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
     }
   }
 
+  function publishResult(nextFaces: OverlayFace[], width: number, height: number): void {
+    faces.value = nextFaces
+    frameSize.value = { width, height }
+    const now = performance.now()
+    resultTimes.push(now)
+    resultTimes = resultTimes.filter((time) => now - time <= 2000)
+    const windowMs = now - (resultTimes[0] ?? now)
+    fps.value = windowMs > 0 ? Math.round(((resultTimes.length - 1) * 1000) / windowMs) : null
+  }
+
+  async function startDomMesh(source: LandmarkSource, activeGeneration: number): Promise<void> {
+    workerSource = source
+    const controller = new AbortController()
+    domController = controller
+    armWatchdog(
+      activeGeneration,
+      45_000,
+      'Memuat panduan wajah terlalu lama. Video kamera tetap berjalan.',
+    )
+    try {
+      const { createDomFaceLandmarker } = await import('../utils/domFaceLandmarker')
+      if (activeGeneration !== generation || controller.signal.aborted) return
+      const mesh = await createDomFaceLandmarker(controller.signal)
+      if (
+        activeGeneration !== generation ||
+        controller.signal.aborted ||
+        source !== image.value ||
+        !enabled.value ||
+        document.hidden
+      ) {
+        mesh.close()
+        return
+      }
+      domMesh = mesh
+      clearWatchdog()
+      delegate.value = 'CPU'
+      state.value = 'ready'
+      scheduleCapture(activeGeneration)
+    } catch {
+      if (activeGeneration === generation && !controller.signal.aborted)
+        fail('Panduan wajah tidak dapat dimuat di browser ini. Kamera tetap berjalan.')
+    }
+  }
+
   function startForSource(source: LandmarkSource | null, active: boolean, preferCpu = false): void {
-    if (worker && workerSource === source && active && !document.hidden) return
+    if (
+      (worker || domMesh || domController) &&
+      workerSource === source &&
+      active &&
+      !document.hidden
+    )
+      return
     stop()
     if (!source || !active || document.hidden) {
       state.value = 'idle'
+      return
+    }
+
+    if (useDomMesh) {
+      state.value = 'loading'
+      void startDomMesh(source, generation)
       return
     }
 
@@ -220,14 +328,11 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
           if (state.value !== 'ready' || !frameInFlight) return
           clearWatchdog()
           frameInFlight = false
-          faces.value = message.faces
-          frameSize.value = { width: message.width, height: message.height }
-          const now = performance.now()
-          resultTimes.push(now)
-          resultTimes = resultTimes.filter((time) => now - time <= 2000)
-          const windowMs = now - (resultTimes[0] ?? now)
-          fps.value = windowMs > 0 ? Math.round(((resultTimes.length - 1) * 1000) / windowMs) : null
-          scheduleCapture(activeGeneration, Math.max(0, frameIntervalMs - (now - frameStartedAt)))
+          publishResult(message.faces, message.width, message.height)
+          scheduleCapture(
+            activeGeneration,
+            Math.max(0, frameIntervalMs - (performance.now() - frameStartedAt)),
+          )
         } else {
           fail(message.message)
         }

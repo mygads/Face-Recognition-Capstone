@@ -18,6 +18,9 @@ export default defineConfig({
       name: 'chromium',
       use: { ...devices['Desktop Chrome'] },
     },
+    ...(process.env.PRESENSI_E2E_WEBKIT === '1'
+      ? [{ name: 'webkit-mobile', use: { ...devices['iPhone 13'] } }]
+      : []),
   ],
   webServer: {
     command: productionCsp

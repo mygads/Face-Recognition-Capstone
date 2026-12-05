@@ -1,7 +1,27 @@
 import { mount } from '@vue/test-utils'
 import { defineComponent, h, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { getSourceFrame, useFaceLandmarks } from './useFaceLandmarks'
+import { getSourceFrame, preferDomFaceMesh, useFaceLandmarks } from './useFaceLandmarks'
+
+const dom = vi.hoisted(() => ({ createDomFaceLandmarker: vi.fn() }))
+vi.mock('../utils/domFaceLandmarker', () => dom)
+
+describe('mobile mesh engine selection', () => {
+  it('chooses DOM CPU for iPhone, iPad and Safari, not Chromium or Android', () => {
+    expect(preferDomFaceMesh('Mozilla/5.0 (iPhone) AppleWebKit Mobile Safari', 'iPhone', 5)).toBe(
+      true,
+    )
+    expect(preferDomFaceMesh('Mozilla/5.0 (iPhone) AppleWebKit CriOS Mobile', 'iPhone', 5)).toBe(
+      true,
+    )
+    expect(preferDomFaceMesh('Mozilla/5.0 (Macintosh) AppleWebKit', 'MacIntel', 5)).toBe(true)
+    expect(preferDomFaceMesh('Mozilla/5.0 AppleWebKit Version/26 Safari', 'MacIntel', 0)).toBe(true)
+    expect(preferDomFaceMesh('Mozilla/5.0 AppleWebKit Chrome Safari', 'Win32', 0)).toBe(false)
+    expect(preferDomFaceMesh('Mozilla/5.0 Android AppleWebKit Chrome Safari', 'Linux', 5)).toBe(
+      false,
+    )
+  })
+})
 
 describe('getSourceFrame', () => {
   it('accepts decoded MJPEG image frames while the stream request is still open', () => {
@@ -67,6 +87,7 @@ describe('visual worker lifecycle', () => {
     visibility = false
     vi.spyOn(document, 'hidden', 'get').mockImplementation(() => visibility)
     workers.length = 0
+    dom.createDomFaceLandmarker.mockReset()
     createBitmap.mockReset().mockImplementation(async () => bitmap())
     vi.stubGlobal('createImageBitmap', createBitmap)
     vi.stubGlobal('Worker', MockWorker)
@@ -100,6 +121,98 @@ describe('visual worker lifecycle', () => {
     visibility = hidden
     document.dispatchEvent(new Event('visibilitychange'))
   }
+
+  it('runs Apple mobile mesh without a worker or video bitmap, and cleans up on background', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(
+      'Mozilla/5.0 (iPhone) AppleWebKit Mobile Safari',
+    )
+    const runner = {
+      detect: vi.fn(() => ({ faces: mesh, width: 320, height: 240 })),
+      close: vi.fn(),
+    }
+    const nextRunner = {
+      detect: vi.fn(() => ({ faces: mesh, width: 320, height: 240 })),
+      close: vi.fn(),
+    }
+    dom.createDomFaceLandmarker.mockResolvedValueOnce(runner).mockResolvedValueOnce(nextRunner)
+    const output = setup()
+    await vi.dynamicImportSettled()
+    expect(output.state.value).toBe('ready')
+    expect(workers).toHaveLength(0)
+    expect(output.delegate.value).toBe('CPU')
+    await vi.advanceTimersByTimeAsync(249)
+    expect(runner.detect).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(output.faces.value).toEqual(mesh)
+    expect(output.frameSize.value).toEqual({ width: 320, height: 240 })
+    expect(createBitmap).not.toHaveBeenCalled()
+    setHidden(true)
+    expect(runner.close).toHaveBeenCalledOnce()
+    expect(output.faces.value).toEqual([])
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(runner.detect).toHaveBeenCalledOnce()
+    setHidden(false)
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(nextRunner.detect).toHaveBeenCalledOnce()
+    output.enabled.value = false
+    await nextTick()
+    expect(nextRunner.close).toHaveBeenCalledOnce()
+    expect(output.state.value).toBe('idle')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(nextRunner.detect).toHaveBeenCalledOnce()
+  })
+
+  it('closes an Apple mesh initialized after the source was stopped', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPad AppleWebKit')
+    const runner = { detect: vi.fn(), close: vi.fn() }
+    let resolve!: (value: typeof runner) => void
+    dom.createDomFaceLandmarker.mockImplementationOnce(
+      () =>
+        new Promise<typeof runner>((r) => {
+          resolve = r
+        }),
+    )
+    const output = setup()
+    await vi.dynamicImportSettled()
+    expect(dom.createDomFaceLandmarker).toHaveBeenCalledOnce()
+    output.enabled.value = false
+    await nextTick()
+    expect(dom.createDomFaceLandmarker.mock.calls[0][0].aborted).toBe(true)
+    resolve(runner)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(runner.close).toHaveBeenCalledOnce()
+    expect(output.state.value).toBe('idle')
+    expect(runner.detect).not.toHaveBeenCalled()
+  })
+
+  it('keeps Apple camera usable when local inference fails and retries only the mesh', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('iPhone AppleWebKit')
+    const runner = {
+      detect: vi.fn(() => {
+        throw new Error('context lost')
+      }),
+      close: vi.fn(),
+    }
+    const nextRunner = {
+      detect: vi.fn(() => ({ faces: mesh, width: 320, height: 240 })),
+      close: vi.fn(),
+    }
+    dom.createDomFaceLandmarker.mockResolvedValueOnce(runner).mockResolvedValueOnce(nextRunner)
+    const output = setup()
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(output.state.value).toBe('unavailable')
+    expect(runner.close).toHaveBeenCalledOnce()
+    expect(output.enabled.value).toBe(true)
+    expect(output.faces.value).toEqual([])
+    output.retry()
+    await vi.dynamicImportSettled()
+    await vi.advanceTimersByTimeAsync(250)
+    expect(output.state.value).toBe('ready')
+    expect(output.faces.value).toEqual(mesh)
+    expect(workers).toHaveLength(0)
+  })
 
   it('does not leave a worker stuck loading forever', async () => {
     const output = setup()

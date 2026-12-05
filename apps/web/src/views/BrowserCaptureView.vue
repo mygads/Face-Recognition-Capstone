@@ -482,10 +482,21 @@ onBeforeUnmount(() => {
             {{ video?.videoWidth }} ? {{ video?.videoHeight }} ? {{ faceCount }} wajah terdeteksi
             secara lokal.
           </p>
-          <p>
+          <p
+            data-testid="browser-landmark-status"
+            :data-frame-ready="landmarks.frameSize.value.width > 0"
+          >
             Landmark: {{ landmarks.state.value === 'ready' ? 'siap' : 'memuat / tidak tersedia' }}.
             Tidak mencatat presensi.
           </p>
+          <button
+            v-if="enabled && landmarks.state.value === 'unavailable'"
+            type="button"
+            class="st-btn st-btn--secondary"
+            @click="landmarks.retry()"
+          >
+            Muat ulang panduan wajah
+          </button>
         </template>
         <template v-else-if="receiptSuccess && receipt">
           <h2>

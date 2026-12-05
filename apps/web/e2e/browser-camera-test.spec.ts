@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
+import { readdirSync } from 'node:fs'
 
-async function prepare(page: Page, denied = false, profile?: string) {
+async function prepare(page: Page, denied = false, profile?: string, origin = '') {
   const captureRequests: string[] = []
   await page.route('**/api/v1/**', (route) => {
     if (route.request().url().includes('/browser-capture/'))
@@ -35,6 +36,7 @@ async function prepare(page: Page, denied = false, profile?: string) {
     }),
   )
   await page.addInitScript((shouldDeny) => {
+    if (!navigator.mediaDevices) return
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
       value: async () => {
@@ -62,7 +64,7 @@ async function prepare(page: Page, denied = false, profile?: string) {
       },
     })
   }, denied)
-  await page.goto(profile ? '/app/camera-preview' : '/app/browser-camera-test')
+  await page.goto(origin + (profile ? '/app/camera-preview' : '/app/browser-camera-test'))
   if (!profile || profile === 'AI_WEB_CENTRAL')
     await expect(
       page.getByRole('heading', { name: 'Uji kamera browser', exact: true }),
@@ -173,4 +175,86 @@ test('production CSP permits actual landmark worker and synthetic camera frames'
   expect(violations).toEqual([])
   expect(consoleViolations).toEqual([])
   expect(requests).toEqual([])
+})
+
+test('Apple mobile compatibility path initializes real CPU model and processes local frames', async ({
+  page,
+  baseURL,
+}) => {
+  test.skip(process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1', 'requires the production build')
+  test.setTimeout(90_000)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgent', {
+      configurable: true,
+      value:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile Safari/605.1.15',
+    })
+  })
+  const workers: string[] = []
+  page.on('worker', (worker) => workers.push(worker.url()))
+  if (!baseURL) throw new Error('Missing local test application URL')
+  const origin = 'https://presensi-apple-mesh.test'
+  await page.route(origin + '/**', async (route) => {
+    const url = new URL(route.request().url())
+    await route.fulfill({
+      response: await route.fetch({ url: new URL(url.pathname + url.search, baseURL).href }),
+    })
+  })
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL', origin)
+  const canSimulateCamera = await page.evaluate(() =>
+    Boolean(
+      window.isSecureContext &&
+      typeof navigator.mediaDevices?.getUserMedia === 'function' &&
+      typeof HTMLCanvasElement.prototype.captureStream === 'function',
+    ),
+  )
+  test.skip(
+    !canSimulateCamera,
+    'This desktop test engine has no camera/media stream API; the separate WebKit model test still runs.',
+  )
+  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+  const status = page.getByTestId('browser-landmark-status')
+  await expect(status).toContainText('Landmark: siap.', { timeout: 60_000 })
+  await expect(status).toHaveAttribute('data-frame-ready', 'true', { timeout: 30_000 })
+  expect(workers.filter((url) => url.includes('faceLandmarker'))).toEqual([])
+  await page.getByRole('button', { name: 'Hentikan', exact: true }).click()
+  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+  expect(requests).toEqual([])
+})
+
+test('WebKit production DOM model processes a synthetic canvas without a camera API', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(
+    browserName !== 'webkit' || process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1',
+    'requires WebKit and the production build',
+  )
+  test.setTimeout(60_000)
+  await page.route('**/api/v1/**', (route) =>
+    route.fulfill({ status: 401, json: { error: { code: 'unauthenticated' } } }),
+  )
+  await page.goto('/')
+  const filename = readdirSync('dist/assets').find((name) =>
+    /^domFaceLandmarker-.*\.js$/.test(name),
+  )
+  expect(filename).toBeTruthy()
+  const result = await page.evaluate(async (path) => {
+    const { createDomFaceLandmarker } = await import(path)
+    const engine = await createDomFaceLandmarker(new AbortController().signal)
+    try {
+      const canvas = document.createElement('canvas')
+      canvas.width = 640
+      canvas.height = 480
+      const context = canvas.getContext('2d')!
+      context.fillStyle = '#b89b70'
+      context.fillRect(0, 0, 640, 480)
+      const output = engine.detect(canvas, 640, 480, performance.now())
+      return { width: output.width, height: output.height, faces: output.faces.length }
+    } finally {
+      engine.close()
+    }
+  }, '/assets/' + filename)
+  expect(result).toEqual({ width: 320, height: 240, faces: 0 })
 })

@@ -377,7 +377,7 @@ const deviceCameraGuidanceMessage = computed(() => {
     return 'Posisikan satu wajah di depan kamera dengan pencahayaan yang cukup.'
   }
   if (deviceFaceMesh.state.value === 'unavailable')
-    return 'Periksa cahaya, fokus, dan posisi secara manual.'
+    return 'Video kamera tetap berjalan. Atur cahaya, fokus, dan posisi secara manual, atau muat ulang panduan.'
   return 'Kamera diproses di browser. Server memeriksa setiap foto.'
 })
 const labMeshStatus = computed(() => {
@@ -2034,7 +2034,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           type="button"
           data-testid="retry-enrollment-mesh"
           @click="retryFaceMesh"
-          >Muat ulang mesh wajah</UiButton
+          >Muat ulang panduan wajah</UiButton
         >
 
         <div
