@@ -12,8 +12,9 @@ COPY apps/api/pyproject.toml ./apps/api/pyproject.toml
 COPY apps/api/src ./apps/api/src
 COPY apps/api/migrations ./apps/api/migrations
 COPY apps/api/alembic.ini ./apps/api/alembic.ini
+COPY infra/docker/api-runtime-constraints.txt /tmp/runtime-constraints.txt
 
-RUN python -m pip install --no-cache-dir \
+RUN python -m pip install --no-cache-dir --constraint /tmp/runtime-constraints.txt \
       "/opt/presensi/libs/recognition-core[opencv]" \
       "/opt/presensi/apps/api" \
     && groupadd --system --gid 10001 presensi \

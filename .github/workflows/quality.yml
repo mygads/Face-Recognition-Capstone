@@ -60,6 +60,7 @@ jobs:
           uv lock --project apps/ai-service --check
           uv lock --project apps/edge-agent --check
           uv lock --project libs/recognition-core --check
+          python scripts/export-runtime-constraints.py --check
 
       - name: Apply PostgreSQL migrations
         run: alembic upgrade head

@@ -10,8 +10,9 @@ COPY libs/recognition-core/pyproject.toml ./libs/recognition-core/pyproject.toml
 COPY libs/recognition-core/src ./libs/recognition-core/src
 COPY apps/ai-service/pyproject.toml ./apps/ai-service/pyproject.toml
 COPY apps/ai-service/src ./apps/ai-service/src
+COPY infra/docker/ai-service-runtime-constraints.txt /tmp/runtime-constraints.txt
 
-RUN python -m pip install --no-cache-dir \
+RUN python -m pip install --no-cache-dir --constraint /tmp/runtime-constraints.txt \
       "/opt/presensi/libs/recognition-core[opencv]" \
       "/opt/presensi/apps/ai-service[inference]" \
     && groupadd --system --gid 10002 presensi-ai \

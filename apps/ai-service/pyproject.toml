@@ -12,7 +12,7 @@ dependencies = [
   # Keep the verified runtime pair until a compatible upgrade is tested.
   "fastapi==0.165.1",
   "opentelemetry-api==1.45.3",
-  "Pillow>=10,<13",
+  "Pillow>=13.0.0,<14",
   "httpx>=0.27,<1.0",
   "uvicorn[standard]>=0.34,<1.0",
   "psutil>=5.9,<8",
