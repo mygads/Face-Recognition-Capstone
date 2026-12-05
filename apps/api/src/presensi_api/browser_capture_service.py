@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
 from uuid import UUID
@@ -114,6 +114,14 @@ def load_gallery(
     if gallery_revision(db, session_id, version) != revision:
         raise ApiProblem(409, "gallery_changed", "Galeri berubah. Ulangi pemindaian.")
     rows = db.scalars(_template_query(session_id, version)).all()
+    templates = decrypt_template_rows(rows)
+    # Recheck after loading in case a concurrent enrollment changed the revision.
+    if gallery_revision(db, session_id, version) != revision:
+        raise ApiProblem(409, "gallery_changed", "Galeri berubah. Ulangi pemindaian.")
+    return templates
+
+
+def decrypt_template_rows(rows: Sequence[FaceTemplate]) -> list[dict[str, Any]]:
     keyring = require_face_template_keyring()
     templates: list[dict[str, Any]] = []
     try:
@@ -142,9 +150,6 @@ def load_gallery(
             "face_template_unavailable",
             "Template tidak dapat diproses dengan aman.",
         ) from exc
-    # Recheck after loading in case a concurrent enrollment changed the revision.
-    if gallery_revision(db, session_id, version) != revision:
-        raise ApiProblem(409, "gallery_changed", "Galeri berubah. Ulangi pemindaian.")
     return templates
 
 

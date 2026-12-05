@@ -12,6 +12,8 @@ import {
   openCaptureLease,
   renewCaptureLease,
   sendCaptureAttempt,
+  verifyPreviewIdentity,
+  type IdentityPreviewReceipt,
   type CaptureLease,
   type CaptureReceipt,
 } from '../api/browserCapture'
@@ -47,6 +49,24 @@ let capabilityGeneration = 0
 let automaticGeneration = 0
 let returning = false
 const capabilityLoading = ref(false)
+const canPreviewIdentity = computed(() =>
+  Boolean(
+    props.previewOnly &&
+    auth.account &&
+    auth.hasActiveSession() &&
+    (auth.account.roles.includes('ADMIN') ||
+      auth.account.permissions.includes('enrollment_manage')),
+  ),
+)
+const identityPreviewReady = ref(false)
+const previewAgreed = ref(false)
+const previewReceipt = shallowRef<IdentityPreviewReceipt | null>(null)
+const previewMessage = ref('')
+let previewController: AbortController | null = null
+let previewEpoch = 0
+let previewArmed = true
+let previewStable = 0
+let previewAbsent = 0
 const video = ref<HTMLVideoElement | null>(null)
 const station = ref<HTMLElement | null>(null)
 const stream = shallowRef<MediaStream | null>(null)
@@ -122,7 +142,86 @@ function message(err: unknown) {
   return err instanceof Error ? err.message : 'Terjadi kendala pada kamera.'
 }
 
+function clearIdentityPreview(rearm = true) {
+  previewEpoch++
+  previewController?.abort()
+  if (previewController) scanning.value = false
+  previewController = null
+  previewReceipt.value = null
+  previewMessage.value = ''
+  previewStable = 0
+  previewAbsent = 0
+  previewArmed = rearm
+}
+
+async function scanIdentityPreview() {
+  if (
+    !canPreviewIdentity.value ||
+    !identityPreviewReady.value ||
+    !previewAgreed.value ||
+    !enabled.value ||
+    !previewArmed ||
+    scanning.value ||
+    !video.value ||
+    document.hidden ||
+    landmarks.state.value !== 'ready' ||
+    faceCount.value !== 1
+  )
+    return
+  const epoch = ++previewEpoch
+  const controller = new AbortController()
+  previewController = controller
+  const signal = controller.signal
+  const eligible = () =>
+    epoch === previewEpoch &&
+    enabled.value &&
+    canPreviewIdentity.value &&
+    identityPreviewReady.value &&
+    previewAgreed.value &&
+    !document.hidden &&
+    landmarks.state.value === 'ready' &&
+    faceCount.value === 1
+  scanning.value = true
+  previewArmed = false
+  previewReceipt.value = null
+  previewMessage.value = 'Memeriksa identitas...'
+  try {
+    const bytes = await captureFrameBurst(video.value, 5, signal, eligible)
+    ensureCaptureEligible(signal, eligible)
+    const result = await verifyPreviewIdentity(bytes, signal)
+    if (!eligible() || signal.aborted) return
+    previewReceipt.value = result
+    previewMessage.value =
+      result.outcome === 'verified'
+        ? ''
+        : result.outcome === 'busy'
+          ? 'AI sedang sibuk. Coba lagi.'
+          : 'Identitas belum terverifikasi.'
+  } catch (err) {
+    if (epoch === previewEpoch && !signal.aborted)
+      previewMessage.value =
+        err instanceof ApiError ? err.message : 'Pemeriksaan identitas gagal. Coba lagi.'
+  } finally {
+    if (epoch === previewEpoch) {
+      scanning.value = false
+      previewController = null
+    }
+  }
+}
+function retryIdentityPreview() {
+  previewArmed = true
+  void scanIdentityPreview()
+}
+watch(previewAgreed, () => clearIdentityPreview())
+watch(canPreviewIdentity, (allowed) => {
+  if (!allowed) {
+    previewAgreed.value = false
+    clearIdentityPreview()
+  }
+})
+
 async function stop(text = 'Kamera dihentikan.') {
+  clearIdentityPreview()
   generation++
   controller.abort()
   controller = new AbortController()
@@ -398,6 +497,20 @@ async function scan() {
 }
 
 watch(landmarks.faces, () => {
+  if (props.previewOnly && enabled.value) {
+    if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
+      if (previewController || previewReceipt.value) clearIdentityPreview(false)
+      previewStable = 0
+      if (faceCount.value === 0) {
+        previewAbsent++
+        if (previewAbsent >= 2) previewArmed = true
+      } else previewAbsent = 0
+    } else {
+      previewAbsent = 0
+      if (++previewStable >= 2) void scanIdentityPreview()
+    }
+    return
+  }
   if (scanning.value && faceCount.value !== 1) retryInterrupted = true
   if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
     return
@@ -446,6 +559,10 @@ watch(
       if (agreed.value) agreed.value = false
       else void restartAutomaticCamera()
       void refreshCapabilities()
+    } else if (props.previewOnly) {
+      previewAgreed.value = false
+      clearIdentityPreview()
+      void refreshCapabilities()
     } else if (!automaticCamera.value) void stop('Akun berubah. Aktifkan kembali secara manual.')
   },
 )
@@ -458,6 +575,7 @@ function visibilityChanged() {
     return
   }
   if (automaticCamera.value) returning = true
+  if (props.previewOnly) previewAgreed.value = false
   // Idle tab changes must not replace the initial guidance. While the
   // permission request is pending there are no owned tracks or leases;
   // the resolution handler discards any stream returned while hidden.
@@ -501,17 +619,22 @@ async function fullscreen() {
 async function refreshCapabilities() {
   const active = ++capabilityGeneration
   available.value = false
+  identityPreviewReady.value = false
   capabilityLoading.value = false
-  if (diagnosticOnly.value || (props.kioskMode && !canOperate.value)) return
+  if ((diagnosticOnly.value && !canPreviewIdentity.value) || (props.kioskMode && !canOperate.value))
+    return
   capabilityLoading.value = true
   try {
     const capabilities = await getCaptureCapabilities()
-    if (!mounted || active !== capabilityGeneration || diagnosticOnly.value) return
-    available.value = capabilities.enabled
-    if (!available.value && !props.kioskMode)
+    if (!mounted || active !== capabilityGeneration) return
+    identityPreviewReady.value =
+      canPreviewIdentity.value && capabilities.identity_preview_enabled === true
+    available.value = !diagnosticOnly.value && capabilities.enabled
+    if (!available.value && !props.kioskMode && !diagnosticOnly.value)
       notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
   } catch (err) {
-    if (mounted && active === capabilityGeneration && !props.kioskMode) error.value = message(err)
+    if (mounted && active === capabilityGeneration && !props.kioskMode && !diagnosticOnly.value)
+      error.value = message(err)
   } finally {
     if (active === capabilityGeneration) capabilityLoading.value = false
   }
@@ -576,6 +699,10 @@ onBeforeUnmount(() => {
       <RouterLink v-else :to="{ name: 'sessions' }">Kembali ke sesi</RouterLink>
     </header>
     <div class="capture-controls">
+      <label v-if="canPreviewIdentity && identityPreviewReady">
+        <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-consent" />
+        Pemeriksaan identitas diawasi dan telah disetujui.
+      </label>
       <label v-if="!diagnosticOnly && (!kioskMode || (sessionId && canOperate && available))"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
         penggunaan biometrik telah disetujui.</label
@@ -699,6 +826,35 @@ onBeforeUnmount(() => {
                 : 'Panduan wajah sedang disiapkan atau belum tersedia.'
             }}
           </p>
+          <div
+            v-if="canPreviewIdentity"
+            class="capture-identity-preview"
+            data-testid="identity-preview-result"
+          >
+            <template v-if="previewReceipt?.outcome === 'verified'">
+              <h2>Identitas terverifikasi</h2>
+              <p class="student-name">{{ previewReceipt.student_name }}</p>
+              <p>{{ previewReceipt.student_number }}</p>
+              <p>{{ previewReceipt.class_names?.join(', ') }}</p>
+              <small>Hasil pemeriksaan terakhir. Tidak mencatat presensi.</small>
+            </template>
+            <p v-else-if="!identityPreviewReady && !capabilityLoading">
+              Pengenalan identitas belum siap.
+            </p>
+            <p v-else-if="identityPreviewReady && !previewAgreed">
+              Konfirmasi pengawasan untuk mengenali identitas.
+            </p>
+            <template v-else-if="previewMessage">
+              <p>{{ previewMessage }}</p>
+              <button
+                v-if="!scanning && faceCount === 1 && previewAgreed"
+                type="button"
+                @click="retryIdentityPreview"
+              >
+                Coba lagi
+              </button>
+            </template>
+          </div>
           <p
             data-testid="browser-landmark-status"
             :data-frame-ready="landmarks.frameSize.value.width > 0"
@@ -989,5 +1145,14 @@ video {
   .capture-buttons select {
     flex: 1;
   }
+}
+.capture-identity-preview {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid #cbd5e1;
+}
+.capture-identity-preview > * {
+  margin: 0;
 }
 </style>

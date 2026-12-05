@@ -1,11 +1,6 @@
 import { randomInt } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
 
-test.beforeEach(async ({ page }) => {
-  await page.route('**/api/v1/public/display-profile', (route) =>
-    route.fulfill({ json: { deployment_profile: 'AI_EDGE' } }),
-  )
-})
 import { stubNoActiveBrowserSession } from './session-fixture'
 
 // Credential-like values should not be persisted in browser artifacts.
@@ -21,6 +16,9 @@ const emptyPage = { items: [], pagination: { total: 0, limit: 100, offset: 0 } }
 
 async function openRegistry(page: Page, setup: () => Promise<void>): Promise<void> {
   await page.route('**/api/v1/**', (route) => route.fulfill({ json: emptyPage }))
+  await page.route('**/api/v1/public/display-profile', (route) =>
+    route.fulfill({ json: { deployment_profile: 'AI_EDGE' } }),
+  )
   await stubNoActiveBrowserSession(page)
   await page.route('**/api/v1/auth/login', (route) =>
     route.fulfill({

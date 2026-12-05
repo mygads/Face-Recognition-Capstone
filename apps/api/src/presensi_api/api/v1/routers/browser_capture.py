@@ -28,16 +28,22 @@ from presensi_api.api.v1.schemas.browser_capture import (
     BrowserCaptureLeaseRequest,
     BrowserCaptureLeaseResponse,
     BrowserCaptureReceipt,
+    BrowserIdentityPreviewResponse,
 )
 from presensi_api.attendance_decision import decide_recognition_event
 from presensi_api.browser_capture_service import (
     MODEL_NAME,
     approved,
+    decrypt_template_rows,
     gallery_revision,
     load_gallery,
     model_version,
     request_inference,
     shared_secret,
+)
+from presensi_api.browser_identity_preview import (
+    preview_class_names,
+    scoped_preview_gallery,
 )
 from presensi_api.db.models import (
     AttendanceRecord,
@@ -50,6 +56,7 @@ from presensi_api.db.models import (
     PracticumSchedule,
     RecognitionEvent,
     SessionStudent,
+    Student,
     User,
 )
 from presensi_api.db.session import get_db_session
@@ -246,6 +253,9 @@ def capabilities(
         enabled=profile == "AI_WEB_CENTRAL"
         and approved()
         and Permission.SESSION_OPERATE in principal.permissions,
+        identity_preview_enabled=profile == "AI_WEB_CENTRAL"
+        and approved()
+        and Permission.ENROLLMENT_MANAGE in principal.permissions,
     )
 
 
@@ -573,3 +583,107 @@ def submit_attempt(
         return _process_attempt(db, principal, lease_id, attempt_id, frames)
     finally:
         _ADMISSION.release()
+
+
+@router.post(
+    "/identity-preview",
+    response_model=BrowserIdentityPreviewResponse,
+    responses=OPENAPI_ERROR_RESPONSES,
+)
+def identity_preview(
+    request: Request,
+    response: Response,
+    principal: Annotated[
+        AuthenticatedUser, Depends(require_permissions(Permission.ENROLLMENT_MANAGE))
+    ],
+    db: Db,
+    body: Annotated[bytes, Body(media_type="application/octet-stream")],
+    supervised: bool = False,
+) -> BrowserIdentityPreviewResponse:
+    # Same approval and liveness gate as attendance. A display PIN is not authorization.
+    _require_approved()
+    response.headers["Cache-Control"] = "no-store"
+    if not supervised:
+        raise ApiProblem(422, "supervision_required", "Konfirmasi pengawasan petugas.")
+    if (
+        request.headers.get("content-type", "").split(";", 1)[0]
+        != "application/octet-stream"
+    ):
+        raise ApiProblem(415, "binary_burst_required", "Kirim burst JPEG biner.")
+    if not request.app.state.request_rate_limiter.allow(
+        f"identity-preview:{principal.id}", limit=12
+    ):
+        raise ApiProblem(
+            429, "preview_rate_limit", "Terlalu sering memeriksa identitas."
+        )
+    if not _ADMISSION.acquire(blocking=False):
+        return BrowserIdentityPreviewResponse(outcome="busy")
+    try:
+        try:
+            frames = unpack_frames(body)
+        except ValueError as exc:
+            raise ApiProblem(422, "invalid_burst", "Burst gambar tidak valid.") from exc
+        version = model_version()
+        actor = db.get(User, principal.id)
+        if actor is None or not actor.is_active or actor.must_change_password:
+            raise ApiProblem(403, "operator_inactive", "Operator tidak aktif.")
+        token_version = actor.auth_token_version
+        revision = scoped_preview_gallery(db, principal, version).revision
+        preview_id = uuid5(NAMESPACE_URL, f"presensi-identity-preview:{principal.id}")
+        db.rollback()
+
+        def templates_loader() -> list[dict[str, Any]]:
+            try:
+                gallery = scoped_preview_gallery(db, principal, version)
+                if gallery.revision != revision:
+                    raise ApiProblem(
+                        409, "gallery_changed", "Galeri berubah. Coba lagi."
+                    )
+                return decrypt_template_rows(gallery.templates)
+            finally:
+                db.rollback()
+
+        result = request_inference(
+            station_id=preview_id,
+            session_id=preview_id,
+            attempt_id=uuid4(),
+            revision=revision,
+            version=version,
+            frames=frames,
+            templates_loader=templates_loader,
+        )
+        db.expire_all()
+        actor = db.get(User, principal.id)
+        if (
+            actor is None
+            or not actor.is_active
+            or actor.must_change_password
+            or actor.auth_token_version != token_version
+        ):
+            raise ApiProblem(403, "operator_inactive", "Izin operator telah berubah.")
+        current = principal_for_user(db, actor)
+        if Permission.ENROLLMENT_MANAGE not in current.permissions:
+            raise ApiProblem(403, "operator_inactive", "Izin operator telah berubah.")
+        _require_approved()
+        gallery = scoped_preview_gallery(db, current, version)
+        if gallery.revision != revision:
+            raise ApiProblem(409, "gallery_changed", "Galeri berubah. Coba lagi.")
+        if not result.accepted or result.student_id is None:
+            return BrowserIdentityPreviewResponse(outcome="retry")
+        if not any(row.student_id == result.student_id for row in gallery.templates):
+            raise ApiProblem(409, "preview_scope_changed", "Identitas di luar cakupan.")
+        student = db.get(Student, result.student_id)
+        names = preview_class_names(db, gallery, result.student_id)
+        if student is None or not student.is_active or not names:
+            raise ApiProblem(409, "preview_scope_changed", "Identitas di luar cakupan.")
+        return BrowserIdentityPreviewResponse(
+            outcome="verified",
+            student_name=student.full_name,
+            student_number=student.student_number,
+            class_names=names,
+        )
+    finally:
+        try:
+            db.rollback()
+        finally:
+            _ADMISSION.release()

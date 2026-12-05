@@ -144,8 +144,13 @@ class RequestBodySizeLimitMiddleware:
         max_bytes = (
             min(self.max_bytes, MAX_BURST_BYTES)
             if scope.get("method") == "POST"
-            and path.startswith("/api/v1/browser-capture/leases/")
-            and "/attempts/" in path
+            and (
+                path == "/api/v1/browser-capture/identity-preview"
+                or (
+                    path.startswith("/api/v1/browser-capture/leases/")
+                    and "/attempts/" in path
+                )
+            )
             else self.max_bytes
         )
         content_length = next(

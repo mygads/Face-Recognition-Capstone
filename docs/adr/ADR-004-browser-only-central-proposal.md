@@ -419,3 +419,25 @@ before the browser requests a capture lease. Public diagnostics never submit
 frames. Identity receipts are rendered only from the confirmed server result.
 Operational biometric approval and scoped, non-recording identity preview
 remain separate acceptance gates.
+
+
+## Global configuration and identity-only preview
+
+Web Central shares the central recognition configuration revision and the
+AI worker pool; device registration is not required. The admin/laborant
+navigation hides native device management, and Web Central kiosk management
+reads only laboratory PINs. The identity-preview route is separate from
+attendance capture: only authenticated enrollment operators can submit a
+supervised burst after global biometric approval. The gallery contains
+active, model-compatible templates from active classes in the operator's
+authorized scope; access, membership, revision and account validity are
+rechecked before identity is disclosed. No attendance event, device, lease,
+or image is written. The browser displays only confirmed results and clears
+them on consent withdrawal, loss of authorization, absence or navigation.
+Public unauthenticated preview remains local-only. The production approval
+flag, calibration thresholds, and required liveness model are not bypassed.
+
+A frontend-only promotion may retain a previously approved Core image.
+The optional identity_preview_enabled capability fails closed when absent.
+Always distinguish the served frontend artifact from the deployed Core/AI
+image versions; do not claim live recognition from mocked receipt tests.

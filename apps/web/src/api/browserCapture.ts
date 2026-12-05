@@ -42,3 +42,13 @@ export const getCaptureReceipt = (leaseId: string, attemptId: string, signal?: A
     undefined,
     signal,
   )
+
+export type IdentityPreviewReceipt = components['schemas']['BrowserIdentityPreviewResponse']
+
+export const verifyPreviewIdentity = (bytes: ArrayBuffer, signal?: AbortSignal) =>
+  browserCaptureRequest<IdentityPreviewReceipt>(
+    'identity-preview?supervised=true',
+    'POST',
+    bytes,
+    signal,
+  )

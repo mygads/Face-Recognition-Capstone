@@ -30,6 +30,7 @@ from presensi_api.db.models import (
     AttendanceRecord,
     AttendanceSession,
     BrowserCaptureLease,
+    ClassStudent,
     Device,
     FaceTemplate,
     PracticumSchedule,
@@ -305,3 +306,131 @@ def test_second_tab_and_malformed_burst(
     assert client.delete(f"{ROOT}/leases/{second}").status_code == 204
     with factory() as db:
         assert db.query(AttendanceRecord).count() == 0
+
+
+def test_identity_preview_requires_enrollment_scope(
+    web_db: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _, _ = web_db
+
+    def unexpected(**kwargs: Any) -> InternalDecision:
+        raise AssertionError("Unauthorized identity preview must not invoke AI")
+
+    monkeypatch.setattr(browser_capture, "request_inference", unexpected)
+    assert (
+        client.post(
+            ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+        ).status_code
+        == 403
+    )
+
+
+@pytest.fixture
+def preview_admin(
+    web_db: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+) -> tuple[TestClient, sessionmaker[Session], AuthenticatedUser]:
+    client, factory, principal = web_db
+    with factory.begin() as db:
+        role = db.scalar(select(Role).where(Role.code == "ADMIN"))
+        if role is None:
+            role = Role(code="ADMIN", name="Admin")
+            db.add(role)
+            db.flush()
+        db.merge(UserRole(user_id=principal.id, role_id=role.id))
+        session = db.get(AttendanceSession, SESSION_ID)
+        assert session is not None
+        schedule = db.get(PracticumSchedule, session.practicum_schedule_id)
+        assert schedule is not None
+        for member in db.scalars(
+            select(SessionStudent).where(SessionStudent.session_id == SESSION_ID)
+        ).all():
+            db.merge(
+                ClassStudent(class_id=schedule.class_id, student_id=member.student_id)
+            )
+    admin = AuthenticatedUser(
+        id=principal.id,
+        email=principal.email,
+        full_name=principal.full_name,
+        roles=frozenset({RoleCode.ADMIN}),
+    )
+    app.dependency_overrides[get_current_user] = lambda: admin
+    return client, factory, admin
+
+
+def test_identity_preview_is_read_only_and_approved(
+    preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, factory, _ = preview_admin
+    calls: list[UUID] = []
+
+    def infer(**kwargs: Any) -> InternalDecision:
+        calls.append(kwargs["attempt_id"])
+        assert len(kwargs["templates_loader"]()) == 2
+        return _fake(**kwargs)
+
+    monkeypatch.setattr(browser_capture, "request_inference", infer)
+    with factory() as db:
+        before = [
+            db.query(table).count()
+            for table in (
+                AttendanceRecord,
+                RecognitionEvent,
+                BrowserCaptureLease,
+                Device,
+            )
+        ]
+    assert (
+        client.post(
+            ROOT + "/identity-preview", content=BODY, headers=BINARY
+        ).status_code
+        == 422
+    )
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_APPROVED", "false")
+    assert (
+        client.post(
+            ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+        ).status_code
+        == 409
+    )
+    assert not calls
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_APPROVED", "true")
+    response = client.post(
+        ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["outcome"] == "verified"
+    assert result["student_number"] == "STUDENT-RUNTIME"
+    assert result["class_names"]
+    assert "no-store" in response.headers["cache-control"]
+    assert len(calls) == 1
+    with factory() as db:
+        assert before == [
+            db.query(table).count()
+            for table in (
+                AttendanceRecord,
+                RecognitionEvent,
+                BrowserCaptureLease,
+                Device,
+            )
+        ]
+
+
+def test_identity_preview_does_not_disclose_out_of_scope_response(
+    preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _, _ = preview_admin
+
+    def infer(**kwargs: Any) -> InternalDecision:
+        result = _fake(**kwargs)
+        return result.model_copy(update={"student_id": uuid4()})
+
+    monkeypatch.setattr(browser_capture, "request_inference", infer)
+    response = client.post(
+        ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "preview_scope_changed"

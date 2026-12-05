@@ -1,7 +1,13 @@
 import { expect, test, type Page } from '@playwright/test'
 import { readdirSync } from 'node:fs'
 
-async function prepare(page: Page, denied = false, profile?: string, origin = '') {
+async function prepare(
+  page: Page,
+  denied = false,
+  profile?: string,
+  origin = '',
+  identityPreview = false,
+) {
   const captureRequests: string[] = []
   await page.route('**/api/v1/**', (route) => {
     if (route.request().url().includes('/browser-capture/'))
@@ -10,7 +16,13 @@ async function prepare(page: Page, denied = false, profile?: string, origin = ''
   })
   if (profile) {
     await page.route('**/api/v1/browser-capture/capabilities', (route) =>
-      route.fulfill({ json: { deployment_profile: profile, enabled: false } }),
+      route.fulfill({
+        json: {
+          deployment_profile: profile,
+          enabled: false,
+          identity_preview_enabled: identityPreview,
+        },
+      }),
     )
   }
   await page.route('**/api/v1/auth/refresh', (route) =>
@@ -422,4 +434,49 @@ test('device enumeration failure does not stop a functioning preview', async ({ 
   await page.getByRole('button', { name: 'Hentikan' }).click()
   await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
   expect(requests).toEqual([])
+})
+
+test('authorized identity preview requests verification only with consent and never opens attendance leases', async ({
+  page,
+}) => {
+  test.skip(process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1', 'requires production worker asset')
+  await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `self.addEventListener('message', ({data}) => {
+      if(data.type === 'initialize') self.postMessage({type:'ready',delegate:'CPU'});
+      if(data.type === 'frame') {
+        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        data.bitmap.close();
+      }
+    });`,
+    }),
+  )
+  let attempts = 0
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL', '', true)
+  await page.route('**/api/v1/browser-capture/identity-preview?supervised=true', async (route) => {
+    attempts++
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataBuffer()?.readUInt32BE(0)).toBe(5)
+    await route.fulfill({
+      json: {
+        outcome: 'verified',
+        student_name: 'Siswa Sintetis',
+        student_number: 'S-001',
+        class_names: ['Kelas Sintetis'],
+      },
+    })
+  })
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByText('Wajah terdeteksi.', { exact: true })).toBeVisible()
+  expect(attempts).toBe(0)
+  await page.getByTestId('identity-preview-consent').check()
+  await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
+  await expect(page.getByText('S-001', { exact: true })).toBeVisible()
+  await expect(page.getByText('Kelas Sintetis', { exact: true })).toBeVisible()
+  expect(attempts).toBe(1)
+  await page.getByTestId('identity-preview-consent').uncheck()
+  await expect(page.getByText('Siswa Sintetis', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  expect(requests.filter((url) => url.includes('/leases'))).toEqual([])
 })
