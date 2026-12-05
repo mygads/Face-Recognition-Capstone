@@ -1,0 +1,12 @@
+[Unit]
+Description=Presensi pilot private operational telemetry
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 %h/presensi-web-central/ops/monitor-web-central.py
+TimeoutStartSec=150
+Nice=10
+NoNewPrivileges=true
+StandardOutput=journal
+StandardError=journal

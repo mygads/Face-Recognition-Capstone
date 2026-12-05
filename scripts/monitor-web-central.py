@@ -134,8 +134,14 @@ def snapshot(project: str) -> dict[str, Any]:
                 "restarts": int(restarts),
             }
         )
+    approval = docker(
+        "exec", f"{project}-api-1", "printenv", "PRESENSI_WEB_CAPTURE_APPROVED"
+    ).strip()
+    if approval not in {"true", "false"}:
+        raise ValueError("Unknown capture approval state")
     return {
         "sampled_at": datetime.now(UTC).isoformat(),
+        "capture_approved": approval == "true",
         "containers": containers,
         "inference": summarize_metrics(
             json.loads(
@@ -145,24 +151,37 @@ def snapshot(project: str) -> dict[str, Any]:
     }
 
 
+def assess(report: dict[str, Any]) -> list[dict[str, str]]:
+    """Operational warning thresholds, not a measured capacity SLA."""
+    alerts: list[dict[str, str]] = []
+    for item in report["containers"]:
+        service = item["service"]
+        if item["health"] != "healthy" or item["oom_killed"]:
+            alerts.append({"service": service, "code": "container_unhealthy"})
+        memory = float(item["memory_percent"].removesuffix("%"))
+        if not 0 <= memory <= 100:
+            raise ValueError("Invalid memory percentage")
+        if memory >= 85:
+            alerts.append({"service": service, "code": "memory_high"})
+    inference = report["inference"]
+    if report["capture_approved"] and inference["status"] != "ready":
+        alerts.append({"service": "ai-service", "code": "inference_unavailable"})
+    return alerts
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", default="presensi-web-central")
     args = parser.parse_args()
     try:
         report = snapshot(args.project)
+        alerts = assess(report)
+        report["alerts"] = alerts
         print(json.dumps(report, indent=2, allow_nan=False))
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         print('{"status":"snapshot_failed"}')
         return 2
-    return (
-        0
-        if all(
-            item["health"] == "healthy" and not item["oom_killed"]
-            for item in report["containers"]
-        )
-        else 1
-    )
+    return int(bool(alerts))
 
 
 if __name__ == "__main__":

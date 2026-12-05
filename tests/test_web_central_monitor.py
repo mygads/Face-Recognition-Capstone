@@ -63,3 +63,46 @@ def test_monitor_no_samples_does_not_report_rate() -> None:
     assert result["busy_pct"] is None
     assert result["error_pct"] is None
     assert result["admission"] is None
+
+
+def test_guarded_pilot_does_not_invent_an_inference_failure() -> None:
+    module = runpy.run_path(str(ROOT / "scripts" / "monitor-web-central.py"))
+    assess = module["assess"]
+    report = {
+        "capture_approved": False,
+        "containers": [
+            {
+                "service": "api",
+                "health": "healthy",
+                "oom_killed": False,
+                "memory_percent": "10.00%",
+            }
+        ],
+        "inference": {"status": "unavailable", "http_status": 503},
+    }
+    assert assess(report) == []
+    report["capture_approved"] = True
+    assert assess(report) == [
+        {"service": "ai-service", "code": "inference_unavailable"}
+    ]
+
+
+def test_monitor_alerts_for_oom_and_memory_pressure() -> None:
+    module = runpy.run_path(str(ROOT / "scripts" / "monitor-web-central.py"))
+    assert module["assess"](
+        {
+            "capture_approved": False,
+            "containers": [
+                {
+                    "service": "db",
+                    "health": "healthy",
+                    "oom_killed": True,
+                    "memory_percent": "85.01%",
+                }
+            ],
+            "inference": {"status": "unavailable"},
+        }
+    ) == [
+        {"service": "db", "code": "container_unhealthy"},
+        {"service": "db", "code": "memory_high"},
+    ]
