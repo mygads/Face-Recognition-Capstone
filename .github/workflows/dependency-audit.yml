@@ -1,0 +1,61 @@
+name: Dependency advisory audit
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - project: apps/api
+            extras: ''
+          - project: apps/ai-service
+            extras: '--extra inference'
+          - project: apps/edge-agent
+            extras: '--extra camera --extra antispoof'
+          - project: apps/edge-agent
+            extras: '--extra camera-preview --extra antispoof'
+          - project: libs/recognition-core
+            extras: '--extra opencv'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - name: Install audit tooling
+        run: python -m pip install uv==0.11.2 pip-audit
+      - name: Audit resolved production packages
+        shell: bash
+        env:
+          PROJECT: ${{ matrix.project }}
+          EXTRAS: ${{ matrix.extras }}
+        run: |
+          set -euo pipefail
+          uv lock --project "$PROJECT" --check
+          uv export --project "$PROJECT" --locked --no-dev --no-emit-project --no-hashes $EXTRAS --output-file "$RUNNER_TEMP/dependencies.txt"
+          python -m pip_audit --no-deps --disable-pip -r "$RUNNER_TEMP/dependencies.txt"
+
+  npm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - name: Audit runtime dependencies
+        working-directory: apps/web
+        run: npm audit --omit=dev --audit-level=moderate
+      - name: Audit all dependencies
+        if: always()
+        working-directory: apps/web
+        run: npm audit --audit-level=high
