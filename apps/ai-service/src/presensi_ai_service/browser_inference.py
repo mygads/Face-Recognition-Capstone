@@ -66,6 +66,13 @@ class BrowserStageMetrics:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts = {"processed": 0, "busy": 0, "error": 0}
+        self._rejection_counts = {
+            "capture_quality": 0,
+            "liveness": 0,
+            "matching": 0,
+            "consensus": 0,
+            "other": 0,
+        }
         self._samples: dict[str, deque[float]] = {
             stage: deque(maxlen=256)
             for stage in (
@@ -84,12 +91,50 @@ class BrowserStageMetrics:
             for stage, duration in timings.items():
                 self._samples[stage].append(max(0.0, duration * 1000))
 
+    def record_rejection(self, reason: str | None) -> None:
+        # Keep only bounded stage-level counts. Never expose identities, scores,
+        # image data, candidate information, or per-attempt metadata.
+        if reason in {
+            "no_face",
+            "multiple_faces",
+            "quality_rejected",
+            "face_crop_empty",
+            "quality_unavailable",
+            "face_too_small",
+            "frame_blurry",
+            "lighting_out_of_range",
+        }:
+            category = "capture_quality"
+        elif reason == "awaiting_consensus":
+            category = "consensus"
+        elif reason in {
+            "spoof",
+            "liveness_rejected",
+            "liveness_inconclusive",
+            "liveness_below_threshold",
+            "liveness_score_missing",
+        }:
+            category = "liveness"
+        elif reason in {
+            "top1_below_threshold",
+            "top1_top2_margin_too_small",
+            "single_identity_gallery",
+            "no_candidate",
+        }:
+            category = "matching"
+        else:
+            category = "other"
+        with self._lock:
+            self._rejection_counts[category] += 1
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             counts = dict(self._counts)
+            rejection_counts = dict(self._rejection_counts)
             samples = {key: sorted(values) for key, values in self._samples.items()}
         return {
             "counts": counts,
+            "rejection_counts": rejection_counts,
             "window": 256,
             "stages": {
                 key: {
@@ -305,6 +350,8 @@ class BrowserPool:
                 and self.settings.liveness_enabled
             )
             outcome = "processed"
+            if not accepted:
+                self.metrics.record_rejection(result.reason_code)
             return {
                 "attempt_id": str(data.attempt_id),
                 "revision": data.revision,

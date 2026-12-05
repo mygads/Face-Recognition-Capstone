@@ -73,6 +73,8 @@ const agreed = ref(false)
 const diagnosticMode = ref(false)
 const diagnosticOnly = computed(() => props.previewOnly || route.name === 'browser-camera-test')
 const needsManualRetry = ref(false)
+const waitingForNextParticipant = ref(false)
+const unresolvedReceipt = ref(false)
 let retryInterrupted = false
 const starting = ref(false)
 // A native permission dialog can briefly hide the document on mobile.
@@ -138,11 +140,13 @@ const help = computed(() =>
           ? 'Panduan wajah belum tersedia. Pindai secara manual.'
           : faceCount.value > 1
             ? 'Pastikan hanya satu peserta berada di depan kamera.'
-            : !armed.value
+            : waitingForNextParticipant.value
               ? 'Peserta berikutnya: kosongkan area kamera terlebih dahulu.'
-              : faceCount.value === 0
-                ? 'Arahkan satu wajah ke kamera.'
-                : 'Posisikan wajah di tengah dan tahan sebentar.',
+              : !armed.value
+                ? notice.value
+                : faceCount.value === 0
+                  ? 'Arahkan satu wajah ke kamera.'
+                  : 'Posisikan wajah di tengah dan tahan sebentar.',
 )
 
 function message(err: unknown) {
@@ -220,6 +224,9 @@ async function scanIdentityPreview() {
     }
   }
 }
+function toggleIdentityPreview() {
+  previewAgreed.value = !previewAgreed.value
+}
 function retryIdentityPreview() {
   previewArmed = true
   void scanIdentityPreview()
@@ -248,6 +255,8 @@ async function stop(text = 'Kamera dihentikan.') {
   enabled.value = false
   diagnosticMode.value = false
   needsManualRetry.value = false
+  waitingForNextParticipant.value = false
+  unresolvedReceipt.value = false
   scanning.value = false
   starting.value = false
   awaitingCameraPermission = false
@@ -419,6 +428,7 @@ async function scan() {
     diagnosticMode.value ||
     scanning.value ||
     !armed.value ||
+    unresolvedReceipt.value ||
     !current ||
     !video.value ||
     document.hidden
@@ -440,6 +450,7 @@ async function scan() {
     (!requiresLocalGuidance ||
       (!retryInterrupted && landmarks.state.value === 'ready' && faceCount.value === 1))
   needsManualRetry.value = false
+  waitingForNextParticipant.value = false
   armed.value = false
   error.value = ''
   receipt.value = null
@@ -485,7 +496,10 @@ async function scan() {
     )
     if (active !== generation) return
     receipt.value = result
-    needsManualRetry.value = result.outcome === 'busy'
+    waitingForNextParticipant.value =
+      result.outcome === 'recorded' || result.outcome === 'already_recorded'
+    needsManualRetry.value =
+      result.outcome === 'retry' || result.outcome === 'busy' || result.outcome === 'unavailable'
     if (result.outcome === 'session_closed') {
       await stop('Sesi sudah ditutup.')
       return
@@ -505,7 +519,11 @@ async function scan() {
     if (active === generation) {
       error.value = message(err)
       // Re-arm only if no unresolved submission could have committed attendance.
+      unresolvedReceipt.value = receiptUnresolved
       needsManualRetry.value = !receiptUnresolved
+      notice.value = receiptUnresolved
+        ? 'Hasil belum terkonfirmasi. Periksa catatan sesi sebelum memindai ulang.'
+        : 'Pemindaian gagal. Silakan coba lagi.'
       if (err instanceof ApiError && [401, 403, 409].includes(err.status))
         await stop('Izin kamera atau sesi tidak aktif.')
     }
@@ -515,6 +533,20 @@ async function scan() {
       stable.value = 0
     }
   }
+}
+
+function retryCapture() {
+  if (scanning.value || !needsManualRetry.value || unresolvedReceipt.value) return
+  if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
+  armed.value = true
+  void scan()
+}
+
+function prepareNextParticipant() {
+  if (!waitingForNextParticipant.value || unresolvedReceipt.value) return
+  waitingForNextParticipant.value = false
+  armed.value = true
+  receipt.value = null
 }
 
 watch(landmarks.faces, () => {
@@ -538,7 +570,8 @@ watch(landmarks.faces, () => {
   if (faceCount.value === 0) {
     stable.value = 0
     absent.value++
-    if (absent.value >= 2) {
+    if (absent.value >= 2 && !unresolvedReceipt.value) {
+      waitingForNextParticipant.value = false
       armed.value = true
       needsManualRetry.value = false
     }
@@ -756,10 +789,14 @@ onBeforeUnmount(() => {
       "
       class="capture-controls"
     >
-      <label v-if="canPreviewIdentity && identityPreviewReady">
-        <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-consent" />
-        Pemeriksaan identitas diawasi dan telah disetujui.
-      </label>
+      <div v-if="canPreviewIdentity && identityPreviewReady">
+        <button type="button" data-testid="identity-preview-toggle" @click="toggleIdentityPreview">
+          {{ previewAgreed ? 'Hentikan preview identitas' : 'Mulai preview identitas' }}
+        </button>
+        <p v-if="!previewAgreed">
+          Mulai hanya jika peserta telah menyetujui pemeriksaan dan petugas mengawasi.
+        </p>
+      </div>
       <label v-if="!diagnosticOnly && !kioskMode"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
         penggunaan biometrik telah disetujui.</label
@@ -923,7 +960,7 @@ onBeforeUnmount(() => {
               Pengenalan identitas belum diaktifkan. Kamera tetap dapat diuji.
             </p>
             <p v-else-if="identityPreviewReady && !previewAgreed">
-              Konfirmasi pengawasan untuk mengenali identitas.
+              Tekan Mulai preview identitas untuk pemeriksaan yang disetujui peserta.
             </p>
             <template v-else-if="previewMessage">
               <p>{{ previewMessage }}</p>
@@ -984,7 +1021,7 @@ onBeforeUnmount(() => {
           </p>
         </template>
         <button
-          v-if="enabled && !diagnosticMode"
+          v-if="enabled && !diagnosticMode && !needsManualRetry && !unresolvedReceipt"
           type="button"
           :disabled="scanning || !armed || (landmarks.state.value === 'ready' && faceCount !== 1)"
           @click="scan"
@@ -992,15 +1029,25 @@ onBeforeUnmount(() => {
           Pindai peserta
         </button>
         <button
+          v-if="enabled && !diagnosticMode && !scanning && needsManualRetry && !unresolvedReceipt"
+          type="button"
+          :disabled="landmarks.state.value === 'ready' && faceCount !== 1"
+          @click="retryCapture"
+        >
+          Coba lagi
+        </button>
+        <button
           v-if="
             enabled &&
             !diagnosticMode &&
             !scanning &&
             !armed &&
-            (landmarks.state.value !== 'ready' || needsManualRetry)
+            waitingForNextParticipant &&
+            !unresolvedReceipt &&
+            landmarks.state.value !== 'ready'
           "
           type="button"
-          @click="armed = true"
+          @click="prepareNextParticipant"
         >
           Siapkan peserta berikutnya
         </button>

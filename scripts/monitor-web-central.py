@@ -72,9 +72,21 @@ def summarize_metrics(report: dict[str, Any]) -> dict[str, Any]:
                 "p95_ms": float(stage["p95_ms"]),
             }
     admission = metrics.get("admission")
+    rejection_counts = metrics.get("rejection_counts")
+    rejection_summary = (
+        {
+            key: int(rejection_counts[key])
+            for key in ("capture_quality", "liveness", "matching", "consensus", "other")
+        }
+        if isinstance(rejection_counts, dict)
+        else None
+    )
+    if rejection_summary and any(value < 0 for value in rejection_summary.values()):
+        raise ValueError("Negative rejection counter")
     return {
         "status": "ready",
         "counts": counts,
+        "rejection_counts": rejection_summary,
         "busy_pct": round(100 * counts["busy"] / total, 2) if total else None,
         "error_pct": round(100 * counts["error"] / total, 2) if total else None,
         "sample_window": int(metrics["window"]),

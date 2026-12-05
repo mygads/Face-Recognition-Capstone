@@ -37,6 +37,14 @@ def test_monitor_aggregates_without_unexpected_fields() -> None:
                     "max_waiting": 6,
                     "wait_limit_ms": 250,
                 },
+                "rejection_counts": {
+                    "capture_quality": 1,
+                    "liveness": 2,
+                    "matching": 1,
+                    "consensus": 0,
+                    "other": 0,
+                    "unexpected": 9,
+                },
                 "unexpected_private_field": "not telemetry",
             },
         }
@@ -46,6 +54,13 @@ def test_monitor_aggregates_without_unexpected_fields() -> None:
     assert result["admission"]["waiting"] == 2
     assert result["stages"] == {"total": {"samples": 8, "p50_ms": 10.0, "p95_ms": 20.0}}
     assert "unexpected_private_field" not in result
+    assert result["rejection_counts"] == {
+        "capture_quality": 1,
+        "liveness": 2,
+        "matching": 1,
+        "consensus": 0,
+        "other": 0,
+    }
 
 
 def test_monitor_no_samples_does_not_report_rate() -> None:
@@ -63,6 +78,7 @@ def test_monitor_no_samples_does_not_report_rate() -> None:
     assert result["busy_pct"] is None
     assert result["error_pct"] is None
     assert result["admission"] is None
+    assert result["rejection_counts"] is None
 
 
 def test_guarded_pilot_does_not_invent_an_inference_failure() -> None:
