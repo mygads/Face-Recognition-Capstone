@@ -196,6 +196,12 @@ def test_rejected_frames_never_return_candidate(
     assert result["accepted"] is False
     assert result["student_id"] is None
     assert result["confidence"] is None
+    stats = pool.metrics.snapshot()
+    assert sum(stats["rejection_counts"].values()) == 1
+    assert (
+        stats["rejection_counts"]["capture_quality" if two_faces else "liveness"] == 1
+    )
+    assert str(FIRST) not in str(stats)
 
 
 def test_busy_worker_rejects_before_decode(tmp_path: Path) -> None:
