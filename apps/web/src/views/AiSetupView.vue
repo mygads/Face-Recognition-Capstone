@@ -68,7 +68,7 @@ const settingsTabs = computed<{ id: SettingsTab; label: string }[]>(() => {
   ]
   if (readiness.value?.deployment_profile === 'AI_WEB_CENTRAL') {
     return [
-      { id: 'enrollment', label: 'Enrollment' },
+      { id: 'enrollment', label: 'Pendaftaran wajah' },
       { id: 'central', label: 'Pengenalan global' },
     ]
   }
@@ -141,6 +141,78 @@ const edgeThresholdsConfigured = computed(
 const centralUsesFactoryDefaults = computed(() =>
   isFactoryDefaultReference(centralForm.value.calibration_reference),
 )
+const webCentral = computed(() => readiness.value?.deployment_profile === 'AI_WEB_CENTRAL')
+const webChecks = computed(() => {
+  const r = readiness.value
+  const check = (value: boolean | null | undefined) =>
+    readinessStale.value ? null : (value ?? null)
+  const model = check(r?.central_ai_liveness_model_available)
+  const configured = check(r?.central_ai_liveness_model_configured)
+  const threshold = check(r?.central_ai_liveness_threshold_configured)
+  const enabled = check(r?.central_ai_liveness_enabled)
+  const required = check(r?.central_ai_liveness_required)
+  const liveness =
+    enabled === false || required === false
+      ? false
+      : enabled === true && required === true
+        ? true
+        : null
+  return [
+    {
+      title: 'Model deteksi dan pengenalan',
+      value: check(r?.central_ai_models_ready),
+      detail: 'YuNet dan SFace: ' + (r?.central_ai_model_version ?? 'versi belum diketahui'),
+    },
+    {
+      title: 'Ambang pengenalan',
+      value: check(r?.central_ai_thresholds_configured),
+      detail: centralUsesFactoryDefaults.value
+        ? 'Preset uji, bukan hasil kalibrasi.'
+        : 'Nilai terisi tidak membuktikan akurasi; tinjau laporan kalibrasi.',
+    },
+    {
+      title: 'Model anti-spoofing',
+      value: model,
+      detail:
+        configured === true
+          ? 'Lokasi dan versi dikonfigurasi.'
+          : configured === false
+            ? 'Administrator server perlu mengatur lokasi dan versi model.'
+            : 'Status model liveness belum dilaporkan.',
+    },
+    {
+      title: 'Ambang liveness',
+      value: threshold,
+      detail: 'Perlu hasil kalibrasi wajah hidup dan serangan presentasi.',
+    },
+    {
+      title: 'Pemeriksaan liveness wajib',
+      value: liveness,
+      detail: 'Mencegah penerimaan tanpa pemeriksaan keaslian wajah.',
+    },
+    {
+      title: 'Worker pengenalan wajah',
+      value: check(r?.central_ai_recognition_ready),
+      detail: check(r?.central_ai_recognition_ready)
+        ? 'Inferensi server tersedia.'
+        : 'Periksa model, ambang, liveness dan sinkronisasi.',
+    },
+    {
+      title: 'Aktivasi presensi biometrik',
+      value: check(webCaptureEnabled.value),
+      detail: webCaptureEnabled.value
+        ? 'Sakelar capture global aktif.'
+        : 'Aktifkan setelah validasi dan persetujuan operasional.',
+    },
+  ]
+})
+const webReady = computed(
+  () =>
+    !readinessStale.value &&
+    readiness.value?.central_ai_recognition_ready === true &&
+    webCaptureEnabled.value === true,
+)
+
 const edgeUsesFactoryDefaults = computed(() =>
   isFactoryDefaultReference(edgeForm.value.calibration_reference),
 )
@@ -275,7 +347,10 @@ async function refreshReadiness(forceSettings = false): Promise<void> {
     readiness.value = nextReadiness
     readinessStale.value = false
     webCaptureEnabled.value =
-      capture?.deployment_profile === 'AI_WEB_CENTRAL' ? capture.enabled : null
+      nextReadiness.deployment_profile === 'AI_WEB_CENTRAL'
+        ? (nextReadiness.web_capture_approved ??
+          (capture?.deployment_profile === 'AI_WEB_CENTRAL' ? capture.enabled : null))
+        : null
     devices.value =
       nextDevices?.items.filter(
         (device) => device.is_active && device.deployment_profile === expectedDeviceProfile,
@@ -555,7 +630,70 @@ onBeforeUnmount(() => {
     </p>
 
     <template v-if="readiness">
-      <div v-if="readiness.deployment_profile !== 'AI_EDGE'" class="ai-setup-view__grid">
+      <section
+        v-if="webCentral"
+        class="master-data__panel ai-setup-view__readiness"
+        data-testid="web-central-readiness"
+      >
+        <div class="master-data__panel-heading">
+          <div>
+            <p class="master-data__eyebrow">AI Web Central</p>
+            <h2>Kesiapan sistem</h2>
+            <p class="ai-setup-view__readiness-subtitle">
+              Satu konfigurasi global untuk kamera HP, tablet, laptop dan PC.
+            </p>
+          </div>
+          <span class="ai-setup-view__badge" :class="webReady ? 'is-ready' : 'is-pending'">
+            {{
+              readinessStale
+                ? 'Status belum terverifikasi'
+                : webReady
+                  ? 'Inferensi dan capture aktif'
+                  : 'Perlu konfigurasi'
+            }}
+          </span>
+        </div>
+        <p v-if="!webReady" class="ai-setup-view__readiness-summary">
+          Presensi wajah otomatis belum siap. Preview kamera tetap dapat digunakan; catat kehadiran
+          secara manual sampai validasi selesai.
+        </p>
+        <div class="ai-setup-view__readiness-grid">
+          <div v-for="item in webChecks" :key="item.title" class="ai-setup-view__readiness-item">
+            <span
+              class="ai-setup-view__readiness-icon"
+              :class="item.value === true ? 'is-ready' : 'is-pending'"
+              aria-hidden="true"
+            >
+              {{ item.value === true ? '\u2713' : item.value === false ? '!' : '?' }}
+            </span>
+            <div>
+              <strong>{{ item.title }}</strong>
+              <small>{{ item.detail }}</small>
+            </div>
+            <span
+              class="ai-setup-view__badge"
+              :class="item.value === true ? 'is-ready' : 'is-pending'"
+              >{{
+                item.value === true
+                  ? 'Tersedia'
+                  : item.value === false
+                    ? 'Belum siap'
+                    : 'Belum diketahui'
+              }}</span
+            >
+          </div>
+        </div>
+        <div class="ai-setup-view__readiness-footer">
+          <span
+            >Sinkronisasi: {{ centralSyncStatusLabel(readiness.central_ai_config_sync_status) }} |
+            Revisi {{ readiness.central_ai_config_applied_revision ?? '-' }}/{{
+              readiness.central_ai_config_desired_revision ?? '-'
+            }}</span
+          >
+          <RouterLink class="st-btnlink" to="/app/camera-preview">Preview kamera</RouterLink>
+        </div>
+      </section>
+      <div v-else-if="readiness.deployment_profile !== 'AI_EDGE'" class="ai-setup-view__grid">
         <article class="ai-setup-view__card">
           <p class="master-data__eyebrow">
             {{
@@ -1075,7 +1213,8 @@ onBeforeUnmount(() => {
           <p class="ai-setup-view__note">
             Nilai ini memeriksa ukuran wajah, ketajaman, dan pencahayaan pada setiap capture
             pendaftaran. Mulai dari default yang ada; sesuaikan jika capture yang baik sering
-            ditolak. Filter ringan STB diatur terpisah pada tab STB gateway.
+            ditolak.
+            <span v-if="!webCentral">Filter ringan STB diatur terpisah pada tab STB gateway.</span>
           </p>
           <form class="master-data__form ai-setup-view__form" @submit.prevent="saveEnrollment">
             <label>
@@ -1510,17 +1649,24 @@ onBeforeUnmount(() => {
           <div class="master-data__panel-heading">
             <div>
               <p class="master-data__eyebrow">
-                AI Central · revisi {{ readiness.central_ai_config_desired_revision ?? 0 }}
+                {{ webCentral ? 'Pengaturan global' : 'AI Central' }} · revisi
+                {{ readiness.central_ai_config_desired_revision ?? 0 }}
               </p>
-              <h2>Kualitas gambar dan ambang pengenalan</h2>
+              <h2>Pengaturan pengenalan wajah</h2>
             </div>
           </div>
           <p class="ai-setup-view__note">
-            Isi kedua ambang berdasarkan laporan kalibrasi lokal. Jika keduanya kosong, AI Central
-            tetap berjalan tanpa pengenalan otomatis. Menyimpan pengaturan ini tidak mengubah berkas
-            model.
+            Pengaturan ini mengatur kualitas gambar dan keputusan kecocokan di server. Gunakan
+            ambang dari laporan kalibrasi; nilai preset hanya untuk pengujian.
           </p>
-          <form class="master-data__form ai-setup-view__form" @submit.prevent="saveCentral">
+          <form
+            class="master-data__form ai-setup-view__form ai-setup-view__central-form"
+            @submit.prevent="saveCentral"
+          >
+            <div class="ai-setup-view__form-wide ai-setup-view__group-heading">
+              <h3>Kualitas gambar</h3>
+              <p>Syarat minimum agar wajah dapat diperiksa.</p>
+            </div>
             <label
               >Ukuran wajah minimum<UiInput
                 v-model.number="centralForm.min_face_pixels"
@@ -1556,6 +1702,10 @@ onBeforeUnmount(() => {
                 step="any"
                 required
             /></label>
+            <div class="ai-setup-view__form-wide ai-setup-view__group-heading">
+              <h3>Akurasi pengenalan</h3>
+              <p>Nilai lebih ketat dapat meningkatkan penolakan. Jangan menebak nilai produksi.</p>
+            </div>
             <label
               >Top-1 similarity<UiInput
                 v-model="centralTop1Text"
@@ -1574,6 +1724,10 @@ onBeforeUnmount(() => {
                 step="any"
                 :required="centralTop1Text !== ''"
             /></label>
+            <div class="ai-setup-view__form-wide ai-setup-view__group-heading">
+              <h3>Deteksi dan konsistensi frame</h3>
+              <p>Pengaturan teknis untuk detektor serta beberapa frame per pemindaian.</p>
+            </div>
             <label
               >YuNet score threshold<UiInput
                 v-model.number="centralForm.yunet_score_threshold"
@@ -1632,8 +1786,8 @@ onBeforeUnmount(() => {
                 placeholder="Wajib diisi bila threshold diatur"
             /></label>
             <p v-if="centralUsesFactoryDefaults" class="ai-setup-view__note" role="status">
-              Berjalan dengan default aman sementara - presensi meragukan akan diminta mengulang
-              atau dicatat manual. Kalibrasi lokal wajib sebelum produksi.
+              Preset pengujian sementara, bukan hasil kalibrasi. Presensi operasional tidak boleh
+              diaktifkan hanya berdasarkan preset ini.
             </p>
             <div class="master-data__form-actions ai-setup-view__form-wide">
               <UiButton
@@ -1642,7 +1796,7 @@ onBeforeUnmount(() => {
                 :disabled="isSaving"
                 @click="applyFactoryDefaults"
               >
-                Pakai default aman
+                Isi preset uji
               </UiButton>
               <UiButton variant="primary" type="submit" :disabled="isSaving">
                 {{ isSaving ? 'Menyimpan…' : 'Simpan dan terapkan' }}
@@ -1650,12 +1804,12 @@ onBeforeUnmount(() => {
             </div>
           </form>
           <p class="ai-setup-view__note">
-            Versi model dan path file tetap dikelola saat provisioning server; threshold similarity
-            tidak dapat mengubah atau mengunduh model.
+            Berkas model, konfigurasi liveness dan aktivasi biometrik dikelola pada server. Simpan
+            pengaturan ini untuk menerbitkan nilai recognition, bukan untuk mengaktifkan presensi.
           </p>
         </section>
 
-        <section class="master-data__panel ai-setup-view__devices">
+        <section v-if="!webCentral" class="master-data__panel ai-setup-view__devices">
           <div class="master-data__panel-heading">
             <div>
               <p class="master-data__eyebrow">Kamera presensi</p>
@@ -1709,3 +1863,107 @@ onBeforeUnmount(() => {
     </template>
   </div>
 </template>
+
+<style scoped>
+.ai-setup-view__readiness {
+  display: grid;
+  gap: 1rem;
+}
+.ai-setup-view__readiness-subtitle,
+.ai-setup-view__group-heading p {
+  margin: 0.25rem 0 0;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+.ai-setup-view__readiness-summary {
+  margin: 0;
+  padding: 0.7rem 0.9rem;
+  border-left: 3px solid #b7791f;
+  background: #fff9ed;
+  color: #704c12;
+  border-radius: 4px;
+  font-size: 0.9rem;
+}
+.ai-setup-view__readiness-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.ai-setup-view__readiness-item {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.65rem;
+  padding: 0.8rem;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+}
+.ai-setup-view__readiness-item strong,
+.ai-setup-view__readiness-item small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.ai-setup-view__readiness-item small {
+  margin-top: 0.3rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+.ai-setup-view__readiness-item .ai-setup-view__badge {
+  margin-top: 0;
+  align-self: start;
+  white-space: nowrap;
+}
+.ai-setup-view__readiness-icon {
+  display: grid;
+  place-items: center;
+  height: 30px;
+  width: 30px;
+  border-radius: 50%;
+  font-weight: 700;
+}
+.ai-setup-view__readiness-icon.is-ready {
+  background: #e8f5ed;
+  color: #26734d;
+}
+.ai-setup-view__readiness-icon.is-pending {
+  background: #fff3dc;
+  color: #8b5e12;
+}
+.ai-setup-view__readiness-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  font-size: 0.85rem;
+  color: var(--text-secondary);
+}
+.ai-setup-view__group-heading {
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border-color);
+}
+.ai-setup-view__group-heading h3 {
+  margin: 0;
+}
+.ai-setup-view__central-form > label {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+@media (max-width: 1000px) {
+  .ai-setup-view__readiness-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 480px) {
+  .ai-setup-view__readiness-item {
+    grid-template-columns: 30px minmax(0, 1fr);
+  }
+  .ai-setup-view__readiness-item .ai-setup-view__badge {
+    grid-column: 2;
+    justify-self: start;
+  }
+}
+</style>

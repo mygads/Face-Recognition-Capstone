@@ -706,6 +706,18 @@ def create_app(
             "models_ready": models_ready,
             "model_version": active_settings.model_version,
             "thresholds_configured": thresholds_configured,
+            "liveness_model_configured": bool(
+                active_settings.liveness_model_path
+                and active_settings.liveness_model_version
+            ),
+            "liveness_model_available": bool(
+                active_settings.liveness_model_path
+                and active_settings.liveness_model_path.is_file()
+            ),
+            "liveness_enabled": active_settings.liveness_enabled,
+            "liveness_required": active_settings.liveness_required,
+            "liveness_threshold_configured": active_settings.liveness_min_score
+            is not None,
             "recognition_ready": recognition_ready,
             "configuration_revision": app.state.central_config_revision,
             "configuration_sync_status": app.state.central_config_sync_status,

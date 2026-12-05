@@ -19,3 +19,9 @@ class AiReadinessResponse(ApiSchema):
         Literal["disabled", "pending", "applied", "error", "unavailable"] | None
     )
     central_ai_config_sync_error_code: str | None
+    central_ai_liveness_model_configured: bool | None = None
+    central_ai_liveness_model_available: bool | None = None
+    central_ai_liveness_enabled: bool | None = None
+    central_ai_liveness_required: bool | None = None
+    central_ai_liveness_threshold_configured: bool | None = None
+    web_capture_approved: bool | None = None

@@ -2178,6 +2178,18 @@ export interface components {
             central_ai_config_sync_status: ("disabled" | "pending" | "applied" | "error" | "unavailable") | null;
             /** Central Ai Config Sync Error Code */
             central_ai_config_sync_error_code: string | null;
+            /** Central Ai Liveness Model Configured */
+            central_ai_liveness_model_configured?: boolean | null;
+            /** Central Ai Liveness Model Available */
+            central_ai_liveness_model_available?: boolean | null;
+            /** Central Ai Liveness Enabled */
+            central_ai_liveness_enabled?: boolean | null;
+            /** Central Ai Liveness Required */
+            central_ai_liveness_required?: boolean | null;
+            /** Central Ai Liveness Threshold Configured */
+            central_ai_liveness_threshold_configured?: boolean | null;
+            /** Web Capture Approved */
+            web_capture_approved?: boolean | null;
         };
         /** ApiError */
         ApiError: {

@@ -349,9 +349,19 @@ test('Web Central distinguishes model files from inference and capture approval'
   await expect(
     page.getByText('Presensi wajah otomatis belum siap.', { exact: false }),
   ).toBeVisible()
-  await expect(page.getByText('File model tersedia', { exact: true })).toBeVisible()
-  await expect(page.getByText('Inferensi siap', { exact: true })).toBeVisible()
-  await expect(page.getByText('Izin capture operator', { exact: true })).toBeVisible()
+  await expect(page.getByText('Model deteksi dan pengenalan', { exact: true })).toBeVisible()
+  await expect(page.getByText('Worker pengenalan wajah', { exact: true })).toBeVisible()
+  await expect(page.getByText('Aktivasi presensi biometrik', { exact: true })).toBeVisible()
+  await expect(page.getByText('Model anti-spoofing', { exact: true })).toBeVisible()
+  await expect(page.getByText('Status perangkat terdaftar', { exact: true })).toHaveCount(0)
+  await expect(page.getByRole('link', { name: 'Kelola perangkat' })).toHaveCount(0)
+  await page.getByRole('button', { name: 'Pengenalan global' }).click()
+  await expect(page.getByRole('heading', { name: 'Pengaturan pengenalan wajah' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Kualitas gambar', exact: true })).toBeVisible()
+  await page.setViewportSize({ width: 390, height: 844 })
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
+    true,
+  )
   await expect(page.getByRole('button', { name: 'STB gateway' })).toHaveCount(0)
   expect(inventoryCalls).toEqual([])
 })

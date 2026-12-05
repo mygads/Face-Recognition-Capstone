@@ -14,6 +14,7 @@ from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES
 from presensi_api.api.security.dependencies import require_permissions
 from presensi_api.api.security.roles import Permission
 from presensi_api.api.v1.schemas.system_status import AiReadinessResponse
+from presensi_api.browser_capture_service import approved
 from presensi_api.db.session import get_db_session
 from presensi_api.deployment_profile import deployment_name
 from presensi_api.runtime_configuration import configuration_values
@@ -38,6 +39,11 @@ def _central_sync_error_code(payload: dict[str, object]) -> str | None:
     ):
         return None
     return raw_error_code.strip()[:64]
+
+
+def _optional_health_bool(payload: dict[str, object], key: str) -> bool | None:
+    value = payload.get(key)
+    return value if isinstance(value, bool) else None
 
 
 @router.get(
@@ -135,6 +141,22 @@ def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
                 raw_sync_status,
             ),
             central_ai_config_sync_error_code=_central_sync_error_code(payload),
+            central_ai_liveness_model_configured=_optional_health_bool(
+                payload, "liveness_model_configured"
+            ),
+            central_ai_liveness_model_available=_optional_health_bool(
+                payload, "liveness_model_available"
+            ),
+            central_ai_liveness_enabled=_optional_health_bool(
+                payload, "liveness_enabled"
+            ),
+            central_ai_liveness_required=_optional_health_bool(
+                payload, "liveness_required"
+            ),
+            central_ai_liveness_threshold_configured=_optional_health_bool(
+                payload, "liveness_threshold_configured"
+            ),
+            web_capture_approved=approved() if profile == "AI_WEB_CENTRAL" else None,
         )
     except (OSError, URLError, TimeoutError, ValueError, json.JSONDecodeError):
         return AiReadinessResponse(
@@ -151,4 +173,5 @@ def get_ai_readiness(session: DbSession) -> AiReadinessResponse:
             central_ai_config_applied_revision=None,
             central_ai_config_sync_status="unavailable",
             central_ai_config_sync_error_code=None,
+            web_capture_approved=approved() if profile == "AI_WEB_CENTRAL" else None,
         )

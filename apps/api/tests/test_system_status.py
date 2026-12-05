@@ -184,3 +184,32 @@ def test_ai_readiness_route_serves_readiness_over_http(
     body = response.json()
     assert body["central_ai_config_sync_status"] == "error"
     assert body["central_ai_config_sync_error_code"] == "configuration_rejected"
+
+
+def test_web_readiness_separates_liveness_and_global_approval(
+    monkeypatch: pytest.MonkeyPatch, db_session: Session
+) -> None:
+    _central_env(monkeypatch)
+    monkeypatch.setenv("PRESENSI_LOCAL_AI_PROFILE", "web-central")
+    monkeypatch.setenv("PRESENSI_WEB_CAPTURE_APPROVED", "false")
+    _serve_ai_health(
+        monkeypatch,
+        _healthy_payload(
+            recognition_ready=False,
+            liveness_model_configured=True,
+            liveness_model_available=True,
+            liveness_enabled=False,
+            liveness_required=False,
+            liveness_threshold_configured=False,
+        ),
+    )
+    status = get_ai_readiness(db_session)
+    assert status.central_ai_liveness_model_available is True
+    assert status.central_ai_liveness_model_configured is True
+    assert status.central_ai_liveness_enabled is False
+    assert status.central_ai_liveness_required is False
+    assert status.central_ai_liveness_threshold_configured is False
+    assert status.web_capture_approved is False
+    assert status.central_ai_recognition_ready is False
+    _serve_ai_health(monkeypatch, _healthy_payload(liveness_model_available="true"))
+    assert get_ai_readiness(db_session).central_ai_liveness_model_available is None
