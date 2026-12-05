@@ -21,8 +21,16 @@ RUN python -m pip install --no-cache-dir --constraint /tmp/runtime-constraints.t
     && useradd --system --uid 10001 --gid presensi \
       --no-create-home --home-dir /nonexistent presensi
 
+# Committed migration sources are not secrets. Normalize them inside the
+# image even when the source release was extracted under a restrictive umask.
+RUN chmod a+r /opt/presensi/apps/api/alembic.ini \
+    && chmod -R a+rX /opt/presensi/apps/api/migrations
+
 WORKDIR /opt/presensi/apps/api
 USER 10001:10001
+# The source archive may have been extracted under umask 077. Check
+# migration metadata using the actual runtime UID, without a database.
+RUN python -m alembic heads
 EXPOSE 8000
 
 CMD ["uvicorn", "presensi_api.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

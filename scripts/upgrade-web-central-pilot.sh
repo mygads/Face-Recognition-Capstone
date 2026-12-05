@@ -51,7 +51,12 @@ write_overrides() {
         "PRESENSI_WEB_CAPTURE_APPROVED=false" >"$2"
 }
 write_overrides "$rev" "$newvars"
-write_overrides "$oldrev" "$oldvars"
+# Keep the exact active override (a previous frontend-only promotion can
+# differ from the Core image revision). Never reconstruct rollback settings.
+test "$(stat -c %a "$override")" = 600
+cp -- "$override" "$oldvars"
+grep -Fx "PRESENSI_RELEASE_TAG=$oldrev" "$oldvars" >/dev/null
+grep -Fx "PRESENSI_WEB_CAPTURE_APPROVED=false" "$oldvars" >/dev/null
 dc() {
     local release="$1" vars="$2"
     shift 2
@@ -85,9 +90,18 @@ trap cleanup EXIT
 dc "$old" "$oldvars" config --quiet
 dc "$target" "$newvars" config --quiet
 docker exec "$project-web-1" getent hosts cloudflared >/dev/null
-echo "Preflight passed: unchanged schema, approved image tags and healthy database."
+# Recheck the open-session gate under the upgrade lock, not just in
+# an operator's earlier preflight. No active lesson may be interrupted.
+assert_no_open_sessions() {
+    local count
+    count="$(docker exec "$project-db-1" sh -ec 'psql -XqAt --no-password -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh 'SELECT count(*) FROM attendance_sessions WHERE closed_at IS NULL')"
+    [[ "$count" == 0 ]] || { echo "Upgrade refused: attendance session is open." >&2; return 3; }
+}
+assert_no_open_sessions
+echo "Preflight passed: unchanged schema, healthy database and no open sessions."
 touched=1
 dc "$old" "$oldvars" stop web ai-service
+assert_no_open_sessions
 dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 api
 dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 ai-service web
 test "$db_id" = "$(docker inspect "$project-db-1" --format '{{.Id}}')"
