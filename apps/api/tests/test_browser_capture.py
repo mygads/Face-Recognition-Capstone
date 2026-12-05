@@ -472,7 +472,9 @@ def test_pin_grant_is_separate_from_display_and_staff_and_records_once(
             },
         )
         assert response.status_code == 200, response.text
-        return response.json()
+        result = response.json()
+        assert isinstance(result, dict)
+        return result
 
     assert activate(lab_id, False)["capture_token"] is None
     activation = activate(lab_id)
