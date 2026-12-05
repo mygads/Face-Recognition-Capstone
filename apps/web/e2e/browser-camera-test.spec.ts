@@ -127,3 +127,50 @@ test('unknown profile never silently opens an Edge camera', async ({ page }) => 
   await expect(page.getByRole('alert')).toContainText('Profil AI tidak dapat dipastikan')
   await expect(page.locator('video')).toHaveCount(0)
 })
+
+test('production CSP permits actual landmark worker and synthetic camera frames', async ({
+  page,
+}) => {
+  test.skip(
+    process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1',
+    'requires the production build with enforced candidate policy',
+  )
+  test.setTimeout(60_000)
+  const consoleViolations: string[] = []
+  page.on('console', (message) => {
+    if (
+      message.type() === 'error' &&
+      /content security policy|violates the following content security policy/i.test(message.text())
+    ) {
+      // Retain only a bounded classification, not URLs or payloads.
+      consoleViolations.push('csp_console_error')
+    }
+  })
+  await page.addInitScript(() => {
+    const violations: string[] = []
+    Object.defineProperty(window, '__qaCspViolations', { value: violations })
+    window.addEventListener('securitypolicyviolation', (event) => {
+      if (event.disposition === 'enforce') violations.push(event.effectiveDirective)
+    })
+  })
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  const response = await page.request.get('/')
+  const policy = response.headers()['content-security-policy']
+  expect(policy).toContain("default-src 'self'")
+  expect(policy).toContain("'wasm-unsafe-eval'")
+  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+  await expect(page.getByText('Landmark: siap.', { exact: false })).toBeVisible({
+    timeout: 45_000,
+  })
+  await expect
+    .poll(() => page.locator('video').evaluate((v) => (v as HTMLVideoElement).videoWidth))
+    .toBe(640)
+  await page.getByRole('button', { name: 'Hentikan', exact: true }).click()
+  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+  const violations = await page.evaluate(
+    () => (window as Window & { __qaCspViolations?: string[] }).__qaCspViolations,
+  )
+  expect(violations).toEqual([])
+  expect(consoleViolations).toEqual([])
+  expect(requests).toEqual([])
+})

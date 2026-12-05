@@ -541,3 +541,42 @@ Isolated origin test passed Nginx syntax, CSP on SPA/assets/API/error
 responses, no-store, trusted proxy handling, private paths and rate
 limiting. This is candidate configuration testing, not a claim of
 full CSP enforcement or authenticated production browser acceptance.
+
+## 5 December 2026: baseline CSP deployed and production-build E2E
+
+CI 47506809222 passed for 4f6bd68a. Staged source archive checksum
+and commit identity were verified. Core/AI sources, migrations,
+dependency constraints and frontend assets compared identical with
+9e3551ff; the verified runtime images were reused with the new release
+tag. The guarded upgrade succeeded with no active sessions, unchanged
+PostgreSQL container, all four services healthy, 4 CPU / 6 GiB, no OOM
+and private DB/AI ports. The active Nginx baseline CSP is enforced.
+Public Chromium from Windows at 1440x900 and 390x844: HTTP 200, HTTPS
+secure, zero page errors or observed CSP violations, no horizontal
+overflow, auth/me 401 with private/no-store. Full resource policy
+continues in Report-Only on the public deployment.
+
+The opt-in PRESENSI_E2E_PRODUCTION_CSP=1 runs Playwright against Vite
+preview of the production build on loopback with the exact Nginx
+candidate resource CSP enforced. No production URL or credentials
+are used. The actual bundled MediaPipe worker and WASM loaded while
+processing a synthetic canvas stream; diagnostic camera start/stop
+worked, no capture API called, zero CSP violations. Targeted browser
+camera and Edge preview fixture suite: 10/10 passed.
+
+Full local production-build run: 82 passed, four live-Core cases
+skipped (no local API), one enrollment transport test failed because
+it imports a dev-only /src module to shorten the timeout. That test
+also deliberately redirects to an ephemeral HTTP fixture, which is
+not a production resource. It is retained and run explicitly in dev
+mode in CI; its separate rerun passed and production mode skips only
+that case. The production CSP was not weakened. CI now exercises
+production-built assets and the real disposable Core role fixture,
+then runs the dev-only partial-body regression separately.
+No authenticated public UAT or physical camera acceptance is claimed.
+A separate Windows run with actual Core and disposable PostgreSQL
+then passed all four formerly skipped live cases under production CSP:
+admin health/login plus real admin, teacher and laborant route/API
+authorization. The disposable stack was stopped. Across the separate
+runs, 87 distinct cases passed (82 production fixture + four production
+live + one dev-only transport); this is not a single full CI run.

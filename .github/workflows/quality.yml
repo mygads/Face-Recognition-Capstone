@@ -95,7 +95,7 @@ jobs:
         run: npx playwright install --with-deps chromium
         working-directory: apps/web
 
-      - name: Run Playwright E2E smoke tests including real Core login
+      - name: Run production-build Playwright E2E with candidate CSP and real Core login
         shell: bash
         env:
           APP_ENV: test
@@ -103,6 +103,7 @@ jobs:
           PRESENSI_RETENTION_SWEEP_HOURS: "0"
           PRESENSI_E2E_LIVE: "1"
           PRESENSI_E2E_ALL_ROLES: "1"
+          PRESENSI_E2E_PRODUCTION_CSP: "1"
           PRESENSI_E2E_API_URL: http://127.0.0.1:8000
           API_PROXY_TARGET: http://127.0.0.1:8000
         run: |
@@ -183,6 +184,8 @@ jobs:
             exit 1
           fi
           npm --prefix apps/web run test:e2e
+          # Keep the real partial-response-body regression in its required dev mode.
+          PRESENSI_E2E_PRODUCTION_CSP=0 npm --prefix apps/web run test:e2e -- enrollment.spec.ts --grep "stalled confirmation response body"
 
   windows-edge-launchers:
     runs-on: windows-latest

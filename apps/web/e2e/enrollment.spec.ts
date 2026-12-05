@@ -1192,6 +1192,13 @@ test('stalled confirmation response body requires an explicit same-batch retry',
   page,
   baseURL,
 }) => {
+  // This test deliberately imports the dev-only client module to shorten
+  // the transport timeout, and uses an ephemeral cross-origin HTTP fixture.
+  // CI runs it separately in dev mode; do not relax the production CSP.
+  test.skip(
+    process.env.PRESENSI_E2E_PRODUCTION_CSP === '1',
+    'requires the dev client timeout override and ephemeral HTTP fixture',
+  )
   if (!baseURL) throw new Error('Missing local app URL')
   let partialResponses = 0
   let partialCloses = 0
