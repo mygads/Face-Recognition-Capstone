@@ -8,6 +8,7 @@ async function stubSuccessfulLogin(
   page: Page,
   role: 'TEACHER' | 'ADMIN' | 'LABORANT' = 'TEACHER',
   laborantDeviceAccess = true,
+  profile: 'AI_EDGE' | 'AI_CENTRAL' | 'AI_WEB_CENTRAL' = 'AI_EDGE',
 ): Promise<{
   loginWasFormEncoded: () => boolean
   bearerHeaderWasPresent: () => boolean
@@ -30,6 +31,9 @@ async function stubSuccessfulLogin(
           },
         })
       : route.fallback(),
+  )
+  await page.route('**/api/v1/public/display-profile', (route) =>
+    route.fulfill({ json: { deployment_profile: profile } }),
   )
   await page.route('**/api/v1/sessions?**', (route) =>
     route.fulfill({
@@ -411,3 +415,35 @@ test('admin can recover camera totals when the second inventory page fails', asy
   await expect(kpi).toContainText('1 / 101')
   expect(offsets).toEqual(['0', '100', '0', '100'])
 })
+
+for (const profile of ['AI_EDGE', 'AI_CENTRAL', 'AI_WEB_CENTRAL'] as const) {
+  test('profile-specific infrastructure and laboratory access: ' + profile, async ({ page }) => {
+    const lab = { id: 'synthetic-lab', code: 'LAB', name: 'Lab UAT', has_display_pin: true }
+    let nativeRequests = 0
+    await stubSuccessfulLogin(page, 'LABORANT', true, profile)
+    await page.route('**/api/v1/laboratories?**', (route) =>
+      route.fulfill({ json: { items: [lab], pagination: { total: 1 } } }),
+    )
+    await page.route('**/api/v1/kiosks?**', (route) => {
+      nativeRequests++
+      return route.fulfill({ json: { items: [], pagination: { total: 0 } } })
+    })
+    await page.route('**/api/v1/devices?**', (route) =>
+      route.fulfill({ json: { items: [], pagination: { total: 0 } } }),
+    )
+    await submitTestLogin(page)
+    if (profile === 'AI_WEB_CENTRAL') await expect(page.getByTestId('devices-link')).toHaveCount(0)
+    else await expect(page.getByTestId('devices-link')).toBeVisible()
+    await page.getByTestId('kiosks-link').click()
+    await expect(page.getByRole('heading', { name: 'Layar Presensi' })).toBeVisible()
+    if (profile === 'AI_WEB_CENTRAL') {
+      await expect(page.getByTestId('laboratory-display-pin-table')).toContainText('Lab UAT')
+      expect(nativeRequests).toBe(0)
+      await expect(page.getByTestId('edit-public-pin-synthetic-lab')).toHaveCount(0)
+    } else {
+      await expect(page.getByText('Belum ada layar terdaftar', { exact: true })).toBeVisible()
+      expect(nativeRequests).toBe(1)
+    }
+    await expect(page.getByTestId('open-kiosk-registration')).toHaveCount(0)
+  })
+}

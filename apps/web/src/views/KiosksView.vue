@@ -469,7 +469,9 @@ onBeforeUnmount(() => {
       title="Layar Presensi"
       :description="
         webCentral
-          ? 'Kelola PIN laboratorium dan buka layar presensi.'
+          ? isAdmin
+            ? 'Kelola PIN laboratorium dan buka layar presensi.'
+            : 'Buka layar presensi untuk laboratorium penugasan Anda.'
           : isAdmin
             ? 'Kelola layar kiosk, PIN, dan durasi akses layar.'
             : 'Pantau status layar kiosk di laboratorium penugasan Anda.'
@@ -548,9 +550,13 @@ onBeforeUnmount(() => {
       </UiButton>
     </div>
     <UiCard
-      v-if="isAdmin"
-      title="PIN publik per laboratorium"
-      subtitle="PIN ini dipakai untuk masuk ke /display dalam mode laboratorium."
+      v-if="isAdmin || webCentral"
+      :title="isAdmin ? 'PIN publik per laboratorium' : 'Laboratorium penugasan'"
+      :subtitle="
+        isAdmin
+          ? 'PIN digunakan untuk memulai layar presensi.'
+          : 'Gunakan PIN dari administrator untuk memulai presensi.'
+      "
     >
       <p v-if="nativeRegistry" class="st-table__muted kiosks-view__section-note">
         Layar kiosk terdaftar memakai PIN kiosk sendiri di tabel Layar terdaftar.
@@ -566,7 +572,7 @@ onBeforeUnmount(() => {
           <tr>
             <th scope="col">Laboratorium</th>
             <th scope="col">Status PIN</th>
-            <th scope="col" class="st-table__actions">Aksi</th>
+            <th v-if="isAdmin" scope="col" class="st-table__actions">Aksi</th>
           </tr>
         </thead>
         <tbody>
@@ -582,7 +588,7 @@ onBeforeUnmount(() => {
                 {{ lab.has_display_pin ? 'Sudah diatur' : 'Belum diatur' }}
               </UiBadge>
             </td>
-            <td class="st-table__actions">
+            <td v-if="isAdmin" class="st-table__actions">
               <UiRowAction
                 :aria-label="`${lab.has_display_pin ? 'Ubah' : 'Atur'} PIN untuk ${lab.name}`"
                 :data-testid="`edit-public-pin-${lab.id}`"
@@ -606,7 +612,7 @@ onBeforeUnmount(() => {
             </td>
           </tr>
           <tr v-if="!labs.length">
-            <td colspan="3" class="master-data__empty st-table__empty">
+            <td :colspan="isAdmin ? 3 : 2" class="master-data__empty st-table__empty">
               {{
                 isLoading
                   ? 'Memuat laboratorium…'
