@@ -134,8 +134,13 @@ def main() -> None:
         assert "object-src 'none'" in policy
         assert "frame-ancestors 'none'" in policy
         assert "wasm-unsafe-eval" in policy
-        assert headers.get("Content-Security-Policy") is None
-        print("PASS untrusted forwarded-IP spoof rejected; security headers present")
+        enforced = headers.get_all("Content-Security-Policy")
+        assert enforced == [
+            "object-src 'none'; base-uri 'self'; "
+            "frame-ancestors 'none'; form-action 'self'"
+        ]
+        assert "script-src" not in enforced[0]
+        print("PASS untrusted forwarded-IP spoof rejected; baseline CSP enforced")
         trusted = docker(
             "exec",
             connector,
@@ -165,6 +170,11 @@ def main() -> None:
         codes = [code for code, _, _ in responses]
         for _, headers, _ in responses:
             assert headers.get_all("Cache-Control") == ["private, no-store"]
+            assert headers.get_all("Content-Security-Policy") == enforced
+        for path in ("/", "/app/dashboard", "/assets/not-found.js", "/docs"):
+            _, headers, _ = request(base + path)
+            assert headers.get_all("Content-Security-Policy") == enforced
+            assert headers.get("Content-Security-Policy-Report-Only") == policy
         assert 200 in codes and 429 in codes, codes
         assert all(code in (200, 429) for code in codes), codes
         assert request(base + "/health")[0] == 200

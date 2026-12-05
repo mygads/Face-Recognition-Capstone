@@ -513,3 +513,31 @@ weights, consented physical HP/laptop/STB camera tests, physical load,
 school PC reboot, real keyring/offsite recovery and public authenticated
 role UAT. CSP remains Report-Only pending authenticated camera/WASM
 acceptance. Do not activate capture until the field gates pass.
+
+## 5 December 2026: rotated-key restore and baseline CSP
+
+CI 47506147194 at 1836809d passed. A separate disposable GNU/Linux Docker
+drill, scripts/test-synthetic-biometric-restore.py --image
+presensi-core-api:9e3551ff, used the real PostgreSQL migrations and two
+synthetic normalized vectors encrypted under distinct ephemeral AES-GCM
+keys, plus one revoked record. The script created its own internal
+Docker network and temporary PostgreSQL, never connected to the active
+pilot database, and used an independent generated GPG passphrase.
+The encrypted custom pg_dump was decrypted and verified byte-for-byte,
+then restored to a dedicated clean database. The actual limited
+qa_reader login ran verify_restore in read-only repeatable-read mode.
+Complete keyring: 2/2 active templates decryptable and verified.
+Missing or incorrect historical key: 1/2 decryptable, verification
+correctly failed. Revoked record was excluded from active verification.
+The drill succeeded and removed its disposable database/network and
+temporary credential/archive. This proves synthetic historical-key
+restore, not recovery of actual school keys or data from offsite custody.
+
+Nginx now enforces a baseline CSP containing object-src 'none',
+base-uri 'self', frame-ancestors 'none' and form-action 'self'.
+The more comprehensive resource-loading policy remains Report-Only
+pending authenticated camera/WASM/native companion acceptance.
+Isolated origin test passed Nginx syntax, CSP on SPA/assets/API/error
+responses, no-store, trusted proxy handling, private paths and rate
+limiting. This is candidate configuration testing, not a claim of
+full CSP enforcement or authenticated production browser acceptance.
