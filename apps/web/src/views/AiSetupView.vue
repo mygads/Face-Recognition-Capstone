@@ -198,11 +198,11 @@ const webChecks = computed(() => {
         : 'Periksa model, ambang, liveness dan sinkronisasi.',
     },
     {
-      title: 'Aktivasi presensi biometrik',
+      title: 'Status presensi biometrik',
       value: check(webCaptureEnabled.value),
       detail: webCaptureEnabled.value
-        ? 'Sakelar capture global aktif.'
-        : 'Aktifkan setelah validasi dan persetujuan operasional.',
+        ? 'Presensi tersedia saat model AI siap dan sesi dibuka.'
+        : 'Belum diaktifkan pada server. Kamera dapat diuji tanpa pencatatan presensi.',
     },
   ]
 })

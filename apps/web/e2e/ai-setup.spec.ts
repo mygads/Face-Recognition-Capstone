@@ -351,7 +351,7 @@ test('Web Central distinguishes model files from inference and capture approval'
   ).toBeVisible()
   await expect(page.getByText('Model deteksi dan pengenalan', { exact: true })).toBeVisible()
   await expect(page.getByText('Worker pengenalan wajah', { exact: true })).toBeVisible()
-  await expect(page.getByText('Aktivasi presensi biometrik', { exact: true })).toBeVisible()
+  await expect(page.getByText('Status presensi biometrik', { exact: true })).toBeVisible()
   await expect(page.getByText('Model anti-spoofing', { exact: true })).toBeVisible()
   await expect(page.getByText('Status perangkat terdaftar', { exact: true })).toHaveCount(0)
   await expect(page.getByRole('link', { name: 'Kelola perangkat' })).toHaveCount(0)

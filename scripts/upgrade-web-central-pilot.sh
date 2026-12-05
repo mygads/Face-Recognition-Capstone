@@ -19,11 +19,20 @@ oldrev="${BASH_REMATCH[1]}"
 old="$base/releases/$oldrev"
 [[ "$oldrev" != "$rev" ]] || { echo "Already at requested revision"; exit 0; }
 test "$(docker inspect "$project-ai-service-1" --format '{{.Config.Image}}')" = "presensi-central-ai:$oldrev"
-test "$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)" = false
+old_approval="$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)"
+[[ "$old_approval" == true || "$old_approval" == false ]] || { echo "Invalid current approval state."; exit 4; }
 for dir in "$old" "$target"; do
     test -s "$dir/apps/web/dist/index.html"
     test -s "$dir/infra/deployment/compose.ai-web-central.yml"
 done
+# Validate the public static assets before stopping the existing origin.
+dist="$target/apps/web/dist"
+if [[ -n "$(find "$dist" -type l -print -quit)" ]] ||
+   [[ -n "$(find "$dist" -type d ! -perm -005 -print -quit)" ]] ||
+   [[ -n "$(find "$dist" -type f ! -perm -004 -print -quit)" ]]; then
+    echo "Frontend staging is not readable by Nginx. Review static asset permissions (directories 755, files 644)." >&2
+    exit 4
+fi
 diff -qr "$old/apps/api/migrations" "$target/apps/api/migrations"
 cmp "$old/apps/api/alembic.ini" "$target/apps/api/alembic.ini"
 cmp "$old/apps/api/src/presensi_api/db/models.py" "$target/apps/api/src/presensi_api/db/models.py"
@@ -42,13 +51,33 @@ assert cidrs and all(x.version == 4 and x.is_private and x.prefixlen >= 16 for x
 print(",".join(map(str, cidrs)))
 PY
 )"
+# Approval is never created by an upgrade. It can be retained only when
+# the deployed execution artifacts and deployment configuration are identical.
+test "$(stat -c %a "$override")" = 600
+test "$(grep -c '^PRESENSI_WEB_CAPTURE_APPROVED=' "$override")" = 1
+grep -Fx "PRESENSI_WEB_CAPTURE_APPROVED=$old_approval" "$override" >/dev/null
+grep -Fx "PRESENSI_RELEASE_TAG=$oldrev" "$override" >/dev/null
+old_dist="$(docker inspect "$project-web-1" --format '{{range .Mounts}}{{if eq .Destination "/usr/share/nginx/html"}}{{.Source}}{{end}}{{end}}')"
+test -n "$old_dist"
+test -d "$old_dist"
+old_api_id="$(docker inspect "$project-api-1" --format '{{.Image}}')"
+old_ai_id="$(docker inspect "$project-ai-service-1" --format '{{.Image}}')"
+new_api_id="$(docker image inspect "presensi-core-api:$rev" --format '{{.Id}}')"
+new_ai_id="$(docker image inspect "presensi-central-ai:$rev" --format '{{.Id}}')"
+next_approval="$(python3 "$target/scripts/web_central_upgrade_policy.py" "$old_approval" "$old_api_id" "$new_api_id" "$old_ai_id" "$new_ai_id" "$old_dist" "$dist" "$old/infra/deployment" "$target/infra/deployment")"
+[[ "$next_approval" == true || "$next_approval" == false ]]
+if [[ "$old_approval" == true && "$next_approval" == false ]]; then
+    echo "Execution artifacts changed; capture remains disabled until the changed release is reviewed."
+elif [[ "$next_approval" == true ]]; then
+    echo "Existing authorization retained: execution artifacts and deployment configuration unchanged."
+fi
 newvars="$(mktemp "$base/.upgrade-new.XXXXXX")"
 oldvars="$(mktemp "$base/.upgrade-old.XXXXXX")"
 write_overrides() {
     printf '%s\n' "PRESENSI_RELEASE_TAG=$1" \
         "PRESENSI_WEB_DIST_DIR=$base/releases/$1/apps/web/dist" \
         "PRESENSI_TRUSTED_PROXY_CIDR=$subnet" \
-        "PRESENSI_WEB_CAPTURE_APPROVED=false" >"$2"
+        "PRESENSI_WEB_CAPTURE_APPROVED=$next_approval" >"$2"
 }
 write_overrides "$rev" "$newvars"
 # Keep the exact active override (a previous frontend-only promotion can
@@ -56,7 +85,7 @@ write_overrides "$rev" "$newvars"
 test "$(stat -c %a "$override")" = 600
 cp -- "$override" "$oldvars"
 grep -Fx "PRESENSI_RELEASE_TAG=$oldrev" "$oldvars" >/dev/null
-grep -Fx "PRESENSI_WEB_CAPTURE_APPROVED=false" "$oldvars" >/dev/null
+grep -Fx "PRESENSI_WEB_CAPTURE_APPROVED=$old_approval" "$oldvars" >/dev/null
 dc() {
     local release="$1" vars="$2"
     shift 2
@@ -106,7 +135,7 @@ dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 api
 dc "$target" "$newvars" up -d --no-build --no-deps --wait --wait-timeout 120 ai-service web
 test "$db_id" = "$(docker inspect "$project-db-1" --format '{{.Id}}')"
 docker exec "$project-web-1" nginx -t
-test "$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)" = false
+test "$(docker exec "$project-api-1" printenv PRESENSI_WEB_CAPTURE_APPROVED)" = "$next_approval"
 python3 - "$rev" <<'PY'
 import json, subprocess, sys, urllib.request, urllib.error
 rev = sys.argv[1]
@@ -136,5 +165,5 @@ print("PASS runtime limits, release images, private services, no OOM.")
 PY
 mv "$newvars" "$override"
 touched=0
-echo "Upgrade complete: $rev. Database container unchanged; capture approval remains false."
+echo "Upgrade complete: $rev. Database container unchanged; capture approval: $next_approval."
 echo "Use both production.env and release-overrides.env for subsequent Compose operations."
