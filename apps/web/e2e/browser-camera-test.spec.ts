@@ -258,3 +258,153 @@ test('WebKit production DOM model processes a synthetic canvas without a camera 
   }, '/assets/' + filename)
   expect(result).toEqual({ width: 320, height: 240, faces: 0 })
 })
+
+// Reproduce visibility changes without requesting a physical camera.
+async function simulateVisibility(page: Page, hidden: boolean) {
+  await page.evaluate((hidden) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: hidden })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, hidden)
+}
+
+async function deferCameraPermission(page: Page) {
+  await page.evaluate(() => {
+    const original = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices)
+    const fixture = {
+      requested: false,
+      media: null as MediaStream | null,
+      allow: () => {},
+    }
+    Object.defineProperty(window, '__qaPermission', { value: fixture })
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: (constraints: MediaStreamConstraints) => {
+        fixture.requested = true
+        return new Promise<MediaStream>((resolve, reject) => {
+          fixture.allow = () => {
+            void original(constraints).then((media) => {
+              fixture.media = media
+              resolve(media)
+            }, reject)
+          }
+        })
+      },
+    })
+  })
+}
+
+type PermissionFixture = {
+  requested: boolean
+  media: MediaStream | null
+  allow: () => void
+}
+async function grantCameraPermission(page: Page) {
+  await page.evaluate(() => {
+    ;(window as Window & { __qaPermission?: PermissionFixture }).__qaPermission!.allow()
+  })
+}
+async function waitForPermissionRequest(page: Page) {
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => (window as Window & { __qaPermission?: PermissionFixture }).__qaPermission?.requested,
+      ),
+    )
+    .toBe(true)
+}
+
+test('idle preview ignores visibility changes and shows one clear local-only instruction', async ({
+  page,
+}) => {
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  await simulateVisibility(page, true)
+  await simulateVisibility(page, false)
+  await expect(
+    page.getByRole('heading', { name: 'Aktifkan kamera untuk memulai.', exact: true }),
+  ).toBeVisible()
+  await expect(page.getByText('Aktifkan kamera untuk memulai.', { exact: true })).toHaveCount(1)
+  await expect(
+    page.getByText('Uji lokal: gambar tetap di perangkat ini.', { exact: false }),
+  ).toBeVisible()
+  await expect(page.getByText('Kamera dihentikan untuk menjaga privasi.')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Uji kamera saja' })).toBeEnabled()
+  expect(requests).toEqual([])
+})
+
+test('permission dialog may briefly hide mobile preview without cancelling start', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  await deferCameraPermission(page)
+  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+  await waitForPermissionRequest(page)
+  await simulateVisibility(page, true)
+  await simulateVisibility(page, false)
+  await expect(page.getByText('MENYIAPKAN KAMERA', { exact: true })).toBeVisible()
+  await grantCameraPermission(page)
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await simulateVisibility(page, true)
+  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+  await expect(
+    page.getByText('Kamera dihentikan untuk menjaga privasi.', { exact: true }),
+  ).toHaveCount(1)
+  await simulateVisibility(page, false)
+  await expect(page.getByRole('button', { name: 'Uji kamera saja' })).toBeEnabled()
+  expect(await page.locator('video').evaluate((v) => (v as HTMLVideoElement).srcObject)).toBeNull()
+  expect(
+    await page.evaluate(() =>
+      (window as Window & { __qaPermission?: PermissionFixture })
+        .__qaPermission!.media!.getTracks()
+        .every((track) => track.readyState === 'ended'),
+    ),
+  ).toBe(true)
+  expect(requests).toEqual([])
+})
+
+for (const cancellation of ['hidden', 'pagehide', 'manual'] as const) {
+  test('late permission result is released after ' + cancellation, async ({ page }) => {
+    const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+    await deferCameraPermission(page)
+    await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+    await waitForPermissionRequest(page)
+    if (cancellation === 'hidden') await simulateVisibility(page, true)
+    else if (cancellation === 'pagehide')
+      await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    else await page.getByRole('button', { name: 'Hentikan' }).click()
+    await grantCameraPermission(page)
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const media = (window as Window & { __qaPermission?: PermissionFixture }).__qaPermission
+            ?.media
+          return !!media && media.getTracks().every((track) => track.readyState === 'ended')
+        }),
+      )
+      .toBe(true)
+    await simulateVisibility(page, false)
+    await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Uji kamera saja' })).toBeEnabled()
+    expect(
+      await page.locator('video').evaluate((v) => (v as HTMLVideoElement).srcObject),
+    ).toBeNull()
+    expect(requests).toEqual([])
+  })
+}
+
+test('device enumeration failure does not stop a functioning preview', async ({ page }) => {
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: async () => {
+        throw new Error('Enumeration not available')
+      },
+    })
+  })
+  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Hentikan' }).click()
+  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+  expect(requests).toEqual([])
+})

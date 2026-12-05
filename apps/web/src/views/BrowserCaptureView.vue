@@ -33,6 +33,8 @@ const diagnosticOnly = computed(() => props.previewOnly || route.name === 'brows
 const needsManualRetry = ref(false)
 let retryInterrupted = false
 const starting = ref(false)
+// A native permission dialog can briefly hide the document on mobile.
+let awaitingCameraPermission = false
 const scanning = ref(false)
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
@@ -69,17 +71,19 @@ const faceCount = computed(() => landmarks.faces.value.length)
 const help = computed(() =>
   scanning.value
     ? 'Sedang memverifikasi di server...'
-    : !enabled.value
-      ? notice.value
-      : landmarks.state.value !== 'ready'
-        ? 'Panduan wajah belum tersedia. Pindai secara manual.'
-        : faceCount.value > 1
-          ? 'Pastikan hanya satu peserta berada di depan kamera.'
-          : !armed.value
-            ? 'Peserta berikutnya: kosongkan area kamera terlebih dahulu.'
-            : faceCount.value === 0
-              ? 'Arahkan satu wajah ke kamera.'
-              : 'Posisikan wajah di tengah dan tahan sebentar.',
+    : starting.value
+      ? 'Membuka kamera...'
+      : !enabled.value
+        ? notice.value
+        : landmarks.state.value !== 'ready'
+          ? 'Panduan wajah belum tersedia. Pindai secara manual.'
+          : faceCount.value > 1
+            ? 'Pastikan hanya satu peserta berada di depan kamera.'
+            : !armed.value
+              ? 'Peserta berikutnya: kosongkan area kamera terlebih dahulu.'
+              : faceCount.value === 0
+                ? 'Arahkan satu wajah ke kamera.'
+                : 'Posisikan wajah di tengah dan tahan sebentar.',
 )
 
 function message(err: unknown) {
@@ -106,6 +110,7 @@ async function stop(text = 'Kamera dihentikan.') {
   needsManualRetry.value = false
   scanning.value = false
   starting.value = false
+  awaitingCameraPermission = false
   stream.value?.getTracks().forEach((track) => track.stop())
   stream.value = null
   if (video.value) video.value.srcObject = null
@@ -144,12 +149,14 @@ async function start(localTest = false) {
     document.hidden
   )
     return
-  diagnosticMode.value = localTest
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
     error.value = 'Kamera membutuhkan HTTPS atau localhost dan browser yang mendukung.'
     return
   }
+  diagnosticMode.value = localTest
   starting.value = true
+  awaitingCameraPermission = true
+  notice.value = 'Izinkan akses kamera jika browser meminta izin.'
   error.value = ''
   const active = ++generation
   const signal = controller.signal
@@ -168,11 +175,21 @@ async function start(localTest = false) {
       media.getTracks().forEach((track) => track.stop())
       return
     }
+    awaitingCameraPermission = false
+    if (document.hidden) {
+      media.getTracks().forEach((track) => track.stop())
+      await stop('Kamera belum diaktifkan. Kembali ke halaman ini, lalu coba lagi.')
+      return
+    }
     stream.value = media
     if (!video.value) throw new Error('Elemen video belum siap.')
     video.value.srcObject = media
     await video.value.play()
     if (active !== generation) return
+    if (document.hidden) {
+      await stop('Kamera dihentikan untuk menjaga privasi.')
+      return
+    }
     if (!localTest) {
       const opened = await openCaptureLease(sessionId.value, signal)
       if (!mounted || active !== generation) {
@@ -181,10 +198,20 @@ async function start(localTest = false) {
       }
       lease.value = opened
     }
-    cameras.value = (await navigator.mediaDevices.enumerateDevices()).filter(
-      (device) => device.kind === 'videoinput',
-    )
+    // The camera selector is optional. Some mobile browsers reject device
+    // enumeration despite having granted a working stream.
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      if (active === generation)
+        cameras.value = devices.filter((device) => device.kind === 'videoinput')
+    } catch {
+      if (active === generation) cameras.value = []
+    }
     if (active !== generation) return
+    if (document.hidden) {
+      await stop('Kamera dihentikan untuk menjaga privasi.')
+      return
+    }
     for (const track of media.getVideoTracks())
       track.addEventListener(
         'ended',
@@ -205,7 +232,10 @@ async function start(localTest = false) {
       await stop('Kamera tidak dapat dimulai.')
     }
   } finally {
-    if (active === generation) starting.value = false
+    if (active === generation) {
+      starting.value = false
+      awaitingCameraPermission = false
+    }
   }
 }
 
@@ -362,7 +392,20 @@ watch(
   },
 )
 function visibilityChanged() {
-  if (document.hidden) void stop('Kamera dihentikan saat tab tidak terlihat.')
+  if (!document.hidden) return
+  // Idle tab changes must not replace the initial guidance. While the
+  // permission request is pending there are no owned tracks or leases;
+  // the resolution handler discards any stream returned while hidden.
+  if (awaitingCameraPermission && !stream.value && !lease.value) return
+  if (!starting.value && !enabled.value && !stream.value && !lease.value) return
+  void stop('Kamera dihentikan untuk menjaga privasi.')
+}
+
+function pageHidden() {
+  // A navigation or BFCache transition cancels even a pending permission
+  // request. The generation guard releases late streams on resolution.
+  if (starting.value || enabled.value || stream.value || lease.value)
+    void stop('Kamera dihentikan untuk menjaga privasi.')
 }
 async function fullscreen() {
   try {
@@ -387,6 +430,7 @@ async function refreshCapabilities() {
 }
 onMounted(() => {
   document.addEventListener('visibilitychange', visibilityChanged)
+  window.addEventListener('pagehide', pageHidden)
   void refreshCapabilities()
 })
 watch(diagnosticOnly, () => {
@@ -395,6 +439,7 @@ watch(diagnosticOnly, () => {
 onBeforeUnmount(() => {
   mounted = false
   document.removeEventListener('visibilitychange', visibilityChanged)
+  window.removeEventListener('pagehide', pageHidden)
   void stop()
 })
 </script>
@@ -436,7 +481,7 @@ onBeforeUnmount(() => {
           {{ starting ? 'Membuka kamera...' : 'Aktifkan kamera' }}
         </button>
         <button type="button" :disabled="starting || enabled" @click="start(true)">
-          Uji kamera saja
+          {{ starting && diagnosticMode ? 'Membuka kamera...' : 'Uji kamera saja' }}
         </button>
         <button type="button" :disabled="!enabled && !starting" @click="stop()">Hentikan</button>
         <button type="button" @click="fullscreen">Layar penuh</button>
@@ -472,22 +517,35 @@ onBeforeUnmount(() => {
           fit="contain"
           :box-only="false"
         />
-        <div v-if="!enabled" class="camera-placeholder">Kamera belum aktif</div>
+        <div v-if="!enabled" class="camera-placeholder">
+          {{ starting ? 'Menyiapkan kamera...' : 'Kamera belum aktif' }}
+        </div>
       </div>
       <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
-        <p class="eyebrow">{{ enabled ? 'KAMERA AKTIF' : 'KAMERA NONAKTIF' }}</p>
+        <p class="eyebrow">
+          {{ enabled ? 'KAMERA AKTIF' : starting ? 'MENYIAPKAN KAMERA' : 'KAMERA NONAKTIF' }}
+        </p>
         <template v-if="diagnosticMode && enabled">
           <h2>Uji kamera lokal</h2>
           <p>
-            {{ video?.videoWidth }} ? {{ video?.videoHeight }} ? {{ faceCount }} wajah terdeteksi
-            secara lokal.
+            {{
+              landmarks.state.value === 'ready'
+                ? faceCount + ' wajah terdeteksi secara lokal.'
+                : 'Panduan wajah sedang disiapkan atau belum tersedia.'
+            }}
           </p>
           <p
             data-testid="browser-landmark-status"
             :data-frame-ready="landmarks.frameSize.value.width > 0"
           >
-            Landmark: {{ landmarks.state.value === 'ready' ? 'siap' : 'memuat / tidak tersedia' }}.
-            Tidak mencatat presensi.
+            Landmark:
+            {{
+              landmarks.state.value === 'ready'
+                ? 'siap'
+                : landmarks.state.value === 'unavailable'
+                  ? 'belum tersedia'
+                  : 'sedang dimuat'
+            }}. Tidak mencatat presensi.
           </p>
           <button
             v-if="enabled && landmarks.state.value === 'unavailable'"
@@ -509,7 +567,16 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <h2>{{ scanning ? 'Memverifikasi' : receipt ? notice : help }}</h2>
-          <p>{{ notice }}</p>
+          <p v-if="starting || scanning || (!receipt && enabled && help !== notice)">
+            {{ notice }}
+          </p>
+          <p v-else-if="!enabled && !starting && !error">
+            {{
+              diagnosticOnly
+                ? 'Tekan Uji kamera saja untuk memulai kembali.'
+                : 'Aktifkan kamera secara manual untuk melanjutkan.'
+            }}
+          </p>
         </template>
         <button
           v-if="enabled && !diagnosticMode"
@@ -533,8 +600,11 @@ onBeforeUnmount(() => {
           Siapkan peserta berikutnya
         </button>
         <p class="capture-note">
-          Video lokal tidak direkam. Hanya frame terbatas dikirim untuk verifikasi; hasil berhasil
-          harus dikonfirmasi oleh server.
+          {{
+            diagnosticOnly || diagnosticMode
+              ? 'Uji lokal: gambar tetap di perangkat ini. Tidak ada foto yang dikirim dan tidak ada presensi yang dicatat.'
+              : 'Video lokal tidak direkam. Hanya frame terbatas dikirim untuk verifikasi; hasil berhasil harus dikonfirmasi oleh server.'
+          }}
         </p>
       </aside>
     </div>
