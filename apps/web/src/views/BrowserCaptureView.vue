@@ -18,10 +18,35 @@ import {
 import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
-const props = defineProps<{ previewOnly?: boolean; publicPreview?: boolean }>()
+const props = defineProps<{
+  previewOnly?: boolean
+  publicPreview?: boolean
+  kioskMode?: boolean
+  kioskSessionId?: string
+  kioskContext?: string
+  kioskStats?: string
+}>()
+const emit = defineEmits<{ exit: [] }>()
 const route = useRoute()
 const auth = useAuthStore()
-const sessionId = computed(() => String(route.params.sessionId ?? ''))
+const sessionId = computed(() =>
+  props.kioskMode ? (props.kioskSessionId ?? '') : String(route.params.sessionId ?? ''),
+)
+const automaticCamera = computed(() => Boolean(props.previewOnly || props.kioskMode))
+const canOperate = computed(() =>
+  Boolean(
+    auth.account &&
+    auth.hasActiveSession() &&
+    (auth.account.roles.includes('ADMIN') || auth.account.permissions.includes('session_operate')),
+  ),
+)
+const kioskAuthorized = computed(
+  () => props.kioskMode && canOperate.value && available.value && !!sessionId.value && agreed.value,
+)
+let capabilityGeneration = 0
+let automaticGeneration = 0
+let returning = false
+const capabilityLoading = ref(false)
 const video = ref<HTMLVideoElement | null>(null)
 const station = ref<HTMLElement | null>(null)
 const stream = shallowRef<MediaStream | null>(null)
@@ -39,6 +64,8 @@ const scanning = ref(false)
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
 const cameraId = ref('')
+const selectableCameras = computed(() => cameras.value.filter((camera) => Boolean(camera.deviceId)))
+const fullscreenActive = ref(false)
 const error = ref('')
 const notice = ref('Aktifkan kamera untuk memulai.')
 const receipt = shallowRef<CaptureReceipt | null>(null)
@@ -202,8 +229,13 @@ async function start(localTest = false) {
     // enumeration despite having granted a working stream.
     try {
       const devices = await navigator.mediaDevices.enumerateDevices()
-      if (active === generation)
+      if (active === generation) {
+        const actual = media.getVideoTracks()[0]?.getSettings().deviceId
         cameras.value = devices.filter((device) => device.kind === 'videoinput')
+        // Enumerate after permission and keep the actual hardware selection.
+        if (actual && cameras.value.some((camera) => camera.deviceId === actual))
+          cameraId.value = actual
+      }
     } catch {
       if (active === generation) cameras.value = []
     }
@@ -216,7 +248,10 @@ async function start(localTest = false) {
       track.addEventListener(
         'ended',
         () => {
-          if (active === generation) void stop('Kamera terputus. Aktifkan kembali secara manual.')
+          if (active === generation) {
+            error.value = 'Kamera terputus. Coba sambungkan lagi.'
+            void stop('Kamera tidak tersedia.')
+          }
         },
         { once: true },
       )
@@ -379,20 +414,50 @@ watch(landmarks.faces, () => {
     if (autoScan.value && armed.value && stable.value >= 2) void scan()
   }
 })
+// Automatic preview is a camera lifecycle feature, not biometric consent.
+// Only an authorized, approved and supervised active kiosk may open a lease.
+async function restartAutomaticCamera() {
+  if (!automaticCamera.value || !mounted || document.hidden) return
+  const next = ++automaticGeneration
+  await stop('Menyiapkan kamera...')
+  if (!mounted || next !== automaticGeneration || document.hidden) return
+  error.value = ''
+  await start(!kioskAuthorized.value)
+}
+async function changeCamera() {
+  if (automaticCamera.value) await restartAutomaticCamera()
+}
 watch(agreed, (value) => {
-  if (!value) void stop('Persetujuan dibatalkan.')
+  if (props.kioskMode) void restartAutomaticCamera()
+  else if (!value) void stop('Persetujuan dibatalkan.')
 })
 watch(sessionId, () => {
-  void stop('Sesi berubah. Aktifkan kembali secara manual.')
+  if (props.kioskMode) {
+    if (agreed.value) agreed.value = false
+    else void restartAutomaticCamera()
+    void refreshCapabilities()
+  } else void stop('Sesi berubah. Aktifkan kembali secara manual.')
 })
 watch(
   () => auth.account?.id,
   () => {
-    void stop('Akun berubah. Aktifkan kembali secara manual.')
+    if (props.kioskMode) {
+      available.value = false
+      if (agreed.value) agreed.value = false
+      else void restartAutomaticCamera()
+      void refreshCapabilities()
+    } else if (!automaticCamera.value) void stop('Akun berubah. Aktifkan kembali secara manual.')
   },
 )
 function visibilityChanged() {
-  if (!document.hidden) return
+  if (!document.hidden) {
+    if (automaticCamera.value && returning) {
+      returning = false
+      if (!starting.value && !enabled.value && !error.value) void restartAutomaticCamera()
+    }
+    return
+  }
+  if (automaticCamera.value) returning = true
   // Idle tab changes must not replace the initial guidance. While the
   // permission request is pending there are no owned tracks or leases;
   // the resolution handler discards any stream returned while hidden.
@@ -402,10 +467,28 @@ function visibilityChanged() {
 }
 
 function pageHidden() {
+  automaticGeneration++
+  returning = automaticCamera.value
   // A navigation or BFCache transition cancels even a pending permission
   // request. The generation guard releases late streams on resolution.
   if (starting.value || enabled.value || stream.value || lease.value)
     void stop('Kamera dihentikan untuk menjaga privasi.')
+}
+function pageShown() {
+  if (
+    automaticCamera.value &&
+    returning &&
+    !document.hidden &&
+    !enabled.value &&
+    !starting.value &&
+    !error.value
+  ) {
+    returning = false
+    void restartAutomaticCamera()
+  }
+}
+function syncFullscreen() {
+  fullscreenActive.value = Boolean(document.fullscreenElement)
 }
 async function fullscreen() {
   try {
@@ -416,44 +499,67 @@ async function fullscreen() {
   }
 }
 async function refreshCapabilities() {
+  const active = ++capabilityGeneration
   available.value = false
-  const active = generation
+  capabilityLoading.value = false
+  if (diagnosticOnly.value || (props.kioskMode && !canOperate.value)) return
+  capabilityLoading.value = true
   try {
-    if (diagnosticOnly.value) return
     const capabilities = await getCaptureCapabilities()
-    if (!mounted || active !== generation || diagnosticOnly.value) return
+    if (!mounted || active !== capabilityGeneration || diagnosticOnly.value) return
     available.value = capabilities.enabled
-    if (!available.value) notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
+    if (!available.value && !props.kioskMode)
+      notice.value = 'Profil AI Web Central belum aktif atau belum disetujui.'
   } catch (err) {
-    if (mounted && active === generation) error.value = message(err)
+    if (mounted && active === capabilityGeneration && !props.kioskMode) error.value = message(err)
+  } finally {
+    if (active === capabilityGeneration) capabilityLoading.value = false
   }
 }
 onMounted(() => {
   document.addEventListener('visibilitychange', visibilityChanged)
+  document.addEventListener('fullscreenchange', syncFullscreen)
   window.addEventListener('pagehide', pageHidden)
+  window.addEventListener('pageshow', pageShown)
   void refreshCapabilities()
+  if (automaticCamera.value) {
+    if (document.hidden) returning = true
+    else void restartAutomaticCamera()
+  }
 })
 watch(diagnosticOnly, () => {
   void refreshCapabilities()
 })
 onBeforeUnmount(() => {
   mounted = false
+  capabilityGeneration++
+  automaticGeneration++
   document.removeEventListener('visibilitychange', visibilityChanged)
+  document.removeEventListener('fullscreenchange', syncFullscreen)
   window.removeEventListener('pagehide', pageHidden)
+  window.removeEventListener('pageshow', pageShown)
   void stop()
 })
 </script>
 
 <template>
-  <section ref="station" class="capture-page">
-    <header class="capture-header">
+  <section ref="station" class="capture-page" :class="{ 'capture-page--kiosk': kioskMode }">
+    <header v-if="!kioskMode" class="capture-header">
       <div>
         <p class="eyebrow">AI WEB CENTRAL</p>
-        <h1>{{ diagnosticOnly ? 'Uji kamera browser' : 'Presensi kamera browser' }}</h1>
+        <h1>
+          {{
+            props.previewOnly
+              ? 'Preview Kamera'
+              : diagnosticOnly
+                ? 'Uji kamera browser'
+                : 'Presensi kamera browser'
+          }}
+        </h1>
         <p>
           {{
             diagnosticOnly
-              ? 'Periksa kamera dan landmark di perangkat ini tanpa mengirim gambar atau mencatat presensi.'
+              ? 'Periksa kamera dan panduan wajah tanpa mencatat presensi.'
               : 'Verifikasi langsung oleh server. Kamera hanya aktif selama Anda mengawasi peserta.'
           }}
         </p>
@@ -470,30 +576,55 @@ onBeforeUnmount(() => {
       <RouterLink v-else :to="{ name: 'sessions' }">Kembali ke sesi</RouterLink>
     </header>
     <div class="capture-controls">
-      <label v-if="!diagnosticOnly"
-        ><input v-model="agreed" type="checkbox" /> Saya memastikan penggunaan biometrik telah
-        disetujui dan pemindaian diawasi.</label
+      <label v-if="!diagnosticOnly && (!kioskMode || (sessionId && canOperate && available))"
+        ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
+        penggunaan biometrik telah disetujui.</label
       >
       <div class="capture-buttons">
         <button
-          v-if="!diagnosticOnly"
+          v-if="!diagnosticOnly && !automaticCamera"
           type="button"
           :disabled="!available || !agreed || starting || enabled"
           @click="start(false)"
         >
           {{ starting ? 'Membuka kamera...' : 'Aktifkan kamera' }}
         </button>
-        <button type="button" :disabled="starting || enabled" @click="start(true)">
+        <button
+          v-if="!automaticCamera"
+          type="button"
+          :disabled="starting || enabled"
+          @click="start(true)"
+        >
           {{ starting && diagnosticMode ? 'Membuka kamera...' : 'Uji kamera saja' }}
         </button>
-        <button type="button" :disabled="!enabled && !starting" @click="stop()">Hentikan</button>
-        <button type="button" @click="fullscreen">Layar penuh</button>
-        <label v-if="cameras.length > 1"
+        <button
+          v-if="!automaticCamera"
+          type="button"
+          :disabled="!enabled && !starting"
+          @click="stop()"
+        >
+          Hentikan
+        </button>
+        <button v-else-if="!enabled && !starting" type="button" @click="restartAutomaticCamera">
+          Coba lagi
+        </button>
+        <button type="button" @click="fullscreen">
+          {{ fullscreenActive ? 'Keluar layar penuh' : 'Layar penuh' }}
+        </button>
+        <button v-if="kioskMode" type="button" class="capture-exit" @click="emit('exit')">
+          Ganti layar
+        </button>
+        <label v-if="automaticCamera || cameras.length > 1"
           >Kamera
-          <select v-model="cameraId" :disabled="enabled || starting">
+          <select
+            v-model="cameraId"
+            :disabled="starting || scanning || (!automaticCamera && enabled)"
+            data-testid="browser-camera-selector"
+            @change="changeCamera"
+          >
             <option value="">Otomatis</option>
             <option
-              v-for="(camera, index) in cameras"
+              v-for="(camera, index) in selectableCameras"
               :key="camera.deviceId"
               :value="camera.deviceId"
             >
@@ -502,7 +633,7 @@ onBeforeUnmount(() => {
           </select>
         </label>
       </div>
-      <label v-if="!diagnosticOnly && !diagnosticMode"
+      <label v-if="!diagnosticOnly && !diagnosticMode && !kioskMode"
         ><input v-model="autoScan" type="checkbox" :disabled="scanning" /> Pindai otomatis satu
         peserta pada satu waktu</label
       >
@@ -525,15 +656,46 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
+        <div v-if="kioskMode" class="capture-session">
+          <p class="eyebrow">{{ sessionId ? 'SESI PRESENSI AKTIF' : 'MENUNGGU SESI' }}</p>
+          <h2>{{ kioskContext || 'Presensi Praktikum' }}</h2>
+          <p v-if="kioskStats">{{ kioskStats }}</p>
+        </div>
         <p class="eyebrow">
           {{ enabled ? 'KAMERA AKTIF' : starting ? 'MENYIAPKAN KAMERA' : 'KAMERA NONAKTIF' }}
         </p>
         <template v-if="diagnosticMode && enabled">
-          <h2>Uji kamera lokal</h2>
+          <h2>
+            {{
+              kioskMode
+                ? !sessionId
+                  ? 'Menunggu sesi'
+                  : !canOperate
+                    ? 'Petugas belum masuk'
+                    : capabilityLoading
+                      ? 'Memeriksa kesiapan AI'
+                      : !available
+                        ? 'Presensi wajah belum aktif'
+                        : 'Menunggu persetujuan petugas'
+                : 'Preview kamera'
+            }}
+          </h2>
+          <p v-if="kioskMode && sessionId && !canOperate">
+            <RouterLink :to="{ name: 'login', query: { redirect: '/presensi' } }"
+              >Masuk sebagai petugas</RouterLink
+            >
+          </p>
+          <p v-else-if="kioskMode && sessionId && canOperate && !available && !capabilityLoading">
+            Gunakan presensi manual sampai AI siap.
+          </p>
           <p>
             {{
               landmarks.state.value === 'ready'
-                ? faceCount + ' wajah terdeteksi secara lokal.'
+                ? faceCount === 1
+                  ? 'Wajah terdeteksi.'
+                  : faceCount > 1
+                    ? 'Satu orang di depan kamera.'
+                    : 'Posisikan wajah di tengah.'
                 : 'Panduan wajah sedang disiapkan atau belum tersedia.'
             }}
           </p>
@@ -548,7 +710,7 @@ onBeforeUnmount(() => {
                 : landmarks.state.value === 'unavailable'
                   ? 'belum tersedia'
                   : 'sedang dimuat'
-            }}. Tidak mencatat presensi.
+            }}.
           </p>
           <button
             v-if="enabled && landmarks.state.value === 'unavailable'"
@@ -576,7 +738,9 @@ onBeforeUnmount(() => {
           <p v-else-if="!enabled && !starting && !error">
             {{
               diagnosticOnly
-                ? 'Tekan Uji kamera saja untuk memulai kembali.'
+                ? automaticCamera
+                  ? 'Izinkan kamera di browser jika diminta.'
+                  : 'Tekan Uji kamera saja untuk memulai kembali.'
                 : 'Aktifkan kamera secara manual untuk melanjutkan.'
             }}
           </p>
@@ -602,11 +766,11 @@ onBeforeUnmount(() => {
         >
           Siapkan peserta berikutnya
         </button>
-        <p class="capture-note">
+        <p v-if="!kioskMode" class="capture-note">
           {{
             diagnosticOnly || diagnosticMode
-              ? 'Uji lokal: gambar tetap di perangkat ini. Tidak ada foto yang dikirim dan tidak ada presensi yang dicatat.'
-              : 'Video lokal tidak direkam. Hanya frame terbatas dikirim untuk verifikasi; hasil berhasil harus dikonfirmasi oleh server.'
+              ? 'Tidak mencatat presensi.'
+              : 'Hasil presensi dikonfirmasi oleh server.'
           }}
         </p>
       </aside>
@@ -616,6 +780,10 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .capture-page {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 1rem;
   color: #14243a;
@@ -644,6 +812,8 @@ onBeforeUnmount(() => {
   color: #52667e;
 }
 .capture-controls {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   display: grid;
   gap: 0.75rem;
   background: white;
@@ -675,11 +845,14 @@ select {
   padding: 0.5rem;
 }
 .capture-workspace {
+  min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 2fr) minmax(14rem, 1fr);
   gap: 1rem;
 }
 .capture-video {
+  min-width: 0;
+  width: 100%;
   min-height: 220px;
   position: relative;
   background: #111d2e;
@@ -688,6 +861,8 @@ select {
   aspect-ratio: 4/3;
 }
 video {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
@@ -708,6 +883,7 @@ video {
   color: #c2d1e6;
 }
 .capture-result {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -751,10 +927,67 @@ video {
 }
 @media (max-width: 760px) {
   .capture-workspace {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .capture-page {
     padding: 0.5rem;
+  }
+}
+.capture-session {
+  display: grid;
+  gap: 0.4rem;
+  width: 100%;
+  border-bottom: 1px solid currentColor;
+  padding-bottom: 1rem;
+  margin-bottom: 0.5rem;
+}
+.capture-session h2 {
+  font-size: 1rem;
+}
+.capture-page--kiosk {
+  background: transparent;
+  color: #f1f5f9;
+  padding: 0;
+}
+.capture-page--kiosk .capture-controls,
+.capture-page--kiosk .capture-result {
+  background: #142c43;
+  border-color: #284158;
+  color: #f1f5f9;
+}
+.capture-page--kiosk .eyebrow {
+  color: #b6cbdc;
+}
+.capture-page--kiosk .capture-result.success h2,
+.capture-page--kiosk .capture-result.success strong {
+  color: #8fe8b4;
+}
+.capture-page--kiosk .capture-result a {
+  color: #bce8ff;
+}
+.capture-page--kiosk button {
+  background: #d9f2eb;
+  color: #123c3c;
+}
+.capture-page--kiosk .capture-video {
+  aspect-ratio: 16/9;
+}
+.capture-buttons label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+.capture-buttons select {
+  min-width: 0;
+  max-width: min(16rem, 100%);
+}
+@media (max-width: 420px) {
+  .capture-buttons label {
+    width: 100%;
+  }
+  .capture-buttons select {
+    flex: 1;
   }
 }
 </style>

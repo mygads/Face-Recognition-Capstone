@@ -628,7 +628,7 @@ test('kiosk expires on time when rotation remains pending', async ({ page }) => 
   }
 })
 
-test('Web Central public display uses only the browser camera and sends staff to a protected session', async ({
+test('Web Central public kiosk auto-starts one camera and never grants a guest a capture lease', async ({
   page,
 }) => {
   const snapshot = {
@@ -713,15 +713,14 @@ test('Web Central public display uses only the browser camera and sends staff to
   })
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto('/presensi')
-  await expect(page.getByTestId('display-open-staff')).toHaveAttribute('href', '/app/sessions')
+  await expect(page.getByTestId('display-open-staff')).toHaveCount(0)
   await expect(page.getByTestId('display-open-preview')).toHaveAttribute(
     'href',
     '/presensi?preview=1',
   )
   // Local preview must work without a PIN or a staff session.
   await page.getByTestId('display-open-preview').click()
-  await expect(page.getByRole('heading', { name: 'Uji kamera browser' })).toBeVisible()
-  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
+  await expect(page.getByRole('heading', { name: 'Preview Kamera', exact: true })).toBeVisible()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect
     .poll(() => page.locator('video').evaluate((v) => (v as HTMLVideoElement).videoWidth))
@@ -731,35 +730,212 @@ test('Web Central public display uses only the browser camera and sends staff to
   expect(forbiddenRequests).toEqual([])
   await expect(page.getByText('Kamera yang Diizinkan')).toHaveCount(0)
   await page.getByTestId('display-pin-input').fill('1234')
-  await page.getByRole('button', { name: 'Tampilkan rekap' }).click()
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByTestId('display-board')).toBeVisible()
   await expect(page.getByTestId('display-agent-video')).toHaveCount(0)
   await expect(page.getByText('Stream Lab Terputus')).toHaveCount(0)
   await expect(page.getByTestId('display-local-network-guidance')).toHaveCount(0)
   await expect(page.getByTestId('display-guide-toggle')).toHaveCount(0)
-  await page.getByTestId('display-browser-camera-start').click()
-  await expect(page.getByTestId('display-local-video')).toBeVisible()
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect
-    .poll(() =>
-      page.getByTestId('display-local-video').evaluate((v) => (v as HTMLVideoElement).videoWidth),
-    )
+    .poll(() => page.locator('video').evaluate((v) => (v as HTMLVideoElement).videoWidth))
     .toBe(640)
-  await expect(page.getByText('Preview lokal saja. Tidak mencatat presensi.')).toBeVisible()
+  await expect(page.locator('video')).toHaveCount(1)
+  await expect(page.getByTestId('browser-camera-selector')).toBeVisible()
+  await expect(page.getByText('Petugas belum masuk')).toBeVisible()
+  await expect(page.getByTestId('display-staff-capture')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Hentikan', exact: true })).toHaveCount(0)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(
     true,
   )
-  await page.getByTestId('display-browser-camera-stop').click()
-  await expect(page.getByTestId('display-local-video')).toHaveCount(0)
-  await page.getByTestId('display-browser-camera-start').click()
-  await expect(page.getByTestId('display-local-video')).toBeVisible()
-  await expect(page.getByTestId('display-staff-capture')).toHaveAttribute(
-    'href',
-    '/app/sessions/session-browser/capture',
-  )
   expect(forbiddenRequests).toEqual([])
-  await page.getByTestId('display-staff-capture').click()
+  await page.getByRole('link', { name: 'Masuk sebagai petugas' }).click()
   await expect(page).toHaveURL(/\/auth\/login\?redirect=/)
   expect(forbiddenRequests).toEqual([])
+})
+
+test('approved supervised Web Central kiosk records via server on the same screen', async ({
+  page,
+}) => {
+  const snapshot = {
+    laboratory_id: 'lab-browser',
+    laboratory_name: 'Lab Browser',
+    session_id: 'session-browser',
+    subject: 'Praktikum Uji',
+    class_name: 'Kelas Uji',
+    status: 'active',
+    opened_at: new Date().toISOString(),
+    present_count: 0,
+    late_count: 0,
+    total_roster: 10,
+    students: [],
+  }
+  const forbiddenRequests: string[] = []
+  page.on('request', (request) => {
+    if (
+      request.url().includes('127.0.0.1:8765') ||
+      request.url().includes('/browser-capture/leases')
+    )
+      forbiddenRequests.push(request.url())
+  })
+  await page.route('**/api/v1/public/display-profile', (route) =>
+    route.fulfill({ json: { deployment_profile: 'AI_WEB_CENTRAL' } }),
+  )
+  await page.route('**/api/v1/public/laboratories', (route) =>
+    route.fulfill({ json: [{ id: 'lab-browser', code: 'LAB-1', name: 'Lab Browser' }] }),
+  )
+  await page.route('**/api/v1/public/display/session', (route) =>
+    route.fulfill({
+      json: {
+        display_token: 'synthetic-browser-display-token',
+        expires_in_seconds: 3600,
+        snapshot,
+      },
+    }),
+  )
+  await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/display/stream', (route) =>
+    route.fulfill({
+      contentType: 'text/event-stream',
+      body:
+        'event: snapshot\ndata: ' +
+        JSON.stringify({
+          ...snapshot,
+          server_time: new Date().toISOString(),
+          spotlight: null,
+        }) +
+        '\n\n',
+    }),
+  )
+  await page.route('**/api/v1/auth/refresh', (route) =>
+    route.fulfill({
+      json: {
+        access_token: 'synthetic-operator',
+        token_type: 'bearer',
+        expires_in_seconds: 900,
+        password_change_required: false,
+      },
+    }),
+  )
+  await page.route('**/api/v1/auth/me', (route) =>
+    route.fulfill({
+      json: {
+        id: 'synthetic-admin',
+        email: 'operator@example.test',
+        full_name: 'Synthetic Operator',
+        roles: ['ADMIN'],
+        permissions: ['session_operate'],
+        must_change_password: false,
+      },
+    }),
+  )
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: async () => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 640
+        canvas.height = 480
+        const context = canvas.getContext('2d')!
+        let n = 0
+        const draw = () => {
+          context.fillStyle = 'hsl(' + (n++ % 360) + ',70%,50%)'
+          context.fillRect(0, 0, 640, 480)
+        }
+        draw()
+        const stream = canvas.captureStream(20)
+        const timer = setInterval(draw, 50)
+        for (const track of stream.getTracks()) {
+          const original = track.stop.bind(track)
+          track.stop = () => {
+            clearInterval(timer)
+            original()
+          }
+        }
+        return stream
+      },
+    })
+  })
+
+  await page.route('**/api/v1/browser-capture/capabilities', (route) =>
+    route.fulfill({
+      json: { deployment_profile: 'AI_WEB_CENTRAL', enabled: true, consent_required: true },
+    }),
+  )
+  let leases = 0
+  let attempts = 0
+  let revoked = 0
+  await page.route('**/api/v1/browser-capture/leases', async (route) => {
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({
+      session_id: snapshot.session_id,
+      supervised: true,
+    })
+    leases++
+    await route.fulfill({
+      status: 201,
+      json: {
+        id: 'lease-test',
+        station_id: 'station-test',
+        session_id: snapshot.session_id,
+        frames_per_attempt: 3,
+        expires_at: new Date(Date.now() + 300000).toISOString(),
+      },
+    })
+  })
+  await page.route('**/api/v1/browser-capture/leases/lease-test', async (route) => {
+    expect(route.request().method()).toBe('DELETE')
+    revoked++
+    await route.fulfill({ status: 204, body: '' })
+  })
+  await page.route('**/api/v1/browser-capture/leases/lease-test/attempts/*', async (route) => {
+    attempts++
+    expect(route.request().method()).toBe('POST')
+    const body = route.request().postDataBuffer()
+    expect(body && body.readUInt32BE(0)).toBe(3)
+    await route.fulfill({
+      json: {
+        attempt_id: 'synthetic-attempt',
+        outcome: 'recorded',
+        student_name: 'Siswa Sintetis',
+        student_number: 'S-001',
+        status: 'present',
+        attendance_at: new Date().toISOString(),
+      },
+    })
+  })
+  // Synthetic visual signal and server response; never use student photos.
+  await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `self.addEventListener('message', ({data}) => {
+      if(data.type === 'initialize') self.postMessage({type:'ready',delegate:'CPU'});
+      if(data.type === 'frame') {
+        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        data.bitmap.close();
+      }
+    });`,
+    }),
+  )
+  await page.goto('/presensi')
+  await page.getByTestId('display-pin-input').fill('1234')
+  await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByText('Menunggu persetujuan petugas')).toBeVisible()
+  expect(leases).toBe(0)
+  expect(attempts).toBe(0)
+  const consent = page.getByRole('checkbox', { name: /pemindaian diawasi/ })
+  await consent.check()
+  await expect.poll(() => leases).toBe(1)
+  await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
+  await expect(page.getByRole('heading', { name: 'Presensi berhasil' })).toBeVisible()
+  expect(attempts).toBe(1)
+  await consent.uncheck()
+  await expect.poll(() => revoked).toBe(1)
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByText('Siswa Sintetis', { exact: true })).toHaveCount(0)
+  expect(page.url()).toContain('/presensi')
+  expect(forbiddenRequests.filter((url) => url.includes('127.0.0.1:8765'))).toEqual([])
 })
 
 test('unknown public display profile fails closed without contacting the native camera', async ({

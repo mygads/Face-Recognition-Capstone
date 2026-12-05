@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed,
+  defineAsyncComponent,
+  nextTick,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+  watch,
+} from 'vue'
 import { RouterLink } from 'vue-router'
 import CameraFrame from '../components/CameraFrame.vue'
 import { useFaceLandmarks } from '../composables/useFaceLandmarks'
@@ -36,6 +44,7 @@ import {
 } from '../api/client'
 
 const props = withDefaults(defineProps<{ browserMode?: boolean }>(), { browserMode: false })
+const BrowserKiosk = defineAsyncComponent(() => import('./BrowserCaptureView.vue'))
 const DISPLAY_SESSION_STORAGE_KEY = 'presensi.display_session.v1'
 
 interface PersistedDisplaySession {
@@ -1755,13 +1764,6 @@ onBeforeUnmount(() => {
           <p class="kiosk__desc">Gunakan kamera HP, tablet, atau laptop.</p>
           <div class="kiosk__browser-actions">
             <RouterLink
-              class="kiosk__browser-primary"
-              :to="{ name: 'sessions' }"
-              data-testid="display-open-staff"
-            >
-              Buka sesi presensi
-            </RouterLink>
-            <RouterLink
               class="kiosk__browser-secondary"
               :to="{ name: 'presensi', query: { preview: '1' } }"
               data-testid="display-open-preview"
@@ -1769,9 +1771,6 @@ onBeforeUnmount(() => {
               Uji kamera
             </RouterLink>
           </div>
-          <p class="kiosk__note">
-            Petugas masuk untuk mencatat presensi. Gunakan PIN di samping untuk layar rekap.
-          </p>
         </template>
         <template v-else>
           <p class="kiosk__eyebrow">Kiosk mandiri · tanpa login staf</p>
@@ -1792,7 +1791,7 @@ onBeforeUnmount(() => {
         </template>
       </div>
       <div class="kiosk__activate-card" data-testid="display-activate-card">
-        <h2>{{ browserMode ? 'Aktivasi layar rekap' : 'Aktivasi petugas' }}</h2>
+        <h2>Aktivasi petugas</h2>
         <form @submit.prevent="submit">
           <fieldset class="kiosk__field" :disabled="isLoadingDisplay">
             <legend>Laboratorium Penempatan <span aria-hidden="true">*</span></legend>
@@ -1904,13 +1903,7 @@ onBeforeUnmount(() => {
             :disabled="isLoadingDisplay || !hasVerifiedSelection"
             class="kiosk__cta"
           >
-            {{
-              isLoadingDisplay
-                ? 'Memuat...'
-                : browserMode
-                  ? 'Tampilkan rekap'
-                  : 'Mulai Layar Presensi'
-            }}
+            {{ isLoadingDisplay ? 'Memuat...' : 'Mulai Layar Presensi' }}
           </UiButton>
           <UiButton
             variant="secondary"
@@ -1951,7 +1944,15 @@ onBeforeUnmount(() => {
       aria-label="Layar presensi kiosk"
       data-testid="display-board"
     >
-      <div class="kiosk__stage">
+      <BrowserKiosk
+        v-if="browserMode"
+        kiosk-mode
+        :kiosk-session-id="browserSessionActive ? live?.session_id || '' : ''"
+        :kiosk-context="sessionDetailsLabel"
+        :kiosk-stats="sessionStatsLabel"
+        @exit="resetSession"
+      />
+      <div v-else class="kiosk__stage">
         <div class="kiosk__camera" aria-label="Bingkai kamera">
           <p class="kiosk__camera-badge">
             <span

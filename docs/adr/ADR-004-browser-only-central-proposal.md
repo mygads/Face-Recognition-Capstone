@@ -404,3 +404,18 @@ remain unchanged. All three deployment profiles stay mutually exclusive.
 Research findings guide the design; none establishes the project's actual
 biometric accuracy, throughput or transport ranking. Those require a
 controlled pilot and load test. No new profile runtime code changed.
+
+
+## Kiosk integration follow-up
+
+In Web Central the PIN-activated /presensi board embeds the existing browser
+capture station; it no longer sends the operator to a separate capture page.
+The public preview and authenticated camera preview share automatic local
+camera acquisition and device selection. Visibility loss and navigation
+release tracks. The existing /capture route remains a compatibility entrypoint.
+A display PIN is still read-only: a server-approved active session,
+authenticated scoped operator and explicit supervision consent are required
+before the browser requests a capture lease. Public diagnostics never submit
+frames. Identity receipts are rendered only from the confirmed server result.
+Operational biometric approval and scoped, non-recording identity preview
+remain separate acceptance gates.

@@ -67,7 +67,10 @@ async function prepare(page: Page, denied = false, profile?: string, origin = ''
   await page.goto(origin + (profile ? '/app/camera-preview' : '/app/browser-camera-test'))
   if (!profile || profile === 'AI_WEB_CENTRAL')
     await expect(
-      page.getByRole('heading', { name: 'Uji kamera browser', exact: true }),
+      page.getByRole('heading', {
+        name: profile ? 'Preview Kamera' : 'Uji kamera browser',
+        exact: true,
+      }),
     ).toBeVisible()
   return captureRequests
 }
@@ -103,12 +106,32 @@ test('denied camera remains inactive and does not call capture API', async ({ pa
   expect(requests).toEqual([])
 })
 
-test('preview menu selects Web Central diagnostics without creating a lease', async ({ page }) => {
+test('preview menu auto-starts Web Central diagnostics and supports switching devices', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: async () => [
+        { deviceId: 'test-front', kind: 'videoinput', label: 'Front camera' },
+        { deviceId: 'test-rear', kind: 'videoinput', label: 'Rear camera' },
+      ],
+    })
+  })
   const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
-  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Uji kamera saja' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Hentikan', exact: true })).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Pindai peserta' })).toHaveCount(0)
-  await page.getByRole('button', { name: 'Hentikan', exact: true }).click()
+  const picker = page.getByTestId('browser-camera-selector')
+  await expect(picker.locator('option')).toHaveCount(3)
+  await picker.selectOption('test-rear')
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(picker).toHaveValue('test-rear')
+  await simulateVisibility(page, true)
+  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
+  await simulateVisibility(page, false)
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   expect(requests).toEqual([])
 })
 
@@ -160,15 +183,12 @@ test('production CSP permits actual landmark worker and synthetic camera frames'
   const policy = response.headers()['content-security-policy']
   expect(policy).toContain("default-src 'self'")
   expect(policy).toContain("'wasm-unsafe-eval'")
-  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
   await expect(page.getByText('Landmark: siap.', { exact: false })).toBeVisible({
     timeout: 45_000,
   })
   await expect
     .poll(() => page.locator('video').evaluate((v) => (v as HTMLVideoElement).videoWidth))
     .toBe(640)
-  await page.getByRole('button', { name: 'Hentikan', exact: true }).click()
-  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
   const violations = await page.evaluate(
     () => (window as Window & { __qaCspViolations?: string[] }).__qaCspViolations,
   )
@@ -213,13 +233,10 @@ test('Apple mobile compatibility path initializes real CPU model and processes l
     !canSimulateCamera,
     'This desktop test engine has no camera/media stream API; the separate WebKit model test still runs.',
   )
-  await page.getByRole('button', { name: 'Uji kamera saja' }).click()
   const status = page.getByTestId('browser-landmark-status')
   await expect(status).toContainText('Landmark: siap.', { timeout: 60_000 })
   await expect(status).toHaveAttribute('data-frame-ready', 'true', { timeout: 30_000 })
   expect(workers.filter((url) => url.includes('faceLandmarker'))).toEqual([])
-  await page.getByRole('button', { name: 'Hentikan', exact: true }).click()
-  await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
   expect(requests).toEqual([])
 })
 
@@ -316,16 +333,14 @@ async function waitForPermissionRequest(page: Page) {
 test('idle preview ignores visibility changes and shows one clear local-only instruction', async ({
   page,
 }) => {
-  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  const requests = await prepare(page)
   await simulateVisibility(page, true)
   await simulateVisibility(page, false)
   await expect(
     page.getByRole('heading', { name: 'Aktifkan kamera untuk memulai.', exact: true }),
   ).toBeVisible()
   await expect(page.getByText('Aktifkan kamera untuk memulai.', { exact: true })).toHaveCount(1)
-  await expect(
-    page.getByText('Uji lokal: gambar tetap di perangkat ini.', { exact: false }),
-  ).toBeVisible()
+  await expect(page.getByText('Tidak mencatat presensi.', { exact: true })).toBeVisible()
   await expect(page.getByText('Kamera dihentikan untuk menjaga privasi.')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Uji kamera saja' })).toBeEnabled()
   expect(requests).toEqual([])
@@ -335,7 +350,7 @@ test('permission dialog may briefly hide mobile preview without cancelling start
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  const requests = await prepare(page)
   await deferCameraPermission(page)
   await page.getByRole('button', { name: 'Uji kamera saja' }).click()
   await waitForPermissionRequest(page)
@@ -364,7 +379,7 @@ test('permission dialog may briefly hide mobile preview without cancelling start
 
 for (const cancellation of ['hidden', 'pagehide', 'manual'] as const) {
   test('late permission result is released after ' + cancellation, async ({ page }) => {
-    const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+    const requests = await prepare(page)
     await deferCameraPermission(page)
     await page.getByRole('button', { name: 'Uji kamera saja' }).click()
     await waitForPermissionRequest(page)
@@ -393,7 +408,7 @@ for (const cancellation of ['hidden', 'pagehide', 'manual'] as const) {
 }
 
 test('device enumeration failure does not stop a functioning preview', async ({ page }) => {
-  const requests = await prepare(page, false, 'AI_WEB_CENTRAL')
+  const requests = await prepare(page)
   await page.evaluate(() => {
     Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
       configurable: true,
