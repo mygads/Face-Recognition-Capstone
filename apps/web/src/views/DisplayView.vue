@@ -1729,9 +1729,39 @@ onBeforeUnmount(() => {
           <small>Layar Kiosk Siswa · SMA Taruna Nusantara Kampus Cimahi</small>
         </span>
       </div>
-      <div class="kiosk__clock">
-        <strong>{{ clockWib }} <small>WIB</small></strong>
-        <small>{{ dateLine }}</small>
+      <div class="kiosk__top-right">
+        <div
+          v-show="browserMode && display && !isRestoringDisplay && !isFullscreen"
+          class="kiosk__top-actions"
+        >
+          <div id="web-kiosk-camera-controls" class="kiosk__camera-controls"></div>
+          <button
+            type="button"
+            class="kiosk__header-button"
+            data-testid="web-kiosk-fullscreen-open"
+            @click="toggleFullscreen"
+          >
+            Layar penuh
+          </button>
+          <button type="button" class="kiosk__header-button" @click="resetSession">
+            Ganti layar
+          </button>
+        </div>
+        <div class="kiosk__clock">
+          <strong>{{ clockWib }} <small>WIB</small></strong>
+          <small>{{ dateLine }}</small>
+        </div>
+        <button
+          v-if="browserMode && isFullscreen"
+          type="button"
+          class="kiosk__header-button kiosk__fullscreen-close"
+          aria-label="Keluar layar penuh"
+          title="Keluar layar penuh"
+          data-testid="web-kiosk-fullscreen-close"
+          @click="toggleFullscreen"
+        >
+          <span aria-hidden="true">?</span>
+        </button>
       </div>
     </header>
 
@@ -1940,6 +1970,7 @@ onBeforeUnmount(() => {
       v-else
       ref="displayBoard"
       class="kiosk__board"
+      :class="{ 'kiosk__board--web': browserMode }"
       tabindex="-1"
       aria-label="Layar presensi kiosk"
       data-testid="display-board"
@@ -1950,7 +1981,6 @@ onBeforeUnmount(() => {
         :kiosk-session-id="browserSessionActive ? live?.session_id || '' : ''"
         :kiosk-context="sessionDetailsLabel"
         :kiosk-stats="sessionStatsLabel"
-        @exit="resetSession"
       />
       <div v-else class="kiosk__stage">
         <div class="kiosk__camera" aria-label="Bingkai kamera">
@@ -2411,6 +2441,37 @@ onBeforeUnmount(() => {
 }
 .kiosk__dot--idle {
   background: #fbbf24;
+}
+.kiosk__top-right,
+.kiosk__top-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+.kiosk__header-button {
+  font: inherit;
+  font-size: 0.85rem;
+  background: #e6f7f6;
+  color: #123c3c;
+  border: 0;
+  border-radius: 8px;
+  min-height: 40px;
+  padding: 0.55rem 0.8rem;
+  cursor: pointer;
+}
+.kiosk__fullscreen-close {
+  font-size: 1.6rem;
+  line-height: 1;
+  width: 40px;
+  padding: 0;
+}
+.kiosk__board--web {
+  min-height: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
 }
 .kiosk__clock {
   text-align: right;

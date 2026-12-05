@@ -28,7 +28,6 @@ const props = defineProps<{
   kioskContext?: string
   kioskStats?: string
 }>()
-const emit = defineEmits<{ exit: [] }>()
 const route = useRoute()
 const auth = useAuthStore()
 const sessionId = computed(() =>
@@ -84,8 +83,23 @@ const scanning = ref(false)
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
 const cameraId = ref('')
-const selectableCameras = computed(() => cameras.value.filter((camera) => Boolean(camera.deviceId)))
+const selectableCameras = computed(() => {
+  const ids = new Set<string>()
+  return cameras.value.filter((camera) => {
+    if (
+      !camera.deviceId ||
+      ['default', 'communications'].includes(camera.deviceId) ||
+      ids.has(camera.deviceId)
+    )
+      return false
+    ids.add(camera.deviceId)
+    return true
+  })
+})
 const fullscreenActive = ref(false)
+const showCameraPicker = computed(
+  () => !fullscreenActive.value && selectableCameras.value.length > 1,
+)
 const error = ref('')
 const notice = ref('Aktifkan kamera untuk memulai.')
 const receipt = shallowRef<CaptureReceipt | null>(null)
@@ -640,6 +654,7 @@ async function refreshCapabilities() {
   }
 }
 onMounted(() => {
+  syncFullscreen()
   document.addEventListener('visibilitychange', visibilityChanged)
   document.addEventListener('fullscreenchange', syncFullscreen)
   window.addEventListener('pagehide', pageHidden)
@@ -667,7 +682,18 @@ onBeforeUnmount(() => {
 
 <template>
   <section ref="station" class="capture-page" :class="{ 'capture-page--kiosk': kioskMode }">
-    <header v-if="!kioskMode" class="capture-header">
+    <button
+      v-if="!kioskMode && fullscreenActive"
+      type="button"
+      class="capture-fullscreen-close"
+      aria-label="Keluar layar penuh"
+      title="Keluar layar penuh"
+      data-testid="browser-fullscreen-close"
+      @click="fullscreen"
+    >
+      <span aria-hidden="true">?</span>
+    </button>
+    <header v-if="!kioskMode && !fullscreenActive" class="capture-header">
       <div>
         <p class="eyebrow">AI WEB CENTRAL</p>
         <h1>
@@ -698,7 +724,16 @@ onBeforeUnmount(() => {
       >
       <RouterLink v-else :to="{ name: 'sessions' }">Kembali ke sesi</RouterLink>
     </header>
-    <div class="capture-controls">
+    <div
+      v-if="
+        !automaticCamera ||
+        (!kioskMode && !fullscreenActive) ||
+        (canPreviewIdentity && identityPreviewReady) ||
+        (kioskMode && sessionId && canOperate && available) ||
+        (!enabled && !starting)
+      "
+      class="capture-controls"
+    >
       <label v-if="canPreviewIdentity && identityPreviewReady">
         <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-consent" />
         Pemeriksaan identitas diawasi dan telah disetujui.
@@ -735,18 +770,21 @@ onBeforeUnmount(() => {
         <button v-else-if="!enabled && !starting" type="button" @click="restartAutomaticCamera">
           Coba lagi
         </button>
-        <button type="button" @click="fullscreen">
-          {{ fullscreenActive ? 'Keluar layar penuh' : 'Layar penuh' }}
+        <button
+          v-if="!kioskMode && !fullscreenActive"
+          type="button"
+          data-testid="browser-fullscreen-open"
+          @click="fullscreen"
+        >
+          Layar penuh
         </button>
-        <button v-if="kioskMode" type="button" class="capture-exit" @click="emit('exit')">
-          Ganti layar
-        </button>
-        <label v-if="automaticCamera || cameras.length > 1"
-          >Kamera
+        <label v-if="!kioskMode && showCameraPicker" class="capture-camera-picker">
+          Kamera
           <select
             v-model="cameraId"
             :disabled="starting || scanning || (!automaticCamera && enabled)"
             data-testid="browser-camera-selector"
+            aria-label="Pilih kamera"
             @change="changeCamera"
           >
             <option value="">Otomatis</option>
@@ -765,6 +803,27 @@ onBeforeUnmount(() => {
         peserta pada satu waktu</label
       >
     </div>
+    <Teleport v-if="kioskMode" to="#web-kiosk-camera-controls">
+      <label v-if="showCameraPicker" class="capture-camera-picker">
+        Kamera
+        <select
+          v-model="cameraId"
+          :disabled="starting || scanning || (!automaticCamera && enabled)"
+          data-testid="browser-camera-selector"
+          aria-label="Pilih kamera"
+          @change="changeCamera"
+        >
+          <option value="">Otomatis</option>
+          <option
+            v-for="(camera, index) in selectableCameras"
+            :key="camera.deviceId"
+            :value="camera.deviceId"
+          >
+            {{ camera.label || 'Kamera ' + (index + 1) }}
+          </option>
+        </select>
+      </label>
+    </Teleport>
     <p v-if="error" class="capture-error" role="alert">{{ error }}</p>
     <div class="capture-workspace">
       <div class="capture-video">
@@ -839,7 +898,7 @@ onBeforeUnmount(() => {
               <small>Hasil pemeriksaan terakhir. Tidak mencatat presensi.</small>
             </template>
             <p v-else-if="!identityPreviewReady && !capabilityLoading">
-              Pengenalan identitas belum siap.
+              Pengenalan identitas belum diaktifkan. Kamera tetap dapat diuji.
             </p>
             <p v-else-if="identityPreviewReady && !previewAgreed">
               Konfirmasi pengawasan untuk mengenali identitas.
@@ -857,6 +916,7 @@ onBeforeUnmount(() => {
           </div>
           <p
             data-testid="browser-landmark-status"
+            :class="{ 'capture-sr-only': automaticCamera && landmarks.state.value === 'ready' }"
             :data-frame-ready="landmarks.frameSize.value.width > 0"
           >
             Landmark:
@@ -1077,9 +1137,85 @@ video {
   border-radius: 8px;
 }
 .capture-page:fullscreen {
-  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  overflow: hidden;
   border-radius: 0;
-  padding: 1.5rem;
+  padding: 3.5rem 1rem 1rem;
+}
+.capture-page:fullscreen .capture-workspace,
+.capture-page--kiosk .capture-workspace {
+  flex: 1;
+  min-height: 0;
+}
+.capture-page:fullscreen .capture-video,
+.capture-page--kiosk .capture-video {
+  aspect-ratio: auto;
+  min-height: 0;
+  height: 100%;
+}
+.capture-page--kiosk {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.capture-fullscreen-close {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  font-size: 1.65rem;
+  line-height: 1;
+  background: #e2e8f0;
+  color: #14243a;
+}
+.capture-camera-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  font-size: 0.875rem;
+}
+.capture-camera-picker select {
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  background: white;
+  color: #14243a;
+  padding: 0.55rem 0.7rem;
+  max-width: min(16rem, 100%);
+}
+.capture-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@media (max-width: 760px) {
+  .capture-page:fullscreen {
+    overflow: auto;
+  }
+  .capture-page:fullscreen .capture-workspace,
+  .capture-page--kiosk .capture-workspace {
+    flex: none;
+  }
+  .capture-page:fullscreen .capture-video,
+  .capture-page--kiosk .capture-video {
+    aspect-ratio: 4/3;
+    height: auto;
+  }
 }
 @media (max-width: 760px) {
   .capture-workspace {
@@ -1124,9 +1260,6 @@ video {
 .capture-page--kiosk button {
   background: #d9f2eb;
   color: #123c3c;
-}
-.capture-page--kiosk .capture-video {
-  aspect-ratio: 16/9;
 }
 .capture-buttons label {
   display: flex;

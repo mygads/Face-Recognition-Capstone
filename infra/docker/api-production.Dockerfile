@@ -23,7 +23,7 @@ RUN python -m pip install --no-cache-dir --constraint /tmp/runtime-constraints.t
 
 # Committed migration sources are not secrets. Normalize them inside the
 # image even when the source release was extracted under a restrictive umask.
-RUN chmod a+r /opt/presensi/apps/api/alembic.ini \
+RUN chmod a+r /opt/presensi/apps/api/alembic.ini /opt/presensi/apps/api/pyproject.toml \
     && chmod -R a+rX /opt/presensi/apps/api/migrations
 
 WORKDIR /opt/presensi/apps/api

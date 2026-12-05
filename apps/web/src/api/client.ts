@@ -111,12 +111,18 @@ export function configureApiAuth(handlers: ApiAuthHandlers): void {
 const authMiddleware: Middleware = {
   onRequest({ request }) {
     const token = authHandlers.getAccessToken()
-    if (token) request.headers.set('Authorization', `Bearer ${token}`)
+    if (
+      token &&
+      !request.headers.has('Authorization') &&
+      !new URL(request.url).pathname.startsWith('/api/v1/public/')
+    )
+      request.headers.set('Authorization', `Bearer ${token}`)
     return request
   },
   onResponse({ response, schemaPath }) {
     if (
       response.status === 401 &&
+      !schemaPath.startsWith('/api/v1/public/') &&
       !['/api/v1/auth/login', '/api/v1/auth/refresh', '/api/v1/auth/logout'].includes(schemaPath)
     ) {
       authHandlers.onUnauthorized()

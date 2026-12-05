@@ -644,6 +644,7 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
     total_roster: 10,
     students: [],
   }
+  let pinActivations = 0
   const forbiddenRequests: string[] = []
   page.on('request', (request) => {
     if (
@@ -658,15 +659,16 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
   await page.route('**/api/v1/public/laboratories', (route) =>
     route.fulfill({ json: [{ id: 'lab-browser', code: 'LAB-1', name: 'Lab Browser' }] }),
   )
-  await page.route('**/api/v1/public/display/session', (route) =>
-    route.fulfill({
+  await page.route('**/api/v1/public/display/session', (route) => {
+    pinActivations++
+    return route.fulfill({
       json: {
         display_token: 'synthetic-browser-display-token',
         expires_in_seconds: 3600,
         snapshot,
       },
-    }),
-  )
+    })
+  })
   await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
   await page.route('**/api/v1/public/display/stream', (route) =>
     route.fulfill({
@@ -685,6 +687,13 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
     route.fulfill({ status: 401, json: { error: { code: 'unauthenticated' } } }),
   )
   await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: async () => [
+        { deviceId: 'front', kind: 'videoinput', label: 'Front camera' },
+        { deviceId: 'rear', kind: 'videoinput', label: 'Rear camera' },
+      ],
+    })
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
       value: async () => {
@@ -742,6 +751,19 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
     .toBe(640)
   await expect(page.locator('video')).toHaveCount(1)
   await expect(page.getByTestId('browser-camera-selector')).toBeVisible()
+  await expect(page.locator('.kiosk__top').getByTestId('browser-camera-selector')).toBeVisible()
+  await page.getByTestId('web-kiosk-fullscreen-open').click()
+  await expect(page.getByTestId('web-kiosk-fullscreen-close')).toBeVisible()
+  await expect(page.getByTestId('browser-camera-selector')).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Ganti layar', exact: true })).not.toBeVisible()
+  await page.getByTestId('web-kiosk-fullscreen-close').click()
+  await expect(page.getByTestId('browser-camera-selector')).toBeVisible()
+  await page.reload()
+  await expect(page.getByTestId('display-board')).toBeVisible()
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('display-pin-input')).toHaveCount(0)
+  expect(pinActivations).toBe(1)
+
   await expect(page.getByText('Petugas belum masuk')).toBeVisible()
   await expect(page.getByTestId('display-staff-capture')).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Hentikan', exact: true })).toHaveCount(0)
@@ -793,7 +815,11 @@ test('approved supervised Web Central kiosk records via server on the same scree
       },
     }),
   )
-  await page.route('**/api/v1/public/display?*', (route) => route.fulfill({ json: snapshot }))
+  await page.route('**/api/v1/public/display?*', (route) => {
+    if (route.request().headers()['authorization'] !== 'Bearer synthetic-browser-display-token')
+      return route.fulfill({ status: 401, json: { error: { code: 'display_token_invalid' } } })
+    return route.fulfill({ json: snapshot })
+  })
   await page.route('**/api/v1/public/display/stream', (route) =>
     route.fulfill({
       contentType: 'text/event-stream',
@@ -922,6 +948,11 @@ test('approved supervised Web Central kiosk records via server on the same scree
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect(page.getByText('Menunggu persetujuan petugas')).toBeVisible()
+  await page.reload()
+  await expect(page.getByTestId('display-board')).toBeVisible()
+  await expect(page.getByText('Menunggu persetujuan petugas')).toBeVisible()
+  await expect(page.getByTestId('display-pin-input')).toHaveCount(0)
+
   expect(leases).toBe(0)
   expect(attempts).toBe(0)
   const consent = page.getByRole('checkbox', { name: /pemindaian diawasi/ })

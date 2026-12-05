@@ -140,11 +140,34 @@ test('preview menu auto-starts Web Central diagnostics and supports switching de
   await picker.selectOption('test-rear')
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect(picker).toHaveValue('test-rear')
+  await page.getByTestId('browser-fullscreen-open').click()
+  await expect(page.getByTestId('browser-fullscreen-close')).toBeVisible()
+  await expect(picker).toHaveCount(0)
+  await expect(page.getByTestId('browser-fullscreen-open')).toHaveCount(0)
+  await page.getByTestId('browser-fullscreen-close').click()
+  await expect(picker).toBeVisible()
+  await expect(picker).toHaveValue('test-rear')
+
   await simulateVisibility(page, true)
   await expect(page.getByText('KAMERA NONAKTIF', { exact: true })).toBeVisible()
   await simulateVisibility(page, false)
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   expect(requests).toEqual([])
+})
+
+test('single physical camera and default alias do not show a picker', async ({ page }) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      configurable: true,
+      value: async () => [
+        { deviceId: 'default', kind: 'videoinput', label: 'Default' },
+        { deviceId: 'only-camera', kind: 'videoinput', label: 'Single camera' },
+      ],
+    })
+  })
+  await prepare(page, false, 'AI_WEB_CENTRAL')
+  await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByTestId('browser-camera-selector')).toHaveCount(0)
 })
 
 test('legacy central preview states the actual limitation', async ({ page }) => {
@@ -195,7 +218,7 @@ test('production CSP permits actual landmark worker and synthetic camera frames'
   const policy = response.headers()['content-security-policy']
   expect(policy).toContain("default-src 'self'")
   expect(policy).toContain("'wasm-unsafe-eval'")
-  await expect(page.getByText('Landmark: siap.', { exact: false })).toBeVisible({
+  await expect(page.getByTestId('browser-landmark-status')).toContainText('siap', {
     timeout: 45_000,
   })
   await expect
