@@ -278,3 +278,17 @@ def test_kiosk_session_then_token_polling(
     token = opened.json()["display_token"]
     snap = get(f"/api/v1/public/kiosk-display?token={token}")
     assert snap.status_code == 200, snap.text
+
+
+@pytest.mark.parametrize(
+    ("mode", "profile"),
+    [("edge", "AI_EDGE"), ("central", "AI_CENTRAL"), ("web-central", "AI_WEB_CENTRAL")],
+)
+def test_public_display_profile_is_non_sensitive(
+    monkeypatch: pytest.MonkeyPatch, mode: str, profile: str
+) -> None:
+    monkeypatch.setenv("PRESENSI_LOCAL_AI_PROFILE", mode)
+    response = get("/api/v1/public/display-profile")
+    assert response.status_code == 200
+    assert response.json() == {"deployment_profile": profile}
+    assert response.headers["cache-control"] == "private, no-store"

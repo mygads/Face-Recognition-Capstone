@@ -18,7 +18,7 @@ import {
 import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
-const props = defineProps<{ previewOnly?: boolean }>()
+const props = defineProps<{ previewOnly?: boolean; publicPreview?: boolean }>()
 const route = useRoute()
 const auth = useAuthStore()
 const sessionId = computed(() => String(route.params.sessionId ?? ''))
@@ -460,6 +460,9 @@ onBeforeUnmount(() => {
       </div>
       <RouterLink v-if="!diagnosticOnly" :to="{ name: 'session-detail', params: { sessionId } }"
         >Kembali ke sesi / presensi manual</RouterLink
+      >
+      <RouterLink v-else-if="props.publicPreview" :to="{ name: 'presensi' }"
+        >Kembali ke layar presensi</RouterLink
       >
       <RouterLink v-else-if="props.previewOnly" :to="{ name: 'dashboard' }"
         >Kembali ke dashboard</RouterLink

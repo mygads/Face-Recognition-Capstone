@@ -2068,8 +2068,8 @@ describe('DisplayView kamera lokal', () => {
       vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) })),
     )
     FakeES.instances = []
-    const fakeTrack = { stop: vi.fn() }
-    const fakeStream = { getTracks: () => [fakeTrack] }
+    const fakeTrack = { stop: vi.fn(), addEventListener: vi.fn() }
+    const fakeStream = { getTracks: () => [fakeTrack], getVideoTracks: () => [fakeTrack] }
     Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true })
     const realMediaDevices = window.navigator.mediaDevices
     const getUserMedia = vi
@@ -2123,7 +2123,7 @@ describe('DisplayView kamera lokal', () => {
       await recovered.trigger('error')
       expect(getUserMedia).toHaveBeenCalledTimes(2)
       let grantLate!: (stream: typeof fakeStream) => void
-      const lateTrack = { stop: vi.fn() }
+      const lateTrack = { stop: vi.fn(), addEventListener: vi.fn() }
       getUserMedia.mockImplementationOnce(() => new Promise((resolve) => (grantLate = resolve)))
       const openDiagnostic = () =>
         w
@@ -2135,7 +2135,7 @@ describe('DisplayView kamera lokal', () => {
       await vi.advanceTimersByTimeAsync(1000)
       const recoveredAgain = w.get('[data-testid="display-agent-video"]')
       await recoveredAgain.trigger('load')
-      grantLate({ getTracks: () => [lateTrack] })
+      grantLate({ getTracks: () => [lateTrack], getVideoTracks: () => [lateTrack] })
       await flushPromises()
       expect(lateTrack.stop).toHaveBeenCalledOnce()
       expect(w.find('[data-testid="display-local-video"]').exists()).toBe(false)

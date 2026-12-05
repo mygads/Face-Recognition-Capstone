@@ -18,7 +18,7 @@ from typing import Annotated
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Cookie, Depends, Header, Query, Request
+from fastapi import APIRouter, Cookie, Depends, Header, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import Field
 from sqlalchemy import func, select
@@ -52,6 +52,7 @@ from presensi_api.db.models import (
     User,
 )
 from presensi_api.db.session import get_db_session, get_session_factory
+from presensi_api.deployment_profile import ProfileName, deployment_name
 from presensi_api.session_lifecycle import as_utc
 
 router = APIRouter(prefix="/public", tags=["public-display"])
@@ -81,6 +82,20 @@ def _resolve_display_token(
         if candidate and 16 <= len(candidate) <= 1024:
             return candidate
     raise ApiProblem(401, "display_token_invalid", "Sesi layar tidak valid.")
+
+
+class PublicDisplayProfile(ApiSchema):
+    deployment_profile: ProfileName
+
+
+@router.get(
+    "/display-profile",
+    response_model=PublicDisplayProfile,
+    summary="Get public display camera mode (no credentials or biometric data)",
+)
+def public_display_profile(response: Response) -> PublicDisplayProfile:
+    response.headers["Cache-Control"] = "no-store"
+    return PublicDisplayProfile(deployment_profile=deployment_name())
 
 
 class PublicLaboratory(ApiSchema):

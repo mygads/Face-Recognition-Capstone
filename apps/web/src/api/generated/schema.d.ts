@@ -1305,6 +1305,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/public/display-profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get public display camera mode (no credentials or biometric data) */
+        get: operations["public_display_profile_api_v1_public_display_profile_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/public/laboratories": {
         parameters: {
             query?: never;
@@ -3685,6 +3702,14 @@ export interface components {
             model_version: string;
             /** Roster */
             roster: components["schemas"]["SessionRosterStudentResponse"][];
+        };
+        /** PublicDisplayProfile */
+        PublicDisplayProfile: {
+            /**
+             * Deployment Profile
+             * @enum {string}
+             */
+            deployment_profile: "AI_EDGE" | "AI_CENTRAL" | "AI_WEB_CENTRAL";
         };
         /** PublicDisplayResponse */
         PublicDisplayResponse: {
@@ -18351,6 +18376,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    public_display_profile_api_v1_public_display_profile_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicDisplayProfile"];
                 };
             };
         };

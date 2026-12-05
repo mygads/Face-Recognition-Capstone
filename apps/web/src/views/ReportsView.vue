@@ -74,12 +74,6 @@ const loadingScheduleOptions = ref(false)
 const scheduleOptionsError = ref(false)
 const loadingSessionOptions = ref(false)
 const sessionOptionsError = ref(false)
-const scopeLabel = computed(() => {
-  const roles = auth.account?.roles ?? []
-  if (roles.includes('ADMIN')) return 'Cakupan: seluruh sekolah'
-  if (roles.includes('TEACHER')) return 'Cakupan: kelas yang ditugaskan kepada Anda'
-  return 'Cakupan: laboratorium dan kelas sesuai izin Anda'
-})
 function minutesLate(row: AttendanceReportRow): number | null {
   return row.minutes_late ?? null
 }
@@ -400,7 +394,9 @@ onMounted(async () => {
           variant="primary"
           type="button"
           :disabled="!canDownload"
-          :aria-describedby="canExport ? 'reports-export-scope' : undefined"
+          :aria-describedby="
+            canExport && (isLoading || hasUnappliedFilters) ? 'reports-export-scope' : undefined
+          "
           data-testid="export-csv"
           @click="exportReport('csv')"
         >
@@ -413,7 +409,9 @@ onMounted(async () => {
           variant="secondary"
           type="button"
           :disabled="!canDownload"
-          :aria-describedby="canExport ? 'reports-export-scope' : undefined"
+          :aria-describedby="
+            canExport && (isLoading || hasUnappliedFilters) ? 'reports-export-scope' : undefined
+          "
           data-testid="export-xlsx"
           @click="exportReport('xlsx')"
         >
@@ -421,19 +419,18 @@ onMounted(async () => {
         </UiButton>
       </template>
     </UiPageHeader>
-    <p class="st-table__muted" data-testid="reports-scope">{{ scopeLabel }}</p>
-    <p class="st-table__muted">Tanggal filter dan waktu pada tabel menggunakan WIB.</p>
     <p v-if="!canExport" class="st-table__muted">
       Ekspor membutuhkan izin “Ekspor Laporan”. Minta admin mengaktifkan delegasi bila perlu.
     </p>
-    <p v-else id="reports-export-scope" class="st-table__muted" role="status">
+    <p
+      v-else
+      v-show="isLoading || hasUnappliedFilters"
+      id="reports-export-scope"
+      class="st-table__muted"
+      role="status"
+    >
       <span v-if="isLoading">Tunggu hasil filter selesai dimuat sebelum mengekspor.</span>
       <span v-else-if="hasUnappliedFilters">Terapkan perubahan filter sebelum mengekspor.</span>
-      <span v-else>
-        Ekspor memakai filter laporan yang sudah diterapkan, bukan pencarian pada halaman tabel.
-        Waktu di CSV/XLSX menyertakan offset zona waktu (misalnya +00:00 untuk UTC), bukan tampilan
-        WIB.
-      </span>
     </p>
     <div role="status" data-testid="report-export-status">
       <p v-if="exportFeedback?.state === 'pending'" class="st-table__muted">

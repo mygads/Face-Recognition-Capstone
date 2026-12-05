@@ -196,18 +196,22 @@ describe('reports view teacher notes', () => {
 })
 
 describe('report export scope', () => {
-  it('distinguishes WIB on screen from offset timestamps in CSV and XLSX', async () => {
+  it('keeps the ready report header clear of redundant scope and export copy', async () => {
     const wrapper = mount(ReportsView, { global: { plugins: [staffPinia()] } })
     try {
       await flushPromises()
       for (const format of ['csv', 'xlsx']) {
-        const describedBy = wrapper
-          .get(`[data-testid="export-${format}"]`)
-          .attributes('aria-describedby')
-        expect(wrapper.get(`#${describedBy}`).text()).toContain(
-          'CSV/XLSX menyertakan offset zona waktu',
-        )
+        expect(
+          wrapper.get(`[data-testid="export-${format}"]`).attributes('aria-describedby'),
+        ).toBeUndefined()
+        expect(
+          wrapper.get(`[data-testid="export-${format}"]`).attributes('disabled'),
+        ).toBeUndefined()
       }
+      expect(wrapper.text()).not.toContain('Cakupan:')
+      expect(wrapper.text()).not.toContain('Tanggal filter dan waktu')
+      expect(wrapper.text()).not.toContain('Ekspor memakai filter laporan')
+      expect(wrapper.get('#reports-export-scope').isVisible()).toBe(false)
     } finally {
       wrapper.unmount()
     }

@@ -332,7 +332,7 @@ export const routes: RouteRecordRaw[] = [
   {
     path: '/presensi',
     name: 'presensi',
-    component: () => import('../views/DisplayView.vue'),
+    component: () => import('../views/PublicDisplayHub.vue'),
     meta: {
       layout: 'auth',
       title: 'Layar presensi',

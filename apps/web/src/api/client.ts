@@ -819,6 +819,15 @@ export async function createEwsFollowUp(studentId: string, note: string): Promis
   return unwrap(result)
 }
 
+export async function getPublicDisplayProfile(): Promise<
+  components['schemas']['PublicDisplayProfile']
+> {
+  return withJsonResponseDeadline(async (signal) => {
+    const result = await apiClient.GET('/api/v1/public/display-profile', { signal })
+    return unwrap(result)
+  })
+}
+
 export async function listPublicLaboratories(): Promise<PublicLaboratory[]> {
   return withJsonResponseDeadline(async (signal) => {
     const result = await apiClient.GET('/api/v1/public/laboratories', { signal })

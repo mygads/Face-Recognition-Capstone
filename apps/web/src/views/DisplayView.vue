@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import CameraFrame from '../components/CameraFrame.vue'
 import { useFaceLandmarks } from '../composables/useFaceLandmarks'
 import { UiBadge, UiButton, UiInput } from '../components/ui'
@@ -34,6 +35,7 @@ import {
   type PublicLaboratory,
 } from '../api/client'
 
+const props = withDefaults(defineProps<{ browserMode?: boolean }>(), { browserMode: false })
 const DISPLAY_SESSION_STORAGE_KEY = 'presensi.display_session.v1'
 
 interface PersistedDisplaySession {
@@ -65,7 +67,8 @@ function readPersistedDisplaySession(): PersistedDisplaySession | null {
   }
 }
 
-const restoredSession = readPersistedDisplaySession()
+const storedSession = readPersistedDisplaySession()
+const restoredSession = props.browserMode && storedSession?.deviceId ? null : storedSession
 
 function persistDisplaySession(token: string, expiresInSeconds: number | undefined): void {
   if (!expiresInSeconds || expiresInSeconds <= 0) return
@@ -202,7 +205,8 @@ const isLoadingRestore = ref(false)
 const restoreUnavailable = ref(false)
 const isFullscreen = ref(false)
 const streamState = ref<'off' | 'sse' | 'polling'>('off')
-const cameraState = ref<'idle' | 'active' | 'unavailable' | 'insecure'>('idle')
+const cameraState = ref<'idle' | 'starting' | 'active' | 'unavailable' | 'insecure'>('idle')
+const localCameraError = ref('')
 const localFrameSize = ref({ width: 1280, height: 720 })
 const agentStreamState = ref<'idle' | 'live' | 'failed'>('idle')
 let initializingDisplay = true
@@ -243,6 +247,7 @@ const agentVideoStale = computed(
 )
 const agentVideoVisible = computed(
   () =>
+    !props.browserMode &&
     agentStreamState.value !== 'failed' &&
     !agentCameraDown.value &&
     !agentDeviceMismatch.value &&
@@ -269,6 +274,24 @@ const agentFaces = computed(() => {
   return agentHint.value?.faces ?? []
 })
 const localVideo = ref<HTMLVideoElement | null>(null)
+const browserCameraLabel = computed(() => {
+  switch (cameraState.value) {
+    case 'active':
+      return 'Kamera perangkat aktif'
+    case 'starting':
+      return 'Membuka kamera...'
+    case 'unavailable':
+    case 'insecure':
+      return 'Kamera tidak tersedia'
+    default:
+      return 'Kamera belum aktif'
+  }
+})
+const browserSessionActive = computed(
+  () =>
+    Boolean(live.value?.session_id) &&
+    ['active', 'manual_override'].includes(live.value?.status ?? ''),
+)
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let activePoll: symbol | null = null
 let transportGeneration = 0
@@ -439,7 +462,20 @@ const kioskLandmarksEnabled = computed(
   () =>
     kioskLandmarksRequested.value && kioskLandmarksAvailable.value && kioskFaces.value.length === 1,
 )
-const kioskLandmarks = useFaceLandmarks(agentImage, kioskLandmarksEnabled, { frameIntervalMs: 250 })
+const visualSource = computed(() => (props.browserMode ? localVideo.value : agentImage.value))
+const visualEnabled = computed(() =>
+  props.browserMode ? cameraState.value === 'active' : kioskLandmarksEnabled.value,
+)
+const kioskLandmarks = useFaceLandmarks(visualSource, visualEnabled, { frameIntervalMs: 250 })
+const browserGuide = computed(() => {
+  if (cameraState.value !== 'active') return ''
+  if (kioskLandmarks.state.value === 'loading') return 'Menyiapkan panduan wajah...'
+  if (kioskLandmarks.state.value === 'unavailable') return 'Panduan wajah belum tersedia.'
+  const count = kioskLandmarks.faces.value.length
+  if (count > 1) return 'Satu orang di depan kamera.'
+  if (!count) return 'Posisikan wajah di tengah.'
+  return 'Wajah terdeteksi. Tahan posisi sejenak.'
+})
 watch(
   () => live.value?.session_id,
   () => {
@@ -537,6 +573,7 @@ let hintTimer: ReturnType<typeof setInterval> | undefined
 let hintAbort: AbortController | null = null
 
 async function pollAgentHint(): Promise<void> {
+  if (props.browserMode) return
   const sessionId = live.value?.session_id
   if (!sessionId) {
     guideHintSessionId.value = null
@@ -603,6 +640,7 @@ function clearHintFreshWatchdog(): void {
 
 function startHintPolling(): void {
   stopHintPolling()
+  if (props.browserMode) return
   void pollAgentHint()
   hintTimer = setInterval(() => void pollAgentHint(), 1000)
 }
@@ -678,6 +716,12 @@ async function loadKiosks(preserveSelection = false): Promise<void> {
     if (!preserveSelection) deviceId.value = ''
     return
   }
+  if (props.browserMode) {
+    deviceId.value = ''
+    loadedKioskLabId.value = lab
+    isLoadingKiosks.value = false
+    return
+  }
   try {
     const result = await listPublicKioskScreens(lab)
     if (!isCurrent()) return
@@ -705,7 +749,8 @@ async function retryLabs(): Promise<void> {
 }
 
 async function initializeDisplay(): Promise<void> {
-  loadKioskStreamToken()
+  if (!props.browserMode) loadKioskStreamToken()
+  else if (storedSession?.deviceId) clearPersistedDisplaySession()
   await loadLabs(Boolean(restoredSession))
   if (disposed) return
   if (!labsError.value || restoredSession) await loadKiosks(Boolean(restoredSession))
@@ -1214,14 +1259,24 @@ function stopLive(): void {
 }
 
 async function startLocalCamera(): Promise<void> {
+  if (
+    document.hidden ||
+    disposed ||
+    cameraState.value === 'starting' ||
+    cameraState.value === 'active'
+  )
+    return
   const generation = ++localCameraGeneration
-  cameraState.value = 'idle'
+  cameraState.value = 'starting'
+  localCameraError.value = ''
   if (typeof window === 'undefined' || !window.isSecureContext) {
+    localCameraError.value = 'Kamera memerlukan HTTPS.'
     cameraState.value = 'insecure'
     return
   }
   const media = window.navigator as Navigator & { mediaDevices?: MediaDevices }
   if (!media.mediaDevices?.getUserMedia) {
+    localCameraError.value = 'Browser ini tidak mendukung kamera.'
     cameraState.value = 'unavailable'
     return
   }
@@ -1230,15 +1285,37 @@ async function startLocalCamera(): Promise<void> {
       video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
       audio: false,
     })
-    if (generation !== localCameraGeneration || !showBrowserCamera.value) {
+    if (generation !== localCameraGeneration || !showBrowserCamera.value || disposed) {
       stream.getTracks().forEach((track) => track.stop())
       return
     }
+    if (document.hidden) {
+      stream.getTracks().forEach((track) => track.stop())
+      stopLocalCamera()
+      return
+    }
     localStream = stream
+    for (const track of stream.getVideoTracks()) {
+      track.addEventListener(
+        'ended',
+        () => {
+          if (generation === localCameraGeneration && localStream === stream) {
+            stopLocalCamera()
+            localCameraError.value = 'Kamera terputus. Coba lagi.'
+            cameraState.value = 'unavailable'
+          }
+        },
+        { once: true },
+      )
+    }
     await attachLocalStream(stream)
-  } catch {
+  } catch (err) {
     if (generation !== localCameraGeneration) return
     stopLocalCameraTracks()
+    localCameraError.value =
+      err instanceof DOMException && err.name === 'NotAllowedError'
+        ? 'Izinkan kamera di pengaturan browser.'
+        : 'Kamera tidak dapat dibuka. Periksa perangkat atau izin browser.'
     cameraState.value = 'unavailable'
   }
 }
@@ -1259,7 +1336,10 @@ async function attachLocalStream(stream: MediaStream): Promise<void> {
     localVideo.value.onloadedmetadata = updateFrameSize
     updateFrameSize()
     const play = localVideo.value.play() as unknown as Promise<void> | undefined
-    if (play && typeof play.catch === 'function') await play.catch(() => undefined)
+    if (play && typeof play.catch === 'function') {
+      if (props.browserMode) await play
+      else await play.catch(() => undefined)
+    }
   }
 }
 
@@ -1275,6 +1355,14 @@ function stopLocalCamera(): void {
   localCameraGeneration += 1
   stopLocalCameraTracks()
   cameraState.value = 'idle'
+  localCameraError.value = ''
+}
+
+function hideLocalCamera(): void {
+  if (document.hidden && localStream) stopLocalCamera()
+}
+function leaveLocalCamera(): void {
+  if (localStream || cameraState.value === 'starting') stopLocalCamera()
 }
 
 function enableBrowserFallback(): void {
@@ -1294,7 +1382,7 @@ async function submit(): Promise<void> {
     generation === transportGeneration
   // Request fullscreen during the activation click. Browsers require a direct
   // user gesture and will reject an attempt made after the PIN request awaits.
-  requestKioskFullscreen()
+  if (!props.browserMode) requestKioskFullscreen()
   isLoadingDisplay.value = true
   error.value = null
   try {
@@ -1451,6 +1539,11 @@ const sessionStatsLabel = computed(() => {
 })
 
 const kioskResultTitle = computed(() => {
+  if (props.browserMode) {
+    if (browserSessionActive.value) return 'Sesi presensi aktif'
+    if (live.value?.status === 'closed') return 'Sesi sudah ditutup'
+    return 'Menunggu petugas membuka sesi'
+  }
   if (ambiguousFaceSelection.value) return 'Satu siswa di depan kamera'
   if (live.value?.status === 'scheduled') {
     return 'Menunggu petugas membuka sesi'
@@ -1477,6 +1570,8 @@ const kioskResultTitle = computed(() => {
 })
 
 const kioskRecognitionMessage = computed(() => {
+  if (props.browserMode)
+    return browserSessionActive.value ? 'Petugas dapat membuka kamera presensi untuk sesi ini.' : ''
   if (ambiguousFaceSelection.value) {
     return 'Ada beberapa wajah yang sama-sama dekat. Silakan bergantian agar hanya satu siswa berada di depan kamera.'
   }
@@ -1589,6 +1684,8 @@ watch(deviceId, () => {
 onMounted(() => {
   void initializeDisplay()
   document.addEventListener('fullscreenchange', syncFullscreenState)
+  document.addEventListener('visibilitychange', hideLocalCamera)
+  window.addEventListener('pagehide', leaveLocalCamera)
   clockTimer = setInterval(() => {
     now.value = new Date()
   }, 1000)
@@ -1597,6 +1694,8 @@ onBeforeUnmount(() => {
   disposed = true
   kioskOptionsVersion += 1
   document.removeEventListener('fullscreenchange', syncFullscreenState)
+  document.removeEventListener('visibilitychange', hideLocalCamera)
+  window.removeEventListener('pagehide', leaveLocalCamera)
   clearSpotlight()
   stopLive()
   clearRotation()
@@ -1650,23 +1749,50 @@ onBeforeUnmount(() => {
 
     <main v-else-if="!display" class="kiosk__activate-wrap">
       <div class="kiosk__activate-info">
-        <p class="kiosk__eyebrow">Kiosk mandiri · tanpa login staf</p>
-        <h1>Aktivasi Layar Presensi Kiosk</h1>
-        <p class="kiosk__desc">
-          Pilih alokasi ruangan laboratorium dan pasangkan kamera sebelum siswa melakukan presensi.
-        </p>
-        <ol class="kiosk__steps">
-          <li>Pilih laboratorium penempatan layar ini.</li>
-          <li>Pilih kamera yang diizinkan untuk lab tersebut.</li>
-          <li>Masukkan PIN untuk lab atau kiosk yang dipilih, lalu mulai layar.</li>
-        </ol>
-        <p class="kiosk__note">
-          Layar ini berjalan mandiri tanpa login staf. PIN hanya dimasukkan saat aktivasi awal atau
-          pergantian perangkat. Hubungi Administrator bila PIN belum diterbitkan.
-        </p>
+        <template v-if="browserMode">
+          <p class="kiosk__eyebrow">AI Web Central</p>
+          <h1>Presensi Praktikum</h1>
+          <p class="kiosk__desc">Gunakan kamera HP, tablet, atau laptop.</p>
+          <div class="kiosk__browser-actions">
+            <RouterLink
+              class="kiosk__browser-primary"
+              :to="{ name: 'sessions' }"
+              data-testid="display-open-staff"
+            >
+              Buka sesi presensi
+            </RouterLink>
+            <RouterLink
+              class="kiosk__browser-secondary"
+              :to="{ name: 'presensi', query: { preview: '1' } }"
+              data-testid="display-open-preview"
+            >
+              Uji kamera
+            </RouterLink>
+          </div>
+          <p class="kiosk__note">
+            Petugas masuk untuk mencatat presensi. Gunakan PIN di samping untuk layar rekap.
+          </p>
+        </template>
+        <template v-else>
+          <p class="kiosk__eyebrow">Kiosk mandiri · tanpa login staf</p>
+          <h1>Aktivasi Layar Presensi Kiosk</h1>
+          <p class="kiosk__desc">
+            Pilih alokasi ruangan laboratorium dan pasangkan kamera sebelum siswa melakukan
+            presensi.
+          </p>
+          <ol class="kiosk__steps">
+            <li>Pilih laboratorium penempatan layar ini.</li>
+            <li>Pilih kamera yang diizinkan untuk lab tersebut.</li>
+            <li>Masukkan PIN untuk lab atau kiosk yang dipilih, lalu mulai layar.</li>
+          </ol>
+          <p class="kiosk__note">
+            Layar ini berjalan mandiri tanpa login staf. PIN hanya dimasukkan saat aktivasi awal
+            atau pergantian perangkat. Hubungi Administrator bila PIN belum diterbitkan.
+          </p>
+        </template>
       </div>
       <div class="kiosk__activate-card" data-testid="display-activate-card">
-        <h2>Aktivasi petugas</h2>
+        <h2>{{ browserMode ? 'Aktivasi layar rekap' : 'Aktivasi petugas' }}</h2>
         <form @submit.prevent="submit">
           <fieldset class="kiosk__field" :disabled="isLoadingDisplay">
             <legend>Laboratorium Penempatan <span aria-hidden="true">*</span></legend>
@@ -1701,7 +1827,7 @@ onBeforeUnmount(() => {
               mengaktifkan layar ini.
             </p>
           </fieldset>
-          <fieldset class="kiosk__field" :disabled="isLoadingDisplay">
+          <fieldset v-if="!browserMode" class="kiosk__field" :disabled="isLoadingDisplay">
             <legend>Kamera yang Diizinkan <span aria-hidden="true">*</span></legend>
             <p v-if="isLoadingKiosks" class="kiosk__muted" role="status">Memuat layar kiosk…</p>
             <div v-else-if="kiosksError && !labsError">
@@ -1778,7 +1904,13 @@ onBeforeUnmount(() => {
             :disabled="isLoadingDisplay || !hasVerifiedSelection"
             class="kiosk__cta"
           >
-            {{ isLoadingDisplay ? 'Memuat…' : 'Mulai Layar Presensi' }}
+            {{
+              isLoadingDisplay
+                ? 'Memuat...'
+                : browserMode
+                  ? 'Tampilkan rekap'
+                  : 'Mulai Layar Presensi'
+            }}
           </UiButton>
           <UiButton
             variant="secondary"
@@ -1795,7 +1927,7 @@ onBeforeUnmount(() => {
             {{ isFullscreen ? 'Keluar layar penuh' : 'Masuk layar penuh' }}
           </UiButton>
         </form>
-        <footer class="kiosk__terminal">
+        <footer v-if="!browserMode" class="kiosk__terminal">
           <span
             >Terminal ID: <strong>{{ terminalId }}</strong></span
           >
@@ -1831,26 +1963,28 @@ onBeforeUnmount(() => {
               aria-hidden="true"
             />
             {{
-              agentDeviceMismatch
-                ? 'Kamera Tidak Sesuai'
-                : agentPairingUnverified
-                  ? 'Memverifikasi Kamera…'
-                  : agentCameraDown
-                    ? 'Kamera Lab Tidak Tersedia'
-                    : agentVideoStale
-                      ? 'Menghubungkan Ulang Kamera Lab…'
-                      : agentStreamState === 'live'
-                        ? 'Kamera Lab Aktif (Agent)'
-                        : agentStreamState === 'failed'
-                          ? showBrowserCamera && cameraState === 'active'
-                            ? 'Kamera Perangkat (Diagnostik)'
-                            : 'Stream Lab Terputus'
-                          : 'Menghubungkan Kamera Lab…'
+              browserMode
+                ? browserCameraLabel
+                : agentDeviceMismatch
+                  ? 'Kamera Tidak Sesuai'
+                  : agentPairingUnverified
+                    ? 'Memverifikasi Kamera…'
+                    : agentCameraDown
+                      ? 'Kamera Lab Tidak Tersedia'
+                      : agentVideoStale
+                        ? 'Menghubungkan Ulang Kamera Lab…'
+                        : agentStreamState === 'live'
+                          ? 'Kamera Lab Aktif (Agent)'
+                          : agentStreamState === 'failed'
+                            ? showBrowserCamera && cameraState === 'active'
+                              ? 'Kamera Perangkat (Diagnostik)'
+                              : 'Stream Lab Terputus'
+                            : 'Menghubungkan Kamera Lab…'
             }}
           </p>
           <CameraFrame
-            :faces="kioskFaces"
-            box-only
+            :faces="browserMode ? kioskLandmarks.faces.value : kioskFaces"
+            :box-only="!browserMode"
             :image-width="kioskFrameSize.width"
             :image-height="kioskFrameSize.height"
             label="Wajah terdeteksi"
@@ -1904,83 +2038,126 @@ onBeforeUnmount(() => {
               v-else-if="!agentVideoVisible"
               class="camera-frame__placeholder"
               aria-hidden="true"
-              >Berdiri di dalam bingkai</span
+              >{{
+                browserMode
+                  ? cameraState === 'starting'
+                    ? 'Izinkan kamera jika diminta'
+                    : 'Aktifkan kamera perangkat'
+                  : 'Berdiri di dalam bingkai'
+              }}</span
             >
           </CameraFrame>
-          <p v-if="agentDeviceMismatch" class="kiosk__muted" role="alert">
-            Video tidak ditampilkan karena layar ini dipasangkan ke kamera lain. Hubungi petugas
-            untuk memeriksa pasangan layar dan kamera.
-          </p>
-          <p v-else-if="agentPairingUnverified" class="kiosk__muted" role="note">
-            Memverifikasi identitas kamera lab sebelum menampilkan video. Pastikan agent di PC ini
-            dikonfigurasi dengan device yang sama dengan layar kios.
-          </p>
-          <p
-            v-if="!agentCameraDown && (agentPairingUnverified || agentStreamState === 'failed')"
-            class="kiosk__muted"
-            role="note"
-            data-testid="display-local-network-guidance"
-          >
-            Jika browser memblokir koneksi ke kamera lab, periksa izin Jaringan Lokal untuk situs
-            ini atau hubungi petugas. Jika perlu, minta guru atau petugas mencatat presensi secara
-            manual.
-          </p>
-          <p class="kiosk__camera-meta">
-            <UiBadge
-              :tone="kioskFaceCount > 1 ? 'late' : kioskFaceCount === 1 ? 'present' : 'neutral'"
+          <template v-if="browserMode">
+            <p v-if="localCameraError" class="kiosk__muted" role="alert">{{ localCameraError }}</p>
+            <p v-if="browserGuide" class="kiosk__muted" data-testid="display-browser-guide">
+              {{ browserGuide }}
+            </p>
+            <div class="kiosk__browser-actions">
+              <UiButton
+                v-if="cameraState !== 'active' && cameraState !== 'starting'"
+                type="button"
+                variant="primary"
+                data-testid="display-browser-camera-start"
+                @click="enableBrowserFallback"
+                >{{ localCameraError ? 'Coba lagi' : 'Aktifkan kamera perangkat' }}</UiButton
+              >
+              <UiButton
+                v-else
+                type="button"
+                variant="secondary"
+                data-testid="display-browser-camera-stop"
+                @click="stopLocalCamera"
+              >
+                Hentikan kamera
+              </UiButton>
+              <UiButton
+                v-if="cameraState === 'active' && kioskLandmarks.state.value === 'unavailable'"
+                type="button"
+                variant="text"
+                @click="kioskLandmarks.retry"
+                >Muat ulang panduan</UiButton
+              >
+            </div>
+            <p class="kiosk__muted">Preview lokal saja. Tidak mencatat presensi.</p>
+          </template>
+          <template v-else>
+            <p v-if="agentDeviceMismatch" class="kiosk__muted" role="alert">
+              Video tidak ditampilkan karena layar ini dipasangkan ke kamera lain. Hubungi petugas
+              untuk memeriksa pasangan layar dan kamera.
+            </p>
+            <p v-else-if="agentPairingUnverified" class="kiosk__muted" role="note">
+              Memverifikasi identitas kamera lab sebelum menampilkan video. Pastikan agent di PC ini
+              dikonfigurasi dengan device yang sama dengan layar kios.
+            </p>
+            <p
+              v-if="!agentCameraDown && (agentPairingUnverified || agentStreamState === 'failed')"
+              class="kiosk__muted"
+              role="note"
+              data-testid="display-local-network-guidance"
             >
-              {{ kioskFaceLabel }}
-            </UiBadge>
-            <span v-if="kioskFaceCount > 1" class="kiosk__muted">Satu siswa di depan kamera.</span>
-            <span v-else-if="agentLargestOk" class="kiosk__muted"
-              >Bingkai hijau siap diverifikasi.</span
+              Jika browser memblokir koneksi ke kamera lab, periksa izin Jaringan Lokal untuk situs
+              ini atau hubungi petugas. Jika perlu, minta guru atau petugas mencatat presensi secara
+              manual.
+            </p>
+            <p class="kiosk__camera-meta">
+              <UiBadge
+                :tone="kioskFaceCount > 1 ? 'late' : kioskFaceCount === 1 ? 'present' : 'neutral'"
+              >
+                {{ kioskFaceLabel }}
+              </UiBadge>
+              <span v-if="kioskFaceCount > 1" class="kiosk__muted"
+                >Satu siswa di depan kamera.</span
+              >
+              <span v-else-if="agentLargestOk" class="kiosk__muted"
+                >Bingkai hijau siap diverifikasi.</span
+              >
+            </p>
+            <p class="kiosk__muted" data-testid="display-face-guide">
+              Bingkai dan titik panduan bukan hasil presensi.
+              <UiButton
+                variant="text"
+                type="button"
+                :disabled="!deviceId || live?.status !== 'active'"
+                :aria-pressed="kioskLandmarksRequested && !!deviceId && live?.status === 'active'"
+                data-testid="display-guide-toggle"
+                @click="kioskLandmarksRequested = !kioskLandmarksRequested"
+              >
+                Titik panduan wajah
+              </UiButton>
+              <span v-if="kioskLandmarkStatus" data-testid="display-guide-status">
+                {{ kioskLandmarkStatus }}
+              </span>
+            </p>
+            <p
+              v-if="agentStreamState === 'failed' && !showBrowserCamera"
+              class="kiosk__muted"
+              role="note"
             >
-          </p>
-          <p class="kiosk__muted" data-testid="display-face-guide">
-            Bingkai dan titik panduan bukan hasil presensi.
-            <UiButton
-              variant="text"
-              type="button"
-              :disabled="!deviceId || live?.status !== 'active'"
-              :aria-pressed="kioskLandmarksRequested && !!deviceId && live?.status === 'active'"
-              data-testid="display-guide-toggle"
-              @click="kioskLandmarksRequested = !kioskLandmarksRequested"
+              Video dari kamera lab belum tersedia. Layar mencoba menyambung ulang secara otomatis.
+              Hasil presensi tetap tampil.
+              <UiButton variant="text" type="button" @click="enableBrowserFallback()">
+                Pakai kamera perangkat (diagnostik)
+              </UiButton>
+            </p>
+            <p
+              v-if="
+                showBrowserCamera && (cameraState === 'unavailable' || cameraState === 'insecure')
+              "
+              class="kiosk__muted"
+              role="status"
+              data-testid="display-diagnostic-error"
             >
-              Titik panduan wajah
-            </UiButton>
-            <span v-if="kioskLandmarkStatus" data-testid="display-guide-status">
-              {{ kioskLandmarkStatus }}
-            </span>
-          </p>
-          <p
-            v-if="agentStreamState === 'failed' && !showBrowserCamera"
-            class="kiosk__muted"
-            role="note"
-          >
-            Video dari kamera lab belum tersedia. Layar mencoba menyambung ulang secara otomatis.
-            Hasil presensi tetap tampil.
-            <UiButton variant="text" type="button" @click="enableBrowserFallback()">
-              Pakai kamera perangkat (diagnostik)
-            </UiButton>
-          </p>
-          <p
-            v-if="
-              showBrowserCamera && (cameraState === 'unavailable' || cameraState === 'insecure')
-            "
-            class="kiosk__muted"
-            role="status"
-            data-testid="display-diagnostic-error"
-          >
-            {{
-              cameraState === 'insecure'
-                ? 'Kamera perangkat memerlukan koneksi yang aman. Layar presensi tetap berjalan.'
-                : 'Kamera perangkat tidak dapat dibuka. Periksa izin kamera dan sambungannya. Layar presensi tetap berjalan.'
-            }}
-            <UiButton variant="text" type="button" @click="enableBrowserFallback()">
-              Coba lagi
-            </UiButton>
-          </p>
-          <p v-if="streamState === 'polling'" class="kiosk__muted" role="note">
+              {{
+                cameraState === 'insecure'
+                  ? 'Kamera perangkat memerlukan koneksi yang aman. Layar presensi tetap berjalan.'
+                  : 'Kamera perangkat tidak dapat dibuka. Periksa izin kamera dan sambungannya. Layar presensi tetap berjalan.'
+              }}
+              <UiButton variant="text" type="button" @click="enableBrowserFallback()">
+                Coba lagi
+              </UiButton>
+            </p>
+          </template>
+          <p v-if="streamState === 'polling' && !browserMode" class="kiosk__muted" role="note">
             Pembaruan langsung terputus. Hasil presensi diperbarui setiap 5 detik.
           </p>
           <div class="kiosk__board-actions">
@@ -2130,11 +2307,26 @@ onBeforeUnmount(() => {
             <p v-if="sessionOpenedLabel" class="kiosk__muted" data-testid="display-session-opened">
               {{ sessionOpenedLabel }}
             </p>
-            <p class="kiosk__muted" data-testid="display-recognition-status">
+            <p
+              v-if="kioskRecognitionMessage"
+              class="kiosk__muted"
+              data-testid="display-recognition-status"
+            >
               {{ kioskRecognitionMessage }}
             </p>
+            <RouterLink
+              v-if="browserMode"
+              class="kiosk__browser-primary"
+              :to="
+                browserSessionActive && live?.session_id
+                  ? { name: 'browser-capture', params: { sessionId: live.session_id } }
+                  : { name: 'sessions' }
+              "
+              data-testid="display-staff-capture"
+              >{{ browserSessionActive ? 'Buka kamera presensi' : 'Buka sesi' }}</RouterLink
+            >
             <p
-              v-if="live?.session_id"
+              v-if="live?.session_id && !browserMode"
               class="kiosk__muted"
               data-testid="display-recognition-policy"
             >
@@ -2145,7 +2337,7 @@ onBeforeUnmount(() => {
               Memverifikasi kehadiran - tahan posisi wajah…
             </p>
           </div>
-          <details class="kiosk__guide">
+          <details v-if="!browserMode" class="kiosk__guide">
             <summary>Panduan status layar</summary>
             <ul>
               <li v-for="g in STATUS_GUIDE" :key="g.key">
@@ -2763,6 +2955,42 @@ onBeforeUnmount(() => {
   .kiosk__board,
   .kiosk__activate-wrap {
     padding: 0 16px;
+  }
+}
+.kiosk__browser-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.kiosk__browser-primary,
+.kiosk__browser-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-weight: 600;
+  text-decoration: none;
+  border: 1px solid #9ec9be;
+}
+.kiosk__browser-primary {
+  background: #d9f2eb;
+  color: #123c3c;
+}
+.kiosk__browser-secondary {
+  color: #e8f7f4;
+  background: transparent;
+}
+.kiosk__browser-primary:focus-visible,
+.kiosk__browser-secondary:focus-visible {
+  outline: 3px solid #f4cf79;
+  outline-offset: 3px;
+}
+@media (max-width: 500px) {
+  .kiosk__browser-actions > * {
+    flex: 1 1 auto;
   }
 }
 </style>
