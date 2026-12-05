@@ -379,3 +379,60 @@ Ruff and targeted MyPy passed. Remaining release gates include
 authenticated public UAT, consented holdout calibration/liveness, physical
 HP/lab camera and simultaneous physical load, school PC power loss,
 CSP enforcement, and a secure design for legacy STB cross-class preview.
+
+## 5 December 2026: dependency remediation and retained pilot backup
+
+The dependency audit on 1fab0a78 reported 42 Pillow advisories and
+additional Cryptography advisories. Pillow 13.0.0 and Cryptography
+50.0.2 are now resolved in the project locks (48.0.1 was not sufficient).
+scripts/export-runtime-constraints.py derives checked-in pip constraints
+from the app and recognition-core locks. The production Dockerfiles
+consume those constraints; quality CI checks that the exports are current.
+This constrains Python runtime dependencies, not the base image digest,
+wheel hashes, build tools or every native Windows installer dependency.
+GitHub advisory audit 47495710365 passed all six jobs at 45dc90b7.
+Local tests with the exact two updated packages: 156 passed, three
+PostgreSQL skips initially; a separate disposable-PostgreSQL run
+covering enrollment, crypto, restore, privacy and inference passed 89
+tests with no skips. The two test counts overlap.
+
+### Retained scheduled backup (guarded empty pilot only)
+
+scripts/backup-web-central-pilot.sh writes an encrypted pg_dump and
+verifies GPG integrity, PostgreSQL TOC and SHA256 before atomic publication.
+The helper uses a private credential file and no plaintext dump on disk.
+It shares the deployment lock and refuses a concurrent backup. It guards
+against use on an approved capture/populated pilot and does not delete
+older archives. The free-space check is a minimum before starting, not
+a hard quota. Before enrollment or actual school use, replace this pilot
+schedule with an approved production backup and key-custody policy;
+do not treat the separate read-only count check as transactional
+authorization for concurrent changes.
+
+The user service and timer templates are in infra/deployment. On the
+current Ubuntu host they were installed in ~/.config/systemd/user,
+with script and GPG helper in ~/presensi-web-central/ops. Backup
+destination is ~/presensi-web-central/backups (0700); credential file
+~/presensi-web-central/backup-credentials/passphrase (0600) and GNUPGHOME
+are local, separate from the archive directory. Credential was generated
+locally without displaying it or committing it. Do not paste it in chat.
+
+Systemd timer runs daily at 02:15 Asia/Jakarta plus up to five minutes of
+random delay, Persistent=true. Host user linger is enabled; service
+first run Result=success / ExecMainStatus=0. First retained archive
+12,678 bytes, mode 0600. A subsequent drill used that same archive and
+credential, restored into a separate network-isolated PostgreSQL and
+matched revision and aggregate counts. It did not mutate the source.
+This is a local pilot backup, not an offsite or actual biometric-template
+recovery guarantee. The job fails on an approved/populated pilot; durable
+off-host archives, independent key custody, retention and alert delivery
+must be agreed before real enrollment. No automatic deletion was enabled.
+
+Operator checks:
+  systemctl --user list-timers presensi-pilot-backup.timer --all
+  systemctl --user show presensi-pilot-backup.service -p Result -p ExecMainStatus
+  journalctl --user -u presensi-pilot-backup.service --no-pager -n 20
+
+The admin password policy remains minimum 12 characters. No account
+credentials, production dataset, recognition thresholds or capture
+approval were changed in this remediation.

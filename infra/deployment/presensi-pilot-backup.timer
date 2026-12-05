@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily encrypted Presensi pilot backup
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Jakarta
+Persistent=true
+RandomizedDelaySec=300
+Unit=presensi-pilot-backup.service
+
+[Install]
+WantedBy=timers.target

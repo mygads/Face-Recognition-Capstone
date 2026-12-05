@@ -1,0 +1,12 @@
+[Unit]
+Description=Encrypted Presensi guarded pilot backup
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PRESENSI_BACKUP_PASSPHRASE_FILE=%h/presensi-web-central/backup-credentials/passphrase
+Environment=GNUPGHOME=%h/presensi-web-central/backup-credentials/gnupg
+ExecStart=/bin/bash %h/presensi-web-central/ops/backup-web-central-pilot.sh
+TimeoutStartSec=300
+Nice=10
+NoNewPrivileges=true
