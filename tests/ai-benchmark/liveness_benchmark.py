@@ -16,7 +16,7 @@ from pathlib import Path
 
 from recognition_core.onnx_liveness import ONNXRuntimeAntiSpoofMN3
 from recognition_core.opencv_models import (
-    SFaceModel,
+    OpenCVFaceCropper,
     YuNetFaceDetector,
     read_color_image,
 )
@@ -114,7 +114,7 @@ def main() -> int:
         )
     rows = load_manifest(args.manifest)
     detector = YuNetFaceDetector(args.yunet)
-    aligner = SFaceModel(args.sface, model_version=args.sface.stem)
+    cropper = OpenCVFaceCropper()
     model = ONNXRuntimeAntiSpoofMN3(args.antispoof, model_version=args.antispoof.stem)
     observations: list[tuple[str, bool | None, float | None]] = []
     for row in rows:
@@ -125,7 +125,7 @@ def main() -> int:
         if len(faces) != 1:
             observations.append((row.label, None, None))
             continue
-        result = model.evaluate(aligner.align(frame, faces[0]))
+        result = model.evaluate(cropper.align(frame, faces[0]))
         observations.append((row.label, result.state == "live", result.live_score))
     grid = (
         [args.threshold]
@@ -134,7 +134,7 @@ def main() -> int:
     )
     report = {
         "scope": (
-            "Single-frame aligned-face liveness; no attendance decisions; "
+            "Single-frame detector-crop liveness; no attendance decisions; "
             "evaluate burst and quality gates separately."
         ),
         "split": args.split,

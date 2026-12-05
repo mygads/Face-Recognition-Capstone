@@ -18,7 +18,12 @@ from recognition_core.domain import (
 from recognition_core.liveness import LivenessConfig
 from recognition_core.matching import CosineSimilarityMatcher
 from recognition_core.onnx_liveness import ONNXRuntimeAntiSpoofMN3
-from recognition_core.opencv_models import SFaceModel, YuNetConfig, YuNetFaceDetector
+from recognition_core.opencv_models import (
+    OpenCVFaceCropper,
+    SFaceModel,
+    YuNetConfig,
+    YuNetFaceDetector,
+)
 from recognition_core.opencv_quality import OpenCVFaceQualityAssessor
 from recognition_core.pipeline import RecognitionPipeline
 from recognition_core.protocols import ImageFrame
@@ -88,6 +93,7 @@ def build_pipeline(config: EdgeConfig) -> RecognitionPipeline:
         aligner=sface,
         liveness_config=liveness_config,
         liveness_model=liveness_model,
+        liveness_input=OpenCVFaceCropper() if liveness_model is not None else None,
         embedder=sface,
         matcher=CosineSimilarityMatcher(),
         temporal_decision=MultiFrameDecisionEngine(

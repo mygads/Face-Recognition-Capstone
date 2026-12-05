@@ -15,12 +15,30 @@ vi.mock('../api/client', async (importOriginal) => {
   }
 })
 
+vi.mock('../views/PublicDisplayHub.vue', () => ({
+  default: defineComponent({ template: '<div>Public kiosk</div>' }),
+}))
+
 describe('route authorization', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.mocked(refreshOperatorSession).mockRejectedValue(
       new ApiError(401, 'unauthorized', 'Authentication is required.'),
     )
+  })
+
+  it('opens the PIN kiosk without waiting for staff-cookie refresh', async () => {
+    const pinia = createPinia()
+    const router = createAppRouter(createMemoryHistory())
+    installAuthGuard(router, pinia)
+    // A hung refresh must not block anonymous or PIN-authorized display navigation.
+    vi.mocked(refreshOperatorSession).mockImplementation(() => new Promise(() => {}))
+    await router.push('/presensi')
+    expect(router.currentRoute.value.name).toBe('presensi')
+    expect(refreshOperatorSession).not.toHaveBeenCalled()
+    await router.push('/presensi?preview=1')
+    expect(router.currentRoute.value.query.preview).toBe('1')
+    expect(refreshOperatorSession).not.toHaveBeenCalled()
   })
 
   it('redirects guests to login and preserves the requested location', async () => {

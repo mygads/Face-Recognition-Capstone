@@ -370,6 +370,9 @@ export function createAppRouter(history: RouterHistory = createWebHistory()): Ro
 
 export function installAuthGuard(router: Router, pinia: Pinia): void {
   router.beforeEach(async (to) => {
+    // Public kiosk uses its own scoped PIN grant, not the staff cookie.
+    // Never delay a kiosk reload on staff refresh, or force a password-change route.
+    if (to.name === 'presensi') return true
     const auth = useAuthStore(pinia)
     await auth.restoreSession()
     const requiresAuth = to.matched.some((record) => record.meta.requiresAuth)

@@ -247,3 +247,15 @@ process those images. Never use real student/minor images in cloud CI.
 - [Original lightweight anti-spoof source and MIT license](https://github.com/kprokofi/light-weight-face-anti-spoofing)
 - [Official CelebA-Spoof agreement](https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebA_Spoof.html)
 - [ONNX Runtime execution providers](https://onnxruntime.ai/docs/execution-providers/)
+
+### Anti-spoof input contract
+
+MN3 receives the clipped, unwarped detector bounding-box crop, matching the
+reference demo's face extraction. SFace still receives landmark-aligned input
+for recognition. Both the runtime and the liveness benchmark use the same
+cropper. Earlier aligned-input liveness reports are not transferable to this
+input contract. Recalibrate against a consented independent holdout before
+changing the global capture approval. A provisioned evaluation worker and an
+arbitrary test cutoff do not establish a production operating threshold.
+
+Reference: https://github.com/kprokofi/light-weight-face-anti-spoofing/blob/master/demo/demo.py

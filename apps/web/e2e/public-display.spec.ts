@@ -833,9 +833,11 @@ test('PIN grant activates Web Central presensi without staff login and survives 
         '\n\n',
     }),
   )
-  await page.route('**/api/v1/auth/refresh', (route) =>
-    route.fulfill({ status: 401, json: { error: { code: 'unauthenticated' } } }),
-  )
+  let staffRefreshes = 0
+  await page.route('**/api/v1/auth/refresh', (route) => {
+    staffRefreshes++
+    return route.fulfill({ status: 503, json: { error: { code: 'unavailable' } } })
+  })
   await page.addInitScript(() => {
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
@@ -943,6 +945,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   expect(leases).toBe(2)
   expect(attempts).toBe(2)
+  expect(staffRefreshes).toBe(0)
   expect(forbiddenRequests).toEqual([])
 })
 

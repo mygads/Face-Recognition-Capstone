@@ -144,6 +144,25 @@ class YuNetFaceDetector(FaceDetector):
         return tuple(detections)
 
 
+class OpenCVFaceCropper(FaceAligner):
+    """Clip the detector box without landmark warping for RGB anti-spoof models."""
+
+    def align(self, frame: object, detection: FaceDetection) -> AlignedFace:
+        image = _load_numpy().asarray(frame)
+        if image.ndim != 3 or image.shape[2] != 3:
+            raise ValueError("Expected a BGR color image.")
+        height, width = image.shape[:2]
+        box = detection.box
+        x1 = max(0, min(width, math.floor(box.x)))
+        y1 = max(0, min(height, math.floor(box.y)))
+        x2 = max(0, min(width, math.ceil(box.x + box.width)))
+        y2 = max(0, min(height, math.ceil(box.y + box.height)))
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError("Detected face crop is empty.")
+        # A bounded view; never persist or transfer the original frame here.
+        return image[y1:y2, x1:x2]
+
+
 class SFaceModel(FaceAligner, FaceEmbedder):
     """SFace landmark alignment and normalized feature extraction adapter."""
 

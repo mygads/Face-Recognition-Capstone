@@ -833,3 +833,58 @@ def test_pipeline_replay_skips_inference_and_replays_prior_decision() -> None:
     assert replayed == [decisions[-1]] * len(observations)
     assert calls.count("detect") == detect_calls
     assert calls.count("match") == detect_calls
+
+
+def test_liveness_uses_explicit_model_input_not_recognition_alignment() -> None:
+    calls: list[str] = []
+    face = FaceDetection(box=BoundingBox(0, 0, 30, 30), confidence=0.95)
+    crop = object()
+
+    class Cropper:
+        def align(self, frame: object, detection: FaceDetection) -> object:
+            assert detection == face
+            calls.append("pad_crop")
+            return crop
+
+    class PadModel:
+        def evaluate(self, image: object) -> LivenessDecision:
+            assert image is crop
+            calls.append("pad")
+            return LivenessDecision(state="spoof", live_score=0.05)
+
+    decision = TrackDecision(
+        track_id=TEACHER_TRACK,
+        state="rejected",
+        decision=RecognitionDecision(outcome="no_match", reason_code="spoof"),
+        observation_count=1,
+    )
+    pipeline = RecognitionPipeline(
+        preprocessor=FakePreprocessor(calls),
+        detector=FakeFaceDetector(calls, (face,)),
+        quality_assessor=FakeFaceQualityAssessor(
+            calls, FaceQuality(score=0.9, acceptable=True)
+        ),
+        aligner=FakeFaceAligner(calls),
+        liveness_config=LivenessConfig(enabled=True, required=True, min_live_score=0.6),
+        liveness_model=PadModel(),
+        liveness_input=Cropper(),
+        embedder=FakeFaceEmbedder(
+            calls, FaceEmbedding((1.0,), "fake-embedder", "test", True)
+        ),
+        matcher=FakeMatcher(calls, ()),
+        temporal_decision=FakeTemporalDecisionEngine(calls, decision),
+    )
+    pipeline.process(
+        any_frame(), (), FrameObservation(TEACHER_TRACK, datetime.now(UTC))
+    )
+    assert calls == [
+        "sample",
+        "preprocess",
+        "detect",
+        "quality",
+        "align",
+        "pad_crop",
+        "pad",
+        "temporal",
+    ]
+    assert "embed" not in calls and "match" not in calls

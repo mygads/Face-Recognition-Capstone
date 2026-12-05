@@ -69,6 +69,8 @@ class RecognitionPipeline:
     foreground_dominance_ratio: float = 1.8
     target_tracker: FaceTargetTracker = field(default_factory=FaceTargetTracker)
     require_single_face: bool = False
+    # PAD models may require detector crops rather than recognition alignment.
+    liveness_input: FaceAligner | None = None
 
     def __post_init__(self) -> None:
         if self.max_candidates < 1:
@@ -173,10 +175,15 @@ class RecognitionPipeline:
                 if self.liveness_config.enabled:
                     assert self.liveness_model is not None
                     liveness_model = self.liveness_model
+                    liveness_input = self.liveness_input
                     model_result = _timed_stage(
                         timing_observer,
                         "liveness",
-                        lambda: liveness_model.evaluate(aligned),
+                        lambda: liveness_model.evaluate(
+                            liveness_input.align(processed, detection)
+                            if liveness_input is not None
+                            else aligned
+                        ),
                     )
                     liveness = apply_liveness_policy(
                         model_result,
