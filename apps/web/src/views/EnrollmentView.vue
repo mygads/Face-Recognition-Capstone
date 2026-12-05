@@ -32,6 +32,13 @@ import {
 import FaceOverlay from '../components/FaceOverlay.vue'
 import { useFaceLandmarks } from '../composables/useFaceLandmarks'
 import { associateFaceRoles } from '../utils/faceLandmarks'
+import { getCaptureCapabilities, type CaptureCapabilities } from '../api/browserCapture'
+import {
+  previewChecks,
+  sampleFacePixels,
+  type PreviewCheck,
+  type PreviewSample,
+} from '../utils/enrollmentPreviewQuality'
 import { useAuthStore } from '../stores/auth'
 import {
   fetchWithPreviewTimeout,
@@ -115,7 +122,23 @@ const capturePoseSteps = [
 const videoElement = ref<HTMLVideoElement | null>(null)
 const labImageElement = ref<HTMLImageElement | null>(null)
 const isLocalAIEdgeHost = ['localhost', '127.0.0.1'].includes(window.location.hostname)
-const cameraSource = ref<'device' | 'lab'>(isLocalAIEdgeHost ? 'lab' : 'device')
+const cameraSource = ref<'device' | 'lab'>('device')
+const deploymentProfile = ref<CaptureCapabilities['deployment_profile'] | null>(null)
+const profileLoading = ref(true)
+let profileGeneration = 0
+const canUseLabCamera = computed(() => deploymentProfile.value === 'AI_EDGE' && isLocalAIEdgeHost)
+const profileLabel = computed(() => {
+  switch (deploymentProfile.value) {
+    case 'AI_WEB_CENTRAL':
+      return 'AI Web Central'
+    case 'AI_CENTRAL':
+      return 'AI Central / STB'
+    case 'AI_EDGE':
+      return 'AI Edge'
+    default:
+      return profileLoading.value ? 'Memeriksa profil AI...' : 'Profil AI belum terverifikasi'
+  }
+})
 const labStreamKey = ref(0)
 const labStreamFailed = ref(false)
 const localPreviewToken = ref<string | null>(null)
@@ -189,7 +212,9 @@ const isSelectionLocked = computed(
     capturePhase.value === 'verify' ||
     isRevoking.value,
 )
-const canSelectLabCamera = computed(() => !!previewBaseUrl && !isSelectionLocked.value)
+const canSelectLabCamera = computed(
+  () => canUseLabCamera.value && !!previewBaseUrl && !isSelectionLocked.value,
+)
 const stream = ref<MediaStream | null>(null)
 const selectedStudent = computed(
   () => students.value.find((student) => student.id === selectedStudentId.value) ?? null,
@@ -278,59 +303,100 @@ const cameraObservationMessage = computed(
     cameraObservation.value?.message ??
     'Menunggu hasil deteksi wajah dari AI_EDGE…',
 )
+const qualityChecks = ref<PreviewCheck[]>([])
+let previousPreviewSample: PreviewSample | null = null
+let lastPreviewCheckAt = -Infinity
+function clearPreviewChecks(): void {
+  qualityChecks.value = []
+  previousPreviewSample = null
+  lastPreviewCheckAt = -Infinity
+}
+watch(
+  [deviceFaceMesh.faces, deviceFrameReady, deviceTrackMuted, cameraSource],
+  () => {
+    const video = videoElement.value
+    const faces = deviceFaceMesh.faces.value
+    if (
+      cameraSource.value !== 'device' ||
+      !deviceFrameReady.value ||
+      deviceTrackMuted.value ||
+      !video ||
+      faces.length !== 1
+    ) {
+      clearPreviewChecks()
+      return
+    }
+    const now = performance.now()
+    if (now - lastPreviewCheckAt < 500) return
+    lastPreviewCheckAt = now
+    const face = faces[0]
+    const box = { x: face.x, y: face.y, width: face.width, height: face.height }
+    qualityChecks.value = previewChecks(
+      box,
+      video.videoWidth,
+      video.videoHeight,
+      sampleFacePixels(video, box),
+      previousPreviewSample,
+      now,
+    )
+    previousPreviewSample = { box, at: now }
+  },
+  { flush: 'post' },
+)
 const deviceCameraGuidanceLabel = computed(() => {
-  if (devicePreviewRetry.value) return 'Membuka ulang preview…'
+  if (devicePreviewRetry.value) return 'Membuka ulang preview...'
   if (deviceTrackMuted.value) return 'Kamera perangkat terhenti'
   if (devicePreviewError.value) return 'Kamera perangkat belum siap'
-  if (deviceFaceMesh.state.value === 'loading') return 'Menyiapkan deteksi wajah…'
-  if (deviceFaceMesh.state.value === 'unavailable') return 'Deteksi wajah tidak tersedia'
+  if (deviceFaceMesh.state.value === 'loading') return 'Menyiapkan deteksi wajah...'
+  if (deviceFaceMesh.state.value === 'unavailable') return 'Panduan otomatis tidak tersedia'
   if (deviceFaceMesh.state.value === 'ready') {
-    return deviceFaceMesh.faces.value.length ? 'Wajah terdeteksi' : 'Mencari wajah'
+    if (deviceFaceMesh.faces.value.length > 1) return 'Pastikan hanya satu wajah'
+    if (deviceFaceMesh.faces.value.length === 1)
+      return qualityChecks.value.some((check) => check.tone === 'adjust')
+        ? 'Wajah terdeteksi - perlu penyesuaian'
+        : 'Wajah terdeteksi'
+    return 'Mencari wajah'
   }
-  return stream.value ? 'Menghubungkan deteksi wajah…' : 'Kamera perangkat belum aktif'
+  return stream.value ? 'Menghubungkan deteksi wajah...' : 'Kamera perangkat belum aktif'
 })
 const deviceCameraGuidanceMessage = computed(() => {
   if (devicePreviewRetry.value)
     return 'Jika browser meminta izin kamera, izinkan untuk melanjutkan.'
   if (devicePreviewError.value) return devicePreviewError.value
   if (deviceTrackMuted.value) return 'Tunggu hingga preview kembali bergerak.'
-  if (deviceFaceMesh.state.value === 'loading') {
-    return 'Model mesh lokal sedang disiapkan untuk kamera ini.'
-  }
-  if (deviceFaceMesh.state.value === 'ready' && deviceFaceMesh.faces.value.length) {
-    const points = deviceFaceMesh.faces.value[0]?.landmarks?.length ?? 478
-    return `Mesh aktif · ${points} titik. Capture tetap divalidasi oleh server.`
-  }
-  if (deviceFaceMesh.state.value === 'ready' && !deviceFaceMesh.faces.value.length) {
+  if (deviceFaceMesh.state.value === 'loading')
+    return 'Tunggu sebentar. Posisikan wajah di tengah dengan cahaya dari depan.'
+  if (deviceFaceMesh.state.value === 'ready') {
+    if (deviceFaceMesh.faces.value.length > 1)
+      return 'Minta orang lain menjauh dari kamera sebelum mengambil foto.'
+    if (deviceFaceMesh.faces.value.length === 1)
+      return (
+        qualityChecks.value.find((check) => check.tone === 'adjust')?.label ??
+        'Tahan posisi sejenak saat foto diambil. Server akan memeriksa hasilnya.'
+      )
     return 'Posisikan satu wajah di depan kamera dengan pencahayaan yang cukup.'
   }
-  if (deviceFaceMesh.state.value === 'unavailable') {
-    return deviceFaceMesh.errorMessage.value ?? 'Periksa dukungan kamera dan browser.'
-  }
-  return 'Kamera ini diproses di browser. Capture pendaftaran tetap divalidasi oleh server.'
+  if (deviceFaceMesh.state.value === 'unavailable')
+    return 'Periksa cahaya, fokus, dan posisi secara manual.'
+  return 'Kamera diproses di browser. Server memeriksa setiap foto.'
 })
 const labMeshStatus = computed(() => {
-  if (localPreviewRecognitionState.value === 'camera_disabled') {
-    return 'Mesh lokal menunggu kamera dilanjutkan.'
-  }
+  if (localPreviewRecognitionState.value === 'camera_disabled')
+    return 'Lanjutkan kamera untuk mengambil foto.'
   if (localPreviewError.value) return localPreviewError.value
-  if (!labStreamSrc.value || labStreamFailed.value) return 'Menunggu stream AI_EDGE.'
-  if (labFaceMesh.state.value === 'loading') return 'Memuat model mesh lokal…'
-  if (labFaceMesh.state.value === 'unavailable') {
-    return labFaceMesh.errorMessage.value ?? 'Mesh lokal tidak tersedia.'
-  }
-  if (labFaceMesh.state.value !== 'ready') return 'Menunggu frame kamera…'
-  if (!labFaceMesh.frameSize.value.width) return 'Model siap · menunggu frame kamera.'
-  const face = labFaceMesh.faces.value[0]
-  if (!face) return 'Model siap · mencari wajah di frame.'
-  const points = face.landmarks?.length ?? 478
-  const fps = labFaceMesh.fps.value === null ? '' : ` · ${labFaceMesh.fps.value} FPS`
-  return `Mesh aktif · ${points} titik${fps}.`
+  if (!labStreamSrc.value || labStreamFailed.value) return 'Menunggu gambar dari kamera lab.'
+  if (labFaceMesh.state.value === 'unavailable')
+    return 'Panduan visual belum tersedia. Ikuti pemeriksaan kualitas kamera lab.'
+  return cameraObservation.value?.state === 'ready'
+    ? 'Tahan posisi sejenak saat setiap foto diambil.'
+    : 'Pastikan satu wajah terlihat jelas, cukup terang, dan tidak terpotong.'
 })
 const deviceCameraGuidanceTone = computed(() => {
   if (deviceTrackMuted.value) return 'unavailable'
   if (devicePreviewError.value || deviceFaceMesh.state.value === 'unavailable') return 'unavailable'
-  if (deviceFaceMesh.faces.value.length) return 'ready'
+  if (deviceFaceMesh.faces.value.length > 1) return 'multiple_faces'
+  if (deviceFaceMesh.faces.value.length === 1)
+    return qualityChecks.value.some((check) => check.tone === 'adjust') ? 'adjust' : 'ready'
   if (deviceFaceMesh.state.value === 'ready') return 'no_face'
   return deviceFaceMesh.state.value
 })
@@ -367,19 +433,25 @@ function formatError(error: unknown): string {
 }
 
 function formatReviewError(error: unknown): string {
-  const message = formatError(error)
-  if (!(error instanceof ApiError)) return message
-  if (error.code === 'insufficient_distinct_captures') {
-    return (
-      message +
-      ' Belum ada acuan yang disimpan. Pastikan gambar preview bergerak sebelum mulai lagi.'
-    )
+  if (!(error instanceof ApiError)) return formatError(error)
+  if (error.code === 'enrollment_models_unavailable') {
+    return 'Pemeriksaan wajah belum tersedia di server. Hubungi administrator untuk memeriksa konfigurasi model enrollment.'
   }
-  if (error.code !== 'insufficient_quality_captures') return message
-  return (
-    message +
-    ' Pemeriksaan ini tidak menyimpan acuan wajah. Ambil ulang dengan satu orang di depan kamera, cahaya dari depan, dan tahan posisi sesaat saat tiap gambar diambil.'
-  )
+  if (!['insufficient_distinct_captures', 'insufficient_quality_captures'].includes(error.code))
+    return formatError(error)
+  const details = (error.details ?? [])
+    .filter((item) => /^Foto [1-9][0-9]?$/.test(item.field) && typeof item.message === 'string')
+    .slice(0, 30)
+    .map((item) => item.field + ': ' + item.message)
+  return [
+    error.message,
+    ...details,
+    details.length
+      ? 'Perbaiki sesuai petunjuk di atas, lalu ambil ulang. Belum ada acuan wajah yang disimpan.'
+      : error.code === 'insufficient_distinct_captures'
+        ? 'Belum ada acuan wajah yang disimpan. Pastikan gambar preview bergerak, lalu ambil ulang dengan posisi stabil.'
+        : 'Belum ada acuan wajah yang disimpan. Pastikan satu wajah, cahaya dari depan, dan posisi stabil saat foto diambil.',
+  ].join('\n')
 }
 
 function delay(milliseconds: number): Promise<void> {
@@ -418,6 +490,7 @@ function stopCamera(): void {
   devicePreviewRetry.value = null
   deviceTrackMuted.value = false
   resetDeviceFrame()
+  clearPreviewChecks()
   current?.getTracks().forEach((track) => track.stop())
   if (videoElement.value) videoElement.value.srcObject = null
 }
@@ -565,7 +638,7 @@ async function retryDevicePreview(event: MouseEvent): Promise<void> {
 }
 
 async function openLocalPreviewSession(): Promise<string> {
-  if (!previewBaseUrl) {
+  if (!canUseLabCamera.value || !previewBaseUrl) {
     throw new Error('Preview AI_EDGE hanya tersedia di komputer lab yang menjalankan agent.')
   }
   const accessToken = auth.getValidAccessToken()
@@ -622,6 +695,8 @@ function stopLocalPreview(): void {
 }
 
 function resumeCameraPreview(): void {
+  if (profileLoading.value) return
+  if (!canUseLabCamera.value && cameraSource.value === 'lab') cameraSource.value = 'device'
   if (cameraSource.value === 'device') void nextTick().then(startDevicePreview)
   else void startLocalPreview()
 }
@@ -725,8 +800,8 @@ async function startLocalPreview(): Promise<void> {
   ) {
     return
   }
-  if (!previewBaseUrl) {
-    localPreviewError.value = 'Pilih kamera perangkat ini atau buka aplikasi di komputer AI_EDGE.'
+  if (!canUseLabCamera.value || !previewBaseUrl) {
+    localPreviewError.value = 'Pilih kamera perangkat ini atau buka aplikasi di komputer AI Edge.'
     return
   }
   const generation = ++previewGeneration
@@ -913,11 +988,29 @@ async function loadRoster(classId: string): Promise<void> {
   resumeCameraPreview()
 }
 
+async function loadEnrollmentProfile(): Promise<void> {
+  const generation = ++profileGeneration
+  try {
+    const capabilities = await getCaptureCapabilities()
+    if (generation !== profileGeneration) return
+    if (['AI_EDGE', 'AI_CENTRAL', 'AI_WEB_CENTRAL'].includes(capabilities.deployment_profile))
+      deploymentProfile.value = capabilities.deployment_profile
+  } catch {
+    if (generation === profileGeneration) deploymentProfile.value = null
+  } finally {
+    if (generation === profileGeneration) {
+      cameraSource.value = canUseLabCamera.value ? 'lab' : 'device'
+      profileLoading.value = false
+      void loadClasses()
+    }
+  }
+}
+
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener('pagehide', handlePageHide)
   window.addEventListener('pageshow', handlePageShow)
-  void loadClasses()
+  void loadEnrollmentProfile()
 })
 
 watch(cameraSource, (source) => {
@@ -939,6 +1032,7 @@ watch(selectedClassId, (classId, previousClassId) => {
 })
 
 onBeforeUnmount(() => {
+  profileGeneration += 1
   cancelVerificationRead()
   clearActiveTemplateRead()
   pendingRevokeRefresh.value = null
@@ -1772,7 +1866,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             />
             Kamera perangkat ini
           </label>
-          <label>
+          <label v-if="canUseLabCamera">
             <input
               v-model="cameraSource"
               type="radio"
@@ -1781,8 +1875,11 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               :disabled="!canSelectLabCamera"
               data-testid="enrollment-source-lab"
             />
-            Kamera lab via AI_EDGE · deteksi aktif
+            Kamera lab via AI Edge
           </label>
+          <span class="enrollment-view__profile-label" data-testid="enrollment-ai-profile">{{
+            profileLabel
+          }}</span>
         </div>
         <div
           v-if="showCaptureCamera"
@@ -1947,20 +2044,43 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
           <p
             v-if="captureError"
             ref="captureErrorElement"
-            class="st-alert st-alert--error"
+            class="st-alert st-alert--error enrollment-view__capture-error"
             role="alert"
             tabindex="-1"
             data-testid="enrollment-capture-error"
           >
             {{ captureError }}
           </p>
-          <p
-            v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
-            class="enrollment-view__instruction"
+          <section
+            v-if="showCaptureCamera && cameraSource === 'device'"
+            class="enrollment-view__quality-panel"
+            aria-label="Panduan kualitas kamera"
+            data-testid="enrollment-live-quality"
           >
-            Pastikan wajah dan nama siswa sesuai, terlihat jelas, dan cukup terang sebelum
-            melanjutkan.
-          </p>
+            <div class="enrollment-view__quality-heading">
+              <strong>Panduan kualitas langsung</strong>
+              <small>Perkiraan lokal</small>
+            </div>
+            <ul v-if="qualityChecks.length" class="enrollment-view__quality-checks">
+              <li v-for="(check, index) in qualityChecks" :key="index" :class="'is-' + check.tone">
+                <span class="st-material-icon" aria-hidden="true">{{
+                  check.tone === 'ready'
+                    ? 'check_circle'
+                    : check.tone === 'adjust'
+                      ? 'info'
+                      : 'schedule'
+                }}</span>
+                <span>{{ check.label }}</span>
+              </li>
+            </ul>
+            <p v-else>
+              Posisikan satu wajah di tengah, gunakan cahaya dari depan, dan tahan posisi sesaat.
+            </p>
+            <small class="enrollment-view__quality-note"
+              >Panduan ini tidak mengirim gambar atau memastikan kelulusan. Server memeriksa setiap
+              foto.</small
+            >
+          </section>
           <p
             v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
             id="enrollment-save-notice"
@@ -2048,6 +2168,16 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               NIS {{ selectedStudent.student_number }}. {{ captureReview.accepted_frames }} dari 4
               gambar diterima, {{ captureReview.rejected_frames }} tidak digunakan.
             </p>
+            <ul
+              v-if="captureReview.frame_issues?.length"
+              class="enrollment-view__review-issues"
+              data-testid="enrollment-review-issues"
+              aria-label="Alasan foto tidak digunakan"
+            >
+              <li v-for="issue in captureReview.frame_issues" :key="issue.field + issue.code">
+                <strong>{{ issue.field }}:</strong> {{ issue.message }}
+              </li>
+            </ul>
             <p v-if="!confirmationUncertain">
               Pemeriksaan ini belum menyimpan acuan. Simpan untuk mengaktifkan
               {{ captureReview.template_count }} acuan wajah untuk presensi.
@@ -2433,5 +2563,76 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
 .enrollment-view__face-guidance.is-unavailable .enrollment-view__face-guidance-dot {
   background: #ff807a;
   box-shadow: 0 0 0 4px rgb(255 128 122 / 18%);
+}
+.enrollment-view__source-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.enrollment-view__profile-label {
+  margin-inline-start: auto;
+  color: var(--st-text-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+.enrollment-view__capture-error {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.enrollment-view__quality-panel {
+  display: grid;
+  gap: 9px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 12px;
+  background: var(--bg-surface-secondary, #f6f8fa);
+}
+.enrollment-view__quality-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.enrollment-view__quality-heading small,
+.enrollment-view__quality-note {
+  color: var(--st-text-muted);
+  font-size: 0.75rem;
+}
+.enrollment-view__quality-panel p,
+.enrollment-view__quality-checks {
+  margin: 0;
+  font-size: 0.82rem;
+}
+.enrollment-view__quality-checks,
+.enrollment-view__review-issues {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  gap: 7px;
+}
+.enrollment-view__quality-checks li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.enrollment-view__quality-checks .st-material-icon {
+  font-size: 1rem;
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: var(--st-text-muted);
+}
+.enrollment-view__quality-checks .is-ready .st-material-icon {
+  color: #18744a;
+}
+.enrollment-view__quality-checks .is-adjust .st-material-icon {
+  color: #926018;
+}
+.enrollment-view__review-issues {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-surface-secondary, #f6f8fa);
+  font-size: 0.82rem;
 }
 </style>

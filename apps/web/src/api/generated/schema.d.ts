@@ -3125,6 +3125,8 @@ export interface components {
              * Format: date-time
              */
             expires_at: string;
+            /** Frame Issues */
+            frame_issues?: components["schemas"]["ErrorDetail"][];
         };
         /** EnrollmentDuplicateWarning */
         EnrollmentDuplicateWarning: {

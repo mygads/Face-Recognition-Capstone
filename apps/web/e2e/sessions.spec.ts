@@ -143,6 +143,14 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await page.getByTestId('sessions-link').click()
   await expect(page.getByRole('heading', { name: 'Sesi presensi' })).toBeVisible()
   await page.setViewportSize({ width: 320, height: 900 })
+  const readyTab = page.getByTestId('session-tab-ready')
+  await expect(readyTab).toHaveAttribute('aria-selected', 'true')
+  await readyTab.press('ArrowRight')
+  await expect(page.getByTestId('session-tab-active')).toHaveAttribute('aria-selected', 'true')
+  await page.getByTestId('session-tab-active').press('End')
+  await expect(page.getByTestId('session-tab-history')).toHaveAttribute('aria-selected', 'true')
+  await page.getByTestId('session-tab-history').press('Home')
+  await expect(readyTab).toHaveAttribute('aria-selected', 'true')
   const openSession = page.getByTestId('open-session-schedule-1')
   await expect(openSession).toBeInViewport({ ratio: 1 })
   await expect
@@ -154,12 +162,14 @@ test('teacher opens and manually closes a session with a roster snapshot', async
   await expect(page.locator('p.st-alert--success')).toContainText('2 siswa dalam daftar peserta')
   expect(submittedGrace).toBe(15)
   // Sesi aktif tampil di kartu "Sedang Berlangsung", bukan di tabel riwayat.
+  await expect(page.getByTestId('session-tab-active')).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByTestId('close-session-session-1')).toBeVisible()
 
   await page.getByTestId('close-session-session-1').click()
   await page.getByTestId('confirm-close-session').click()
   await expect(page.locator('p.st-alert--success')).toContainText('telah ditutup')
   // Sesi yang ditutup pindah ke tabel "Riwayat Sesi Terakhir".
+  await expect(page.getByTestId('session-tab-history')).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByRole('cell', { name: /Praktikum Biologi/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: /toleransi 15 menit/ })).toBeVisible()
   await expect(page.getByRole('cell', { name: 'Ditutup' })).toBeVisible()
@@ -424,6 +434,7 @@ test('phone navigation discards a delayed opening policy and offers only the fre
     await expect(opener).toBeEnabled()
     await opener.press('Enter')
     await expect.poll(() => reads).toBe(1)
+    await page.getByTestId('session-tab-history').click()
     await page.getByTestId('show-status-' + id).press('Enter')
     await expect(page).toHaveURL(/\/app\/sessions\/session-qa-history$/)
     releaseOld()
@@ -439,6 +450,7 @@ test('phone navigation discards a delayed opening policy and offers only the fre
 
     await page.getByRole('button', { name: '← Kembali ke daftar sesi' }).press('Enter')
     await expect(page).toHaveURL(/\/app\/sessions$/)
+    await page.getByTestId('session-tab-ready').click()
     // Enter on a disabled control is a no-op during the post-navigation reload.
     await expect(opener).toBeEnabled()
     await opener.press('Enter')

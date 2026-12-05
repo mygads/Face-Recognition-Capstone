@@ -111,10 +111,24 @@ class OpenCVEnrollmentProcessor:
             )
         detection = detections[0]
         quality = self._quality_assessor.assess(frame, detection)
+        # The shared quality assessor uses one lighting code. Enrollment
+        # can distinguish the direction using the actual configured limits.
+        signals = dict(quality.signals)
+        brightness = signals.get("brightness")
+        reason_codes = [
+            (
+                "lighting_too_dark"
+                if brightness < self._quality_assessor.min_brightness
+                else "lighting_too_bright"
+            )
+            if code == "lighting_out_of_range" and brightness is not None
+            else code
+            for code in quality.reason_codes
+        ]
         metadata: dict[str, float | int | str | bool] = {
             "score": quality.score,
             "accepted": quality.acceptable,
-            "reason_codes": ",".join(quality.reason_codes),
+            "reason_codes": ",".join(reason_codes),
         }
         metadata.update(
             {

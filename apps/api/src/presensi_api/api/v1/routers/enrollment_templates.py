@@ -19,7 +19,7 @@ from presensi_api.api.errors import OPENAPI_ERROR_RESPONSES, ApiProblem
 from presensi_api.api.security.request_rate_limit import EnrollmentOperator
 from presensi_api.api.security.roles import AuthenticatedUser, RoleCode
 from presensi_api.api.security.scope import ensure_student_read, is_admin
-from presensi_api.api.v1.schemas.common import PageResponse, Pagination
+from presensi_api.api.v1.schemas.common import ErrorDetail, PageResponse, Pagination
 from presensi_api.api.v1.schemas.enrollment import (
     EnrollmentCaptureResultResponse,
     EnrollmentCaptureReviewResponse,
@@ -195,6 +195,7 @@ async def review_enrollment_captures(
         rejected_frames=facts.rejected_frames,
         template_count=facts.template_count,
         duplicate_warnings=_duplicate_warnings(duplicate_count),
+        frame_issues=processed.frame_issues,
     )
 
 
@@ -320,6 +321,7 @@ class _ProcessedCaptures:
     accepted_frames: int
     rejected_frames: int
     chosen: list[EnrollmentFrameResult]
+    frame_issues: list[ErrorDetail]
 
     def review_facts(self, duplicate_count: int) -> ReviewFacts:
         return ReviewFacts(
@@ -332,21 +334,77 @@ class _ProcessedCaptures:
         )
 
 
+# Only known, actionable diagnostics leave the processor. Never return raw
+# image bytes, landmarks, vectors, arbitrary exception text or model scores.
+_FRAME_GUIDANCE = {
+    "duplicate_capture": "Gambar berulang. Pastikan kamera bergerak dan ambil ulang.",
+    "no_face": (
+        "Wajah tidak terdeteksi. Hadap kamera dan pastikan wajah terlihat jelas."
+    ),
+    "multiple_faces": (
+        "Lebih dari satu wajah terlihat. Sisakan satu orang di depan kamera."
+    ),
+    "face_too_small": "Wajah terlalu kecil. Dekatkan wajah ke kamera.",
+    "frame_blurry": (
+        "Gambar kurang tajam. Tahan posisi, bersihkan lensa, dan periksa fokus."
+    ),
+    "lighting_out_of_range": (
+        "Pencahayaan tidak sesuai. Gunakan cahaya merata dari depan."
+    ),
+    "lighting_too_dark": "Wajah terlalu gelap. Tambah cahaya dari depan.",
+    "lighting_too_bright": "Wajah terlalu terang. Kurangi cahaya langsung pada wajah.",
+    "face_crop_empty": "Wajah keluar dari area gambar. Posisikan wajah di tengah.",
+    "unsupported_image": "Format gambar tidak didukung. Muat ulang kamera.",
+    "image_dimensions": "Resolusi gambar tidak didukung. Coba kamera lain.",
+    "image_decode_failed": "Gambar tidak dapat dibaca. Muat ulang kamera.",
+    "quality_unavailable": "Kualitas tidak dapat diperiksa. Ambil ulang gambar.",
+    "quality_rejected": (
+        "Kualitas belum memenuhi syarat. Perbaiki posisi, cahaya, dan fokus."
+    ),
+}
+
+
+def _frame_issue(index: int, code: str) -> ErrorDetail:
+    safe_code = code if code in _FRAME_GUIDANCE else "quality_rejected"
+    return ErrorDetail(
+        field=f"Foto {index}", code=safe_code, message=_FRAME_GUIDANCE[safe_code]
+    )
+
+
+def _rejected_frame_issues(
+    index: int, result: EnrollmentFrameResult
+) -> list[ErrorDetail]:
+    raw = result.quality_metadata.get("reason_codes")
+    codes = raw.split(",") if isinstance(raw, str) else []
+    codes = list(dict.fromkeys(code for code in codes if code in _FRAME_GUIDANCE))
+    return [
+        _frame_issue(index, code)
+        for code in (codes or [result.reason or "quality_rejected"])
+    ]
+
+
 def _process_enrollment_captures(
     processor: EnrollmentProcessor, uploaded_frames: list[bytes]
 ) -> _ProcessedCaptures:
-    # An advancing camera sequence does not guarantee different image bytes:
-    # a stalled driver may repeat the same JPEG. Count each upload only once.
-    # The receipt still binds the original ordered upload for confirmation.
-    unique_frames = tuple(dict.fromkeys(uploaded_frames))
+    # Preserve original upload numbers while counting identical bytes only once.
+    unique_frames: list[tuple[int, bytes]] = []
+    seen: set[bytes] = set()
+    issues: list[ErrorDetail] = []
+    for index, data in enumerate(uploaded_frames, 1):
+        if data in seen:
+            issues.append(_frame_issue(index, "duplicate_capture"))
+        else:
+            seen.add(data)
+            unique_frames.append((index, data))
     if len(unique_frames) < MIN_ACCEPTED_TEMPLATES:
         raise ApiProblem(
             422,
             "insufficient_distinct_captures",
             "Minimal tiga gambar berbeda diperlukan. Periksa preview lalu ambil ulang.",
+            details=issues,
         )
     results: list[EnrollmentFrameResult] = []
-    for data in unique_frames:
+    for index, data in unique_frames:
         try:
             result = processor.process(data, model_version="configured")
         except Exception as exc:
@@ -356,12 +414,17 @@ def _process_enrollment_captures(
                 "Salah satu capture tidak dapat diproses.",
             ) from exc
         results.append(result)
+        if not result.accepted:
+            issues.extend(_rejected_frame_issues(index, result))
     accepted = [result for result in results if result.accepted]
+    issues.sort(key=lambda item: int(item.field.split()[-1]))
     if len(accepted) < MIN_ACCEPTED_TEMPLATES:
         raise ApiProblem(
             422,
             "insufficient_quality_captures",
-            "Minimal tiga capture harus lolos pemeriksaan kualitas dan deteksi wajah.",
+            "Minimal tiga capture harus lolos pemeriksaan kualitas dan deteksi wajah. "
+            f"{len(accepted)} dari {len(uploaded_frames)} foto lolos.",
+            details=issues,
         )
     model_pairs = {(result.model_name, result.model_version) for result in accepted}
     if len(model_pairs) != 1:
@@ -386,6 +449,7 @@ def _process_enrollment_captures(
         len(accepted),
         len(uploaded_frames) - len(accepted),
         chosen,
+        issues,
     )
 
 

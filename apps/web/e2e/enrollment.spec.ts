@@ -35,6 +35,9 @@ async function stubFallbackFirst(page: Page): Promise<void> {
       json: { items: [], pagination: { total: 0, limit: 100, offset: 0 } },
     }),
   )
+  await page.route('**/api/v1/browser-capture/capabilities', (route) =>
+    route.fulfill({ status: 200, json: { deployment_profile: 'AI_EDGE', enabled: false } }),
+  )
 }
 
 async function stubLocalAgentPreview(
@@ -692,7 +695,20 @@ test('laborant sees actionable quality feedback at the capture controls and can 
       json: {
         error: {
           code: 'insufficient_quality_captures',
-          message: 'Minimal tiga capture harus lolos pemeriksaan kualitas dan deteksi wajah.',
+          message:
+            'Minimal tiga capture harus lolos pemeriksaan kualitas dan deteksi wajah. 2 dari 4 foto lolos.',
+          details: [
+            {
+              field: 'Foto 2',
+              code: 'lighting_too_dark',
+              message: 'Wajah terlalu gelap. Tambah cahaya dari depan.',
+            },
+            {
+              field: 'Foto 4',
+              code: 'frame_blurry',
+              message: 'Gambar kurang tajam. Tahan posisi dan periksa fokus.',
+            },
+          ],
         },
       },
     }),
@@ -716,7 +732,9 @@ test('laborant sees actionable quality feedback at the capture controls and can 
     .locator('.enrollment-view__capture-info')
     .getByTestId('enrollment-capture-error')
   await expect(feedback).toContainText('Minimal tiga capture', { timeout: 12_000 })
-  await expect(feedback).toContainText('Pemeriksaan ini tidak menyimpan acuan wajah')
+  await expect(feedback).toContainText('Belum ada acuan wajah yang disimpan')
+  await expect(feedback).toContainText('Foto 2: Wajah terlalu gelap')
+  await expect(feedback).toContainText('Foto 4: Gambar kurang tajam')
   await expect(feedback).toContainText('cahaya dari depan')
   await expect(feedback).toBeFocused()
   await expect(feedback).toBeInViewport()
@@ -1055,7 +1073,7 @@ test.describe('enrollment from a phone-sized browser', () => {
     await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
     await page.getByTestId('enrollment-link').click()
     const guidance = page.getByTestId('enrollment-device-guidance')
-    await expect(page.getByTestId('enrollment-source-lab')).toBeDisabled()
+    await expect(page.getByTestId('enrollment-source-lab')).toHaveCount(0)
     await expect(page.getByTestId('enrollment-source-device')).toBeChecked()
     await expect(guidance).toContainText(
       'Tutup aplikasi atau tab yang memakai kamera, lalu muat ulang preview.',
@@ -1171,7 +1189,7 @@ test.describe('enrollment from a phone-sized browser', () => {
     expect(await page.evaluate(() => isSecureContext)).toBe(true)
     await page.getByRole('button', { name: 'Buka atau ciutkan navigasi' }).click()
     await page.getByTestId('enrollment-link').click()
-    await expect(page.getByTestId('enrollment-source-lab')).toBeDisabled()
+    await expect(page.getByTestId('enrollment-source-lab')).toHaveCount(0)
     await expect(page.getByTestId('enrollment-source-device')).toBeChecked()
     const video = page.getByTestId('enrollment-camera')
     await expect(video).toBeVisible()

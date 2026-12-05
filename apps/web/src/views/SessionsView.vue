@@ -275,6 +275,52 @@ const activeSessions = computed(() =>
 const historySessions = computed(() =>
   sessions.value.filter((item) => item.status !== 'active' && item.status !== 'manual_override'),
 )
+type SessionTab = 'ready' | 'active' | 'history'
+const currentTab = ref<SessionTab>('ready')
+const sessionTabs = computed(() => [
+  {
+    id: 'ready' as const,
+    label: 'Siap dibuka',
+    icon: 'event_available',
+    count: schedules.value.length,
+  },
+  {
+    id: 'active' as const,
+    label: 'Berlangsung',
+    icon: 'play_circle',
+    count: activeSessions.value.length,
+  },
+  {
+    id: 'history' as const,
+    label: 'Riwayat',
+    icon: 'history',
+    count: historySessions.value.length,
+  },
+])
+function moveTabFocus(event: KeyboardEvent, tab: SessionTab): void {
+  const tabs = sessionTabs.value
+  const index = tabs.findIndex((item) => item.id === tab)
+  let next: number
+  switch (event.key) {
+    case 'ArrowRight':
+      next = (index + 1) % tabs.length
+      break
+    case 'ArrowLeft':
+      next = (index + tabs.length - 1) % tabs.length
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = tabs.length - 1
+      break
+    default:
+      return
+  }
+  event.preventDefault()
+  currentTab.value = tabs[next].id
+  void nextTick(() => document.getElementById('session-tab-' + currentTab.value)?.focus())
+}
 const closingSession = computed(
   () => sessions.value.find((item) => item.id === confirmCloseId.value) ?? null,
 )
@@ -399,6 +445,12 @@ async function reload(): Promise<void> {
     if (!isCurrent()) return
     schedules.value = available
     sessions.value = page.items
+    if (!hasLoadedList.value && !available.length)
+      currentTab.value = activeSessions.value.length
+        ? 'active'
+        : historySessions.value.length
+          ? 'history'
+          : 'ready'
     hasLoadedList.value = true
     listRefreshError.value = null
     void refreshLiveRoster(
@@ -725,6 +777,7 @@ async function openSession(schedule: OpenableSchedule, grace: number): Promise<v
           ' dibuka dengan ' +
           created.student_count +
           ' siswa dalam daftar peserta.'
+    currentTab.value = 'active'
     await reload()
   } catch (error) {
     if (error instanceof ApiError && error.code === 'session_already_active') {
@@ -779,6 +832,7 @@ async function closeSession(item: AttendanceSession): Promise<void> {
   try {
     await closeAttendanceSession(item.id)
     successMessage.value = 'Sesi ' + item.subject + ' telah ditutup.'
+    currentTab.value = 'history'
     await reload()
   } catch (error) {
     pageError.value = formatError(error)
@@ -1029,11 +1083,40 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       </p>
     </div>
 
+    <div
+      v-if="!isSessionDetailRoute"
+      class="sessions-view__tabs"
+      role="tablist"
+      aria-label="Kategori sesi presensi"
+    >
+      <button
+        v-for="tab in sessionTabs"
+        :id="'session-tab-' + tab.id"
+        :key="tab.id"
+        type="button"
+        role="tab"
+        :aria-selected="currentTab === tab.id"
+        :aria-controls="'session-panel-' + tab.id"
+        :tabindex="currentTab === tab.id ? 0 : -1"
+        class="sessions-view__tab"
+        :class="{ 'is-active': currentTab === tab.id }"
+        :data-testid="'session-tab-' + tab.id"
+        @click="currentTab = tab.id"
+        @keydown="moveTabFocus($event, tab.id)"
+      >
+        <span class="st-material-icon" aria-hidden="true">{{ tab.icon }}</span>
+        <span>{{ tab.label }}</span>
+        <span class="sessions-view__tab-count">{{ hasLoadedList ? tab.count : '-' }}</span>
+      </button>
+    </div>
     <!-- Siap dibuka hari ini -->
     <section
       v-if="!isSessionDetailRoute"
+      v-show="currentTab === 'ready'"
+      id="session-panel-ready"
+      role="tabpanel"
+      aria-labelledby="session-tab-ready"
       class="sessions-view__section"
-      aria-labelledby="openable-title"
     >
       <div class="st-sectionrow">
         <h2 id="openable-title" class="st-section">Jadwal siap dibuka</h2>
@@ -1101,8 +1184,11 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     <!-- Sedang berlangsung -->
     <section
       v-if="!isSessionDetailRoute"
+      v-show="currentTab === 'active'"
+      id="session-panel-active"
+      role="tabpanel"
+      aria-labelledby="session-tab-active"
       class="sessions-view__section"
-      aria-labelledby="active-title"
     >
       <div class="st-sectionrow">
         <h2 id="active-title" class="st-section">Sesi berlangsung</h2>
@@ -1244,8 +1330,11 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
     <!-- Riwayat -->
     <section
       v-if="!isSessionDetailRoute"
+      v-show="currentTab === 'history'"
+      id="session-panel-history"
+      role="tabpanel"
+      aria-labelledby="session-tab-history"
       class="sessions-view__section"
-      aria-labelledby="history-title"
     >
       <div class="st-sectionrow">
         <h2 id="history-title" class="st-section">Riwayat Sesi Terakhir</h2>
@@ -1804,6 +1893,71 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
 </template>
 
 <style scoped>
+.sessions-view__tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--border-color-light, #e1e5ea);
+  border-radius: 12px;
+  background: var(--bg-surface-secondary, #f6f8fa);
+}
+.sessions-view__tab {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 48px;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--st-text-muted, #536274);
+  font: inherit;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.sessions-view__tab:hover {
+  background: #e9eef3;
+}
+.sessions-view__tab.is-active {
+  background: #fff;
+  color: var(--st-primary, #174b75);
+  border-color: var(--border-color-light, #e1e5ea);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 7%);
+}
+.sessions-view__tab:focus-visible {
+  outline: 2px solid var(--st-primary, #174b75);
+  outline-offset: 2px;
+}
+.sessions-view__tab .st-material-icon {
+  font-size: 1.1rem;
+}
+.sessions-view__tab-count {
+  border-radius: 99px;
+  min-width: 23px;
+  padding: 2px 6px;
+  text-align: center;
+  font-size: 0.72rem;
+  background: #e3e9ef;
+}
+.sessions-view__tab.is-active .sessions-view__tab-count {
+  background: #e5edf8;
+  color: #164a78;
+}
+@media (max-width: 600px) {
+  .sessions-view__tab {
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 8px 4px;
+    font-size: 0.75rem;
+  }
+  .sessions-view__tab .st-material-icon {
+    display: none;
+  }
+}
 .sessions-view {
   gap: 24px;
   min-inline-size: 0;

@@ -268,6 +268,8 @@ def test_byte_identical_captures_cannot_supply_three_distinct_frames(
     response = _review([first, repeated, second])
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "insufficient_distinct_captures"
+    assert response.json()["error"]["details"][0]["code"] == "duplicate_capture"
+    assert response.json()["error"]["details"][0]["field"] == "Foto 2"
     assert processor.calls == 0
     _assert_nothing_persisted(factory)
 
@@ -282,6 +284,8 @@ def test_duplicate_capture_is_not_embedded_or_used_twice_when_batch_has_three_un
     assert preview.status_code == 200
     body = preview.json()
     assert (body["accepted_frames"], body["rejected_frames"]) == (3, 1)
+    assert body["frame_issues"][0]["code"] == "duplicate_capture"
+    assert body["frame_issues"][0]["field"] == "Foto 3"
     assert processor.calls == 3
     _assert_nothing_persisted(factory)
     result = _confirm(body["review_token"], files)
@@ -927,6 +931,10 @@ def test_low_quality_frames_and_incompatible_uploads_store_nothing(
     )
     assert insufficient.status_code == 422
     assert insufficient.json()["error"]["code"] == "insufficient_quality_captures"
+    details = insufficient.json()["error"]["details"]
+    assert details
+    assert all(item["field"].startswith("Foto ") for item in details)
+    assert all(item["code"] == "quality_rejected" for item in details)
 
     oversized = _request(
         "POST",

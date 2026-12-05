@@ -9,6 +9,11 @@ import { useAuthStore } from '../stores/auth'
 import FaceOverlay from '../components/FaceOverlay.vue'
 import EnrollmentView from './EnrollmentView.vue'
 
+const profileApi = vi.hoisted(() => ({
+  getCaptureCapabilities: vi.fn(async () => ({ deployment_profile: 'AI_EDGE', enabled: false })),
+}))
+vi.mock('../api/browserCapture', () => profileApi)
+
 const api = vi.hoisted(() => ({
   listClasses: vi.fn(),
   listClassEnrollmentStatus: vi.fn(),
@@ -711,10 +716,12 @@ describe('enrollment camera source', () => {
       // The worker starts only after the lazy WASM URL modules resolve.
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="enrollment-lab-mesh-status"]').text()).toContain(
-          'Mesh aktif · 478 titik',
+          'Tahan posisi sejenak',
         )
       })
-      expect(wrapper.find('.enrollment-view__face-overlay').exists()).toBe(true)
+      await vi.waitFor(() => {
+        expect(wrapper.find('.enrollment-view__face-overlay').exists()).toBe(true)
+      })
       expect(wrapper.findComponent(FaceOverlay).props('fit')).toBe('cover')
       expect(wrapper.findComponent(FaceOverlay).props('mirrored')).toBe(true)
       expect(wrapper.findComponent(FaceOverlay).props('label')).toBe('Wajah yang dipindai')
@@ -1165,9 +1172,11 @@ describe('enrollment camera source', () => {
         await flushPromises()
 
         expect(getUserMedia).toHaveBeenCalledOnce()
-        expect(
-          wrapper.get<HTMLInputElement>('[data-testid="enrollment-source-lab"]').element.disabled,
-        ).toBe(!canUseLab)
+        expect(wrapper.find('[data-testid="enrollment-source-lab"]').exists()).toBe(canUseLab)
+        if (canUseLab)
+          expect(
+            wrapper.get<HTMLInputElement>('[data-testid="enrollment-source-lab"]').element.disabled,
+          ).toBe(false)
         const guidance = wrapper.get('[data-testid="enrollment-device-guidance"]').text()
         expect(guidance).toContain(
           'Tutup aplikasi atau tab yang memakai kamera, lalu muat ulang preview.',
@@ -1203,6 +1212,28 @@ describe('enrollment camera source', () => {
       }
     },
   )
+})
+
+it('uses the device camera for Web Central even when served on loopback', async () => {
+  profileApi.getCaptureCapabilities.mockResolvedValueOnce({
+    deployment_profile: 'AI_WEB_CENTRAL',
+    enabled: false,
+  })
+  api.listClasses.mockResolvedValue({ items: [{ id: 'class-1', code: 'A', name: 'Kelas A' }] })
+  api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent])
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    expect(wrapper.get('[data-testid="enrollment-ai-profile"]').text()).toBe('AI Web Central')
+    expect(wrapper.find('[data-testid="enrollment-source-lab"]').exists()).toBe(false)
+    expect(
+      wrapper.get<HTMLInputElement>('[data-testid="enrollment-source-device"]').element.checked,
+    ).toBe(true)
+    expect(fetch).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+    vi.unstubAllGlobals()
+  }
 })
 
 describe('enrollment capture progress', () => {
@@ -1678,12 +1709,12 @@ describe('enrollment capture progress', () => {
         expect(feedback.text()).toContain(message)
         expect(feedback.text()).not.toContain('Status simpan belum terkonfirmasi')
         if (code === 'insufficient_quality_captures') {
-          expect(feedback.text()).toContain('satu orang')
+          expect(feedback.text()).toContain('satu wajah')
           expect(feedback.text()).toContain('cahaya dari depan')
-          expect(feedback.text()).toContain('Pemeriksaan ini tidak menyimpan acuan wajah')
+          expect(feedback.text()).toContain('Belum ada acuan wajah yang disimpan')
         } else if (code === 'insufficient_distinct_captures') {
-          expect(feedback.text()).toContain('gambar preview bergerak')
-          expect(feedback.text()).toContain('Belum ada acuan yang disimpan')
+          expect(feedback.text()).toContain('posisi stabil')
+          expect(feedback.text()).toContain('Belum ada acuan wajah yang disimpan')
         } else expect(feedback.text()).not.toContain('cahaya dari depan')
         expect(wrapper.get('.enrollment-view__capture-info').find('[role="alert"]').exists()).toBe(
           true,

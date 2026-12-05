@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, Field
 
-from presensi_api.api.v1.schemas.common import ApiSchema
+from presensi_api.api.v1.schemas.common import ApiSchema, ErrorDetail
 
 
 class TemplateEnrollmentRequest(ApiSchema):
@@ -50,6 +50,7 @@ class EnrollmentCaptureReviewResponse(EnrollmentCaptureSummary):
     student_id: UUID
     review_token: str
     expires_at: AwareDatetime
+    frame_issues: list[ErrorDetail] = Field(default_factory=list, max_length=30)
 
 
 class EnrollmentCaptureResultResponse(EnrollmentCaptureSummary):
