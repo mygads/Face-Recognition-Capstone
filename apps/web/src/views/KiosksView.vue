@@ -5,6 +5,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ApiError,
   createKiosk,
+  getPublicDisplayProfile,
   listDevices,
   listKiosks,
   listLaboratories,
@@ -29,6 +30,9 @@ import UiSelect from '../components/ui/UiSelect.vue'
 
 const auth = useAuthStore()
 const isAdmin = computed(() => auth.account?.roles.includes('ADMIN') ?? false)
+const profile = ref<'AI_EDGE' | 'AI_CENTRAL' | 'AI_WEB_CENTRAL' | null>(null)
+const webCentral = computed(() => profile.value === 'AI_WEB_CENTRAL')
+const nativeRegistry = computed(() => profile.value === 'AI_EDGE' || profile.value === 'AI_CENTRAL')
 const kiosks = ref<Kiosk[]>([])
 const devices = ref<Device[]>([])
 const labs = ref<Laboratory[]>([])
@@ -150,9 +154,18 @@ async function load(): Promise<void> {
   isLoading.value = true
   error.value = null
   try {
+    const result = await getPublicDisplayProfile()
+    if (!isCurrent()) return
+    if (!['AI_EDGE', 'AI_CENTRAL', 'AI_WEB_CENTRAL'].includes(result.deployment_profile))
+      throw new Error('Profil AI tidak dikenal.')
+    profile.value = result.deployment_profile
     const [k, d, l] = await Promise.all([
-      readRegistryPages<Kiosk>(listKiosks, (item) => item.id, canRead),
-      readRegistryPages<Device>(listDevices, (item) => item.device_id, canRead),
+      webCentral.value
+        ? Promise.resolve([] as Kiosk[])
+        : readRegistryPages<Kiosk>(listKiosks, (item) => item.id, canRead),
+      webCentral.value
+        ? Promise.resolve([] as Device[])
+        : readRegistryPages<Device>(listDevices, (item) => item.device_id, canRead),
       readRegistryPages<Laboratory>(listLaboratories, (item) => item.id, canRead),
     ])
     if (!isCurrent()) return
@@ -173,7 +186,8 @@ async function load(): Promise<void> {
 
 async function submit(): Promise<void> {
   const device = selectedDevice.value
-  if (isCreatingKiosk.value || isLoading.value || error.value || !device) return
+  if (!nativeRegistry.value || isCreatingKiosk.value || isLoading.value || error.value || !device)
+    return
   message.value = null
   registrationError.value = null
   isCreatingKiosk.value = true
@@ -454,14 +468,16 @@ onBeforeUnmount(() => {
       eyebrow="Infrastruktur · kiosk siswa"
       title="Layar Presensi"
       :description="
-        isAdmin
-          ? 'Kelola layar kiosk, PIN, dan durasi akses layar.'
-          : 'Pantau status layar kiosk di laboratorium penugasan Anda.'
+        webCentral
+          ? 'Kelola PIN laboratorium dan buka layar presensi.'
+          : isAdmin
+            ? 'Kelola layar kiosk, PIN, dan durasi akses layar.'
+            : 'Pantau status layar kiosk di laboratorium penugasan Anda.'
       "
     >
       <template #actions>
         <UiButton
-          v-if="isAdmin"
+          v-if="isAdmin && nativeRegistry"
           variant="primary"
           type="button"
           data-testid="open-kiosk-registration"
@@ -536,7 +552,7 @@ onBeforeUnmount(() => {
       title="PIN publik per laboratorium"
       subtitle="PIN ini dipakai untuk masuk ke /display dalam mode laboratorium."
     >
-      <p class="st-table__muted kiosks-view__section-note">
+      <p v-if="nativeRegistry" class="st-table__muted kiosks-view__section-note">
         Layar kiosk terdaftar memakai PIN kiosk sendiri di tabel Layar terdaftar.
       </p>
       <p v-if="displayPinMessage" class="st-alert st-alert--success" role="status">
@@ -603,7 +619,11 @@ onBeforeUnmount(() => {
         </tbody>
       </UiDataTable>
     </UiCard>
-    <UiCard v-if="kiosks.length" title="Layar terdaftar" :subtitle="`${kiosks.length} layar`">
+    <UiCard
+      v-if="nativeRegistry && kiosks.length"
+      title="Layar terdaftar"
+      :subtitle="`${kiosks.length} layar`"
+    >
       <UiDataTable
         caption="Daftar layar presensi terdaftar"
         table-class="kiosks-view__registered-table"
@@ -696,7 +716,7 @@ onBeforeUnmount(() => {
         </tbody>
       </UiDataTable>
     </UiCard>
-    <UiCard v-else-if="!isLoading && !error">
+    <UiCard v-else-if="nativeRegistry && !isLoading && !error">
       <UiEmptyState
         title="Belum ada layar terdaftar"
         :description="
@@ -708,7 +728,7 @@ onBeforeUnmount(() => {
     </UiCard>
 
     <UiModal
-      v-if="isRegisterDialogOpen"
+      v-if="isRegisterDialogOpen && nativeRegistry"
       title="Daftarkan layar kiosk"
       data-testid="kiosk-registration-dialog"
       @close="closeRegistrationDialog"

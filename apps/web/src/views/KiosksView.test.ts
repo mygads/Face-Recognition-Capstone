@@ -6,6 +6,7 @@ import KiosksView from './KiosksView.vue'
 
 const api = vi.hoisted(() => ({
   createKiosk: vi.fn(),
+  getPublicDisplayProfile: vi.fn(),
   listDevices: vi.fn(),
   listKiosks: vi.fn(),
   listLaboratories: vi.fn(),
@@ -64,6 +65,7 @@ const device = {
 describe('kiosks view ttl', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    api.getPublicDisplayProfile.mockResolvedValue({ deployment_profile: 'AI_EDGE' })
     api.listKiosks.mockResolvedValue({ items: [kiosk], pagination: { total: 1 } })
     api.listDevices.mockResolvedValue({ items: [device], pagination: { total: 1 } })
     api.listLaboratories.mockResolvedValue({ items: [], pagination: { total: 0 } })
@@ -548,4 +550,25 @@ describe('kiosks view ttl', () => {
       'Belum diatur',
     )
   })
+})
+
+it('Web Central uses laboratory PINs without requesting registered devices or screens', async () => {
+  api.getPublicDisplayProfile.mockResolvedValue({ deployment_profile: 'AI_WEB_CENTRAL' })
+  api.listLaboratories.mockResolvedValue({
+    items: [{ id: 'lab-1', code: 'L1', name: 'Lab 1', has_display_pin: true }],
+    pagination: { total: 1 },
+  })
+  api.listDevices.mockClear()
+  api.listKiosks.mockClear()
+  const wrapper = mount(KiosksView, { global: { plugins: [adminPinia()] } })
+  try {
+    await flushPromises()
+    expect(wrapper.get('[data-testid="laboratory-display-pin-table"]').text()).toContain('Lab 1')
+    expect(wrapper.find('[data-testid="open-kiosk-registration"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Belum ada layar terdaftar')
+    expect(api.listDevices).not.toHaveBeenCalled()
+    expect(api.listKiosks).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+  }
 })

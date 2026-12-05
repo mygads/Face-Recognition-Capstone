@@ -69,7 +69,7 @@ const settingsTabs = computed<{ id: SettingsTab; label: string }[]>(() => {
   if (readiness.value?.deployment_profile === 'AI_WEB_CENTRAL') {
     return [
       { id: 'enrollment', label: 'Enrollment' },
-      { id: 'central', label: 'AI Web Central' },
+      { id: 'central', label: 'Pengenalan global' },
     ]
   }
   if (readiness.value?.deployment_profile === 'AI_CENTRAL') {
@@ -524,7 +524,11 @@ onBeforeUnmount(() => {
     <UiPageHeader
       eyebrow="Infrastruktur · konfigurasi AI"
       title="Konfigurasi AI"
-      description="Atur kualitas kamera dan pengenalan, lalu pantau apakah pengaturan sudah diterapkan."
+      :description="
+        readiness?.deployment_profile === 'AI_WEB_CENTRAL'
+          ? 'Pengaturan global untuk seluruh kamera browser.'
+          : 'Atur kualitas kamera dan pengenalan wajah.'
+      "
     >
       <template #actions>
         <UiButton

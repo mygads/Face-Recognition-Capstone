@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { getPublicDisplayProfile } from '../api/client'
 import { useRoute } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 
@@ -40,6 +41,20 @@ interface MenuGroup {
 const auth = useAuthStore()
 const route = useRoute()
 const schoolLogoUrl = '/logo-sekolah.png'
+const webCentral = ref(false)
+let alive = true
+onMounted(async () => {
+  try {
+    const { deployment_profile } = await getPublicDisplayProfile()
+    if (alive) webCentral.value = deployment_profile === 'AI_WEB_CENTRAL'
+  } catch {
+    // The menu is not an authorization boundary; preserve existing navigation
+    // if the profile is temporarily unavailable. Device views verify independently.
+  }
+})
+onBeforeUnmount(() => {
+  alive = false
+})
 
 const expandedGroups = ref<Record<string, boolean>>({
   'data-master': true,
@@ -130,12 +145,14 @@ const menuGroups = computed<MenuGroup[]>(() => {
         heading: 'Infrastruktur',
         entries: [
           {
-            label: 'Perangkat & AI',
+            label: webCentral.value ? 'Kamera & AI' : 'Perangkat & AI',
             icon: 'devices',
             groupKey: 'perangkat-ai',
             activeWhen: ['/app/devices', '/app/camera-preview', '/app/kiosks', '/app/ai-setup'],
             children: [
-              { label: 'Perangkat', to: '/app/devices', testid: 'devices-link' },
+              ...(!webCentral.value
+                ? [{ label: 'Perangkat', to: '/app/devices', testid: 'devices-link' }]
+                : []),
               { label: 'Preview Kamera', to: '/app/camera-preview', testid: 'camera-preview-link' },
               { label: 'Layar Presensi', to: '/app/kiosks', testid: 'kiosks-link' },
               { label: 'Konfigurasi AI', to: '/app/ai-setup', testid: 'ai-setup-link' },
@@ -284,12 +301,13 @@ const menuGroups = computed<MenuGroup[]>(() => {
     })
   }
   if (hasPerm('device_operate')) {
-    infra.push({
-      label: 'Perangkat',
-      icon: 'devices',
-      to: '/app/devices',
-      testid: 'devices-link',
-    })
+    if (!webCentral.value)
+      infra.push({
+        label: 'Perangkat',
+        icon: 'devices',
+        to: '/app/devices',
+        testid: 'devices-link',
+      })
     infra.push({
       label: 'Preview Kamera',
       icon: 'videocam',

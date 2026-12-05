@@ -1,5 +1,11 @@
 import { randomInt } from 'node:crypto'
 import { expect, test, type Page } from '@playwright/test'
+
+test.beforeEach(async ({ page }) => {
+  await page.route('**/api/v1/public/display-profile', (route) =>
+    route.fulfill({ json: { deployment_profile: 'AI_EDGE' } }),
+  )
+})
 import { stubNoActiveBrowserSession } from './session-fixture'
 
 // Credential-like values should not be persisted in browser artifacts.
