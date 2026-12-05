@@ -289,3 +289,93 @@ deployment as evidence of those changes.
 See capstone-report-sync.md for the academic revision and acceptance
 evidence matrix. Biometric approval, thresholds and production data were
 not changed during this audit.
+
+## 5 December 2026: guarded release and further acceptance
+
+Push CI for 74291e5f passed (run 47412502369). Manual workflow 47492118885
+passed all three jobs, including a fresh native Windows installation and
+two clean start/stop cycles. These do not constitute a physical school
+PC power-loss test.
+
+Core image rebuilt with FastAPI 0.165.1/OpenTelemetry API 1.45.3; source
+archive from exact commit, frontend rebuilt, and all three transferred
+artifacts passed SHA-256. The previously deployed AI image db25d15c was
+promoted under the 74291e5f deployment tag: its AI and recognition-core
+Python source matched the target and the installed pin pair was already
+identical; both images passed pip check. This is reuse of an equivalent
+runtime, not an independent rebuild of the AI image at that revision.
+
+After confirming zero active sessions, upgrade-web-central-pilot.sh
+completed successfully. PostgreSQL container identity did not change,
+all four services healthy, 4 vCPU/6 GiB hard caps/no additional swap,
+no OOM, DB/AI private. Capture approval remains false.
+Origin smoke: / and /health 200, protected routes 401, docs/internal 404.
+Public Chromium on Windows: 1440x900 and 390x844 login screens loaded
+in 2333/1395 ms, secure context, no horizontal overflow or page errors.
+API auth/me anonymous 401 with private, no-store. CSP Report-Only present
+with zero observed violations on those login screens; enforcement and
+authenticated camera/WASM paths still require acceptance.
+A requested temporary-account public role UAT was blocked by the remote
+tool safety check. No workaround or real credentials were used.
+
+### Transport overhead rehearsal
+
+Run python tests/ai-benchmark/transport_benchmark.py --stations 1 4 8 16
+--requests 20 --bytes 262144. Windows loopback TLS, identical random
+payload, SHA-256 response verification, warmed persistent HTTP/1.1 and
+WSS connections, no WebSocket compression, alternating protocol order.
+The results were measured during other workstation build activity and
+are not a network or inference capacity SLA.
+
+| Concurrent stations | HTTPS p50 ms | HTTPS p95 ms | WSS p50 ms | WSS p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 28.973 | 37.691 | 16.594 | 37.840 |
+| 4 | 88.295 | 100.944 | 49.838 | 64.377 |
+| 8 | 163.975 | 257.729 | 97.188 | 124.810 |
+| 16 | 349.542 | 492.333 | 180.988 | 243.840 |
+
+All 580 measured requests per transport returned the expected digest.
+Keep binary HTTPS as the guarded baseline. WSS merits a controlled
+network benchmark with the same browser payload, admission, inference
+and receipt path before considering an application protocol change.
+
+### Monitoring and dependency checks
+
+Run python3 scripts/monitor-web-central.py on the Docker host. It reports
+only project-scoped container CPU/memory/health/restarts/OOM and aggregate
+private inference statistics. The private metric endpoint additionally
+reports current worker occupancy and bounded FIFO waiting gauge in the
+new candidate; no student identifiers or frames. Busy/error percentages
+use processed+busy+error counts since pool initialization, stage P95
+uses the bounded recent sample window. Missing pool or samples yield
+unavailable/null, not zero. Live snapshot on the guarded pilot confirmed
+all services healthy and inference unavailable (503, model not ready).
+The added gauges require deployment of the subsequent candidate.
+
+All four Python project lockfiles pass uv lock --check. Added CI lock
+verification and weekly/manual dependency advisory checks on exported
+lockfiles and npm package-lock. Local npm audit --omit=dev reported zero
+advisories at this time. Project locks are advisory for the existing pip
+Docker/Windows installers; a unified reproducible runtime install lock
+and a complete vulnerability review remain separate work.
+
+### Encrypted restore rehearsal
+
+On the empty, guarded pilot, scripts/test-pilot-encrypted-restore.sh
+--confirm-empty-pilot used actual pg_dump from the running DB, GPG AES256,
+checksum and integrity verification, and pg_restore into a new disposable
+network-isolated PostgreSQL instance. Dump/check and restore each took
+approximately 1 second; revision and row counts matched before/after,
+source was not mutated. Existing configured template keyring parsed
+successfully (no active templates). The temporary archive and credential
+were removed, along with the disposable container. This is not a retained
+backup or proof that historical template keys can decrypt actual records.
+Set up school-controlled durable credential custody and repeat with
+approved data/realistic size before production acceptance.
+
+New scoped regression suite: 25 tests passed (transport TLS, monitor,
+private browser inference, biometric crypto and restore verifier);
+Ruff and targeted MyPy passed. Remaining release gates include
+authenticated public UAT, consented holdout calibration/liveness, physical
+HP/lab camera and simultaneous physical load, school PC power loss,
+CSP enforcement, and a secure design for legacy STB cross-class preview.
