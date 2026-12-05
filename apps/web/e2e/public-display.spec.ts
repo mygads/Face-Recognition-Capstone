@@ -905,6 +905,10 @@ test('PIN grant activates Web Central presensi without staff login and survives 
       expect(route.request().method()).toBe('POST')
       const body = route.request().postDataBuffer()
       expect(body && body.readUInt32BE(0)).toBe(3)
+      if (attempts === 1) {
+        await route.fulfill({ json: { attempt_id: 'synthetic-retry', outcome: 'retry' } })
+        return
+      }
       await route.fulfill({
         json: {
           attempt_id: 'synthetic-attempt',
@@ -934,9 +938,19 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.getByTestId('display-pin-input').fill('1234')
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(
+    page.getByText('Wajah belum terverifikasi. Atur posisi dan coba lagi.', { exact: true }),
+  ).toBeVisible()
+  await expect(
+    page.getByText('Peserta berikutnya: kosongkan area kamera terlebih dahulu.'),
+  ).toHaveCount(0)
+  const retry = page.getByRole('button', { name: 'Coba lagi', exact: true })
+  await expect(retry).toBeEnabled()
+  expect(attempts).toBe(1)
+  await retry.click()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByRole('heading', { name: 'Presensi berhasil' })).toBeVisible()
-  expect(attempts).toBe(1)
+  expect(attempts).toBe(2)
   expect(leases).toBe(1)
   await expect(page.getByRole('link', { name: 'Masuk sebagai petugas' })).toHaveCount(0)
   await page.reload()
@@ -944,7 +958,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await expect(page.getByTestId('display-pin-input')).toHaveCount(0)
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   expect(leases).toBe(2)
-  expect(attempts).toBe(2)
+  expect(attempts).toBe(3)
   expect(staffRefreshes).toBe(0)
   expect(forbiddenRequests).toEqual([])
 })
