@@ -174,6 +174,13 @@ def test_private_route_binary_decode_consensus_cache_and_isolation(
         assert stats.status_code == 200
         report = stats.json()
         assert report["counts"] == {"processed": 2, "busy": 0, "error": 1}
+        assert report["admission"] == {
+            "workers": 1,
+            "workers_busy": 0,
+            "waiting": 0,
+            "max_waiting": 6,
+            "wait_limit_ms": 250,
+        }
         assert report["stages"]["total"]["samples"] == 3
         assert report["stages"]["inference"]["samples"] == 2
         assert str(FIRST) not in stats.text
@@ -214,6 +221,7 @@ def test_fifo_waiters_cannot_be_overtaken(tmp_path: Path) -> None:
     # Generous test-only deadline avoids depending on the OS scheduler speed.
     pool._wait_seconds = 3.0
     held = pool._claim()
+    assert pool.status_snapshot()["admission"]["workers_busy"] == 1
     order: list[int] = []
     first_release = threading.Event()
 

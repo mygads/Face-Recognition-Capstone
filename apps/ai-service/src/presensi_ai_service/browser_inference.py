@@ -133,6 +133,22 @@ class BrowserPool:
         self._size = len(workers)
         self.metrics = BrowserStageMetrics()
 
+    def status_snapshot(self) -> dict[str, Any]:
+        """Report bounded aggregate admission gauges without identities or frames."""
+        with self._condition:
+            waiting = len(self._waiters)
+            available = self._available.qsize()
+        return {
+            **self.metrics.snapshot(),
+            "admission": {
+                "workers": self._size,
+                "workers_busy": self._size - available,
+                "waiting": waiting,
+                "max_waiting": self._max_waiting,
+                "wait_limit_ms": round(self._wait_seconds * 1000),
+            },
+        }
+
     def prune(self) -> None:
         now = time.monotonic()
         with self._lock:
@@ -384,4 +400,4 @@ def browser_metrics(
     pool: BrowserPool | None = request.app.state.browser_pool
     if pool is None:
         raise HTTPException(503, "model_not_ready")
-    return pool.metrics.snapshot()
+    return pool.status_snapshot()

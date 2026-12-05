@@ -1,0 +1,169 @@
+"""Read-only snapshot for a Web Central Compose pilot; never publish it."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+from datetime import UTC, datetime
+from typing import Any
+
+# Run inside the AI container, where the service credential already exists.
+# The request is confined to loopback and redirects/proxies are disabled.
+METRICS_PROBE = """
+import json
+import os
+import urllib.error
+import urllib.request
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+try:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), NoRedirect()
+    )
+    request = urllib.request.Request(
+        "http://127.0.0.1:8001/internal/web-capture/metrics",
+        headers={"Authorization": "Bearer " + os.environ[
+            "PRESENSI_WEB_CAPTURE_SHARED_SECRET"
+        ]},
+    )
+    with opener.open(request, timeout=5) as response:
+        payload = json.loads(response.read(65536))
+    print(json.dumps({"status": "ready", "metrics": payload}))
+except urllib.error.HTTPError as exc:
+    print(json.dumps({"status": "unavailable", "http_status": exc.code}))
+except (OSError, ValueError, KeyError):
+    print(json.dumps({"status": "unavailable"}))
+"""
+
+
+def docker(*args: str) -> str:
+    result = subprocess.run(
+        ["docker", *args], capture_output=True, text=True, timeout=20, check=True
+    )
+    return result.stdout
+
+
+def summarize_metrics(report: dict[str, Any]) -> dict[str, Any]:
+    if report.get("status") != "ready":
+        code = report.get("http_status")
+        return {
+            "status": "unavailable",
+            "http_status": code if isinstance(code, int) else None,
+        }
+    metrics = report["metrics"]
+    counts = {
+        key: int(metrics["counts"][key]) for key in ("processed", "busy", "error")
+    }
+    if any(value < 0 for value in counts.values()):
+        raise ValueError("Negative counter")
+    total = sum(counts.values())
+    stages = {}
+    for key in ("queue_wait", "unpack", "gallery", "decode", "inference", "total"):
+        if key in metrics["stages"]:
+            stage = metrics["stages"][key]
+            stages[key] = {
+                "samples": int(stage["samples"]),
+                "p50_ms": float(stage["p50_ms"]),
+                "p95_ms": float(stage["p95_ms"]),
+            }
+    admission = metrics.get("admission")
+    return {
+        "status": "ready",
+        "counts": counts,
+        "busy_pct": round(100 * counts["busy"] / total, 2) if total else None,
+        "error_pct": round(100 * counts["error"] / total, 2) if total else None,
+        "sample_window": int(metrics["window"]),
+        "stages": stages,
+        "admission": (
+            {
+                key: int(admission[key])
+                for key in (
+                    "workers",
+                    "workers_busy",
+                    "waiting",
+                    "max_waiting",
+                    "wait_limit_ms",
+                )
+            }
+            if isinstance(admission, dict)
+            else None
+        ),
+    }
+
+
+def snapshot(project: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", project):
+        raise ValueError("Invalid Compose project name")
+    names = [f"{project}-{name}-1" for name in ("db", "api", "ai-service", "web")]
+    stats = [
+        json.loads(line)
+        for line in docker(
+            "stats", "--no-stream", "--format", "{{json .}}", *names
+        ).splitlines()
+        if line.strip()
+    ]
+    if {item["Name"] for item in stats} != set(names):
+        raise ValueError("Unexpected Docker stats scope")
+    containers = []
+    for item in stats:
+        name = item["Name"]
+        state = (
+            docker(
+                "inspect",
+                "--format",
+                "{{.State.Health.Status}}|{{.State.OOMKilled}}|{{.RestartCount}}",
+                name,
+            )
+            .strip()
+            .split("|")
+        )
+        health, oom, restarts = state
+        containers.append(
+            {
+                "service": name.removeprefix(project + "-").removesuffix("-1"),
+                "cpu": item["CPUPerc"],
+                "memory": item["MemUsage"],
+                "memory_percent": item["MemPerc"],
+                "health": health,
+                "oom_killed": oom == "true",
+                "restarts": int(restarts),
+            }
+        )
+    return {
+        "sampled_at": datetime.now(UTC).isoformat(),
+        "containers": containers,
+        "inference": summarize_metrics(
+            json.loads(
+                docker("exec", f"{project}-ai-service-1", "python", "-c", METRICS_PROBE)
+            )
+        ),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", default="presensi-web-central")
+    args = parser.parse_args()
+    try:
+        report = snapshot(args.project)
+        print(json.dumps(report, indent=2, allow_nan=False))
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        print('{"status":"snapshot_failed"}')
+        return 2
+    return (
+        0
+        if all(
+            item["health"] == "healthy" and not item["oom_killed"]
+            for item in report["containers"]
+        )
+        else 1
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
