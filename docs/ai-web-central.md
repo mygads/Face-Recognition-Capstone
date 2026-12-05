@@ -436,3 +436,80 @@ Operator checks:
 The admin password policy remains minimum 12 characters. No account
 credentials, production dataset, recognition thresholds or capture
 approval were changed in this remediation.
+
+## 5 December 2026: synchronized guarded pilot, telemetry and live role QA
+
+Quality CI 47496148444 passed for 9e3551ff. The exact staged release
+was deployed using the guarded upgrade script; PostgreSQL container
+identity was preserved, all four containers healthy, origin protected
+routes rejected unauthorized requests, 4 CPU/6 GiB caps preserved.
+Capture approval remains false.
+
+Private monitoring service/timer installed on Ubuntu with a five-minute
+calendar interval, persistent timer and local journal output. First
+execution Result=success, ExecMainStatus=0. New snapshot checks capture
+approval, container health, OOM and memory pressure (85% heuristic;
+not a calibrated SLA); missing inference metrics on an approved system
+are an alert, but guarded disabled capture is not represented as an
+inference failure. No external alert recipient or public metrics route
+configured. Check:
+  systemctl --user list-timers presensi-pilot-monitor.timer --all
+  journalctl --user -u presensi-pilot-monitor.service --no-pager -n 60
+
+### Actual YuNet/SFace runtime smoke (not recognition validation)
+
+tests/ai-benchmark/model_runtime_smoke.py --models /models --samples 20
+ran inside an isolated, no-network, read-only candidate container
+(1 CPU, 768 MiB) with the existing models mounted read-only. Exact model
+SHA256 and sizes matched docs/models.md. OpenCV 4.14.0; load 56.871 ms;
+YuNet blank 640x480 frame P50/P95 14.399/15.050 ms; SFace constant
+112x112 input feature P50/P95 22.113/23.086 ms. Feature dimension 128
+and normalized; no face detected on blank input. No person, recognition
+threshold, matching, liveness or attendance tested; no embeddings saved.
+
+### Private laptop-to-Ubuntu transport rehearsal
+
+tests/ai-benchmark/network_transport_qa.py uses pinned ephemeral TLS,
+a loopback-only server, and an owner-managed SSH forward. Server was
+a disposable isolated resource-capped container (0.5 CPU / 512 MiB);
+no production endpoint was used. Windows client sent identical random
+256 KiB payloads over warmed HTTPS/WSS, five measured requests per
+station, verifying every SHA256 ACK. 145 successful measured samples
+per transport. No TLS verification disabled. Temporary server/forward
+and certificate files removed. Results are single-run transport-only
+measurements, not Cloudflare, camera, or real inference performance.
+
+| Stations | HTTPS p50 ms | HTTPS p95 ms | WSS p50 ms | WSS p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 40.671 | 48.558 | 26.535 | 31.831 |
+| 4 | 67.560 | 183.112 | 60.834 | 78.141 |
+| 8 | 154.833 | 252.184 | 136.597 | 172.721 |
+| 16 | 254.392 | 388.206 | 240.425 | 288.549 |
+
+WSS merits further controlled application-level benchmarking; HTTPS
+remains the production baseline. No WebRTC benchmark or public tunnel
+transport change made.
+
+### Live role acceptance
+
+New Playwright roles-live-parity spec exercises all three roles against
+actual Core and disposable PostgreSQL using isolated synthetic fixture
+accounts. Local Windows run: 4/4 passed including previous admin smoke.
+Admin could open accounts/devices; teacher could not; laborant could
+open devices but not accounts. Actual authenticated /auth/me and
+/accounts permissions matched UI route guards. CI seeds all three
+synthetic roles with independent random ephemeral passwords. Public
+accounts, actual school data, and existing admin password were not
+changed. This is not authenticated public UAT or an exhaustive click
+audit of all pages.
+
+ADR-005 documents a proposed separate off-session STB preview lease
+and private inference contract. Existing Edge gallery remains denied
+to STB even with operator auth; regression tested. No new STB preview
+feature or public biometric endpoint claimed.
+
+Outstanding field gates: approved local holdout dataset and liveness
+weights, consented physical HP/laptop/STB camera tests, physical load,
+school PC reboot, real keyring/offsite recovery and public authenticated
+role UAT. CSP remains Report-Only pending authenticated camera/WASM
+acceptance. Do not activate capture until the field gates pass.

@@ -102,12 +102,15 @@ jobs:
           JWT_SESSION_COOKIE_SECURE: "false" # HTTP on loopback only
           PRESENSI_RETENTION_SWEEP_HOURS: "0"
           PRESENSI_E2E_LIVE: "1"
+          PRESENSI_E2E_ALL_ROLES: "1"
           PRESENSI_E2E_API_URL: http://127.0.0.1:8000
           API_PROXY_TARGET: http://127.0.0.1:8000
         run: |
           set -euo pipefail
           export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(48))')"
           export PRESENSI_E2E_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          export PRESENSI_E2E_TEACHER_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          export PRESENSI_E2E_LABORANT_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
           python - <<'PY'
           import os
           from presensi_api.api.security.passwords import hash_password
@@ -116,15 +119,21 @@ jobs:
           from presensi_api.db.session import get_session_factory
 
           # PostgreSQL here is an ephemeral GitHub Actions service, never a school DB.
-          with get_session_factory().begin() as db:
-              user = User(
-                  email="admin@local.test",
-                  full_name="Synthetic CI Admin",
-                  password_hash=hash_password(os.environ["PRESENSI_E2E_PASSWORD"]),
-              )
-              db.add(user)
-              db.flush()
-              db.add(UserRole(user_id=user.id, role_id=role_id_for_code("ADMIN")))
+          assert os.environ["APP_ENV"] == "test"
+          for role, email, password_env in (
+              ("ADMIN", "admin@local.test", "PRESENSI_E2E_PASSWORD"),
+              ("TEACHER", "teacher@local.test", "PRESENSI_E2E_TEACHER_PASSWORD"),
+              ("LABORANT", "laborant@local.test", "PRESENSI_E2E_LABORANT_PASSWORD"),
+          ):
+              with get_session_factory().begin() as db:
+                  user = User(
+                      email=email,
+                      full_name=f"Synthetic CI {role.title()}",
+                      password_hash=hash_password(os.environ[password_env]),
+                  )
+                  db.add(user)
+                  db.flush()
+                  db.add(UserRole(user_id=user.id, role_id=role_id_for_code(role)))
           PY
           python - <<'PY'
           import socket

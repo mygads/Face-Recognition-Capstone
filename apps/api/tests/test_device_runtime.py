@@ -1284,3 +1284,16 @@ def test_identity_preview_gallery_requires_both_credentials_and_is_session_indep
     response = _request("GET", url, operator_token=admin_token)
     assert response.status_code == 200
     assert {row["student_id"] for row in response.json()["roster"]} == {str(STUDENT_ID)}
+    # An authenticated STB must never receive the Edge-only gallery, even
+    # with an admin operator token. A future relay must use its own contract.
+    with factory.begin() as session:
+        device = session.get(Device, DEVICE_ID)
+        assert device is not None
+        device.device_type = "camera_gateway"
+        device.deployment_profile = "STB_GATEWAY"
+    denied = _request("GET", url, operator_token=admin_token)
+    assert denied.status_code == 409
+    assert denied.json()["error"]["code"] == "identity_preview_unavailable"
+    assert "roster" not in denied.json()
+    with factory() as session:
+        assert session.query(AttendanceRecord).count() == 0
