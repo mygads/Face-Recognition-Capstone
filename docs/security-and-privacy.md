@@ -24,7 +24,8 @@ student or minor face data belongs in Git, tests, CI, screenshots, or benchmark
 fixtures.
 
 No cloud face-recognition SaaS: all recognition stays in `libs/recognition-core`
-on lab PCs (AI_EDGE) or the central AI server (AI_CENTRAL). No biometric image,
+on lab PCs (AI_EDGE) or the private central AI service (AI_CENTRAL and
+AI_WEB_CENTRAL). No biometric image,
 embedding, or candidate payload is sent to any third-party recognition API. Any
 SaaS proposal is a stop-and-ask architecture change per AGENTS.md.
 
@@ -57,6 +58,12 @@ SaaS proposal is a stop-and-ask architecture change per AGENTS.md.
   `python -m presensi_api.biometric_key_rotation`; keep old keys available until
   all active rows have been rotated and verified. Store production keys in a
   managed secret store and restrict access to the API workload.
+
+Web Central uses authorized browser capture or a lab-scoped kiosk grant,
+short-lived leases, a private Core-to-AI service credential and roster revision
+checks. Identity preview is restricted to authorized enrollment operators and
+does not record attendance. Aggregate diagnostics stay private. See
+[Web Central](ai-web-central.md).
 
 ## Request protections
 

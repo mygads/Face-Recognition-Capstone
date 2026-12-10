@@ -1,10 +1,13 @@
 # Central AI Service
 
-FastAPI inference process for profile `AI_CENTRAL`. It receives short frame
-bursts from authenticated edge devices, decodes images in memory, runs the shared
-`libs/recognition-core` pipeline, and returns recognition decision metadata. The
-Core API remains the authority for session/device/roster rules and final
-attendance.
+FastAPI inference service for `AI_CENTRAL` (native STB gateway) and
+`AI_WEB_CENTRAL` (browser capture via Core API). Both use the shared
+`libs/recognition-core` pipeline and transient frames. Only Core API validates
+session/roster rules and records attendance.
+
+The device-authenticated burst protocol below applies to the STB profile.
+For Web Central, see the [operator and deployment guide](../../docs/ai-web-central.md).
+Web Central has a separate private Core-to-AI transport and requires liveness.
 
 ## Development setup
 
@@ -26,7 +29,7 @@ The Compose binding defaults to loopback. For an authorized LAN test, set
 the matching firewall rule. Use TLS or a trusted TLS-terminating proxy in a
 shared environment; the local Compose profile is for development.
 
-## Device authentication and request limits
+## Device authentication and request limits (STB)
 
 Recognition requires both `X-Device-ID` and an `Authorization: Bearer <token>`
 header. `PRESENSI_AI_DEVICE_TOKENS` is a JSON object mapping device UUIDs to
@@ -79,14 +82,15 @@ license notes are in [`docs/models.md`](../../docs/models.md).
 Compose mounts the ignored local `models/weights` folder read-only at `/models`;
 for a native run, set model paths to files on the host instead.
 
-Liveness is disabled unless explicitly configured. Enabling it requires a local
+For the STB protocol, liveness is disabled unless explicitly configured.
+Web Central requires enabled and required liveness before recognition. Enabling it requires a local
 model path, version, and calibrated score. The `anti-spoof-mn3` candidate noted
 in `docs/models.md` is not cleared for operational attendance until its dataset
 and weight licensing are reviewed; do not use it as an automatic production
 default. Apply supervised session/physical controls while no cleared liveness
 model is configured.
 
-## Session gallery cache
+## Session gallery cache (STB)
 
 The service keeps active session roster templates in `SessionGalleryCache`, in
 memory only. Snapshots are scoped by device and session, must match the running
@@ -109,6 +113,15 @@ so the service fails closed until Core API becomes reachable.
 Do not add a public gallery-upload route. Provision the device credential
 through the Core API and configure its protected token file on the edge agent.
 
+## Web Central service boundary
+
+Browser requests go to Core, not directly to AI. Core checks operator or
+kiosk grant, roster revision and lease before private inference. The private
+worker pool checks model/configuration readiness, mandatory liveness and
+multi-frame consensus. Its operational monitor reports aggregate rejection
+categories and stage latency, not participant identities or images.
+See the [Web Central guide](../../docs/ai-web-central.md#troubleshooting-dan-monitoring).
+
 ## Health and metrics
 
 - `GET /health` reports process health.
@@ -124,7 +137,9 @@ When a trusted device opts in with `X-Benchmark-Timing: true`, the response adds
 The setting defaults to false and should be turned off after the run. Stage
 names and durations do not include images, templates, or student identifiers.
 
-Metrics reset when the process restarts. They are operational indicators, not a
+Web Central uses its separate private `/internal/web-capture/metrics` endpoint.
+Use the read-only [monitor script](../../scripts/monitor-web-central.py) on the
+authorized server; do not publish the endpoint. Metrics reset when the process restarts. They are operational indicators, not a
 substitute for the offline evaluation harness or a hardware throughput test.
 
 ## Verification

@@ -17,7 +17,7 @@ Audit: 11 Desember 2026, 00:10 WIB. Runtime dan GitHub main saat pengukuran:
 | Latensi inferensi internal | p50 185,61 ms; p95 313,90 ms (32 sampel) |
 | Total internal | p50 195,72 ms; p95 331,04 ms (42 sampel) |
 | Penolakan terklasifikasi | 22 capture quality, 3 consensus, 0 kategori lain |
-| Backup pilot terjadwal | failed; helper hanya menerima pilot kosong nonaktif |
+| Backup pilot terjadwal | Saat snapshot awal: failed (helper khusus pilot kosong); kini dinonaktifkan |
 
 Counter di atas bukan jumlah siswa, bukan tingkat akurasi dan bukan hasil
 benchmark terkontrol. Processed tidak berarti matched. Error 23,81% adalah
@@ -28,16 +28,20 @@ lolos karena proses dapat berhenti sebelum tahap tersebut.
 
 ## Keputusan penerimaan
 
-**Pilot terbatas aktif; penerimaan produksi belum lengkap.**
+**Pilot aktif. Pengujian lapangan ditangani pemilik proyek.**
+
+Pemilik menyampaikan load test telah dicoba dan berjalan baik pada
+11 Desember 2026. Jumlah kamera, durasi, metrik dan artefak pengukuran belum
+diberikan, sehingga tidak dicatat sebagai benchmark independen.
 
 | Gate | Status | Tindak lanjut |
 | --- | --- | --- |
 | Ketersediaan runtime | Lulus pada snapshot | Monitoring berkala dan uji pemulihan |
 | CI software rilis | Lulus (PR #13) | Ulangi pada perubahan kode |
-| Kamera fisik dan kualitas | Belum lulus penerimaan | Uji kondisi cahaya/posisi dan capture nyata berizin |
-| Recognition dan liveness | Belum tervalidasi representatif | Holdout lokal, FAR/FRR, uji anti-spoof berizin |
-| Kapasitas 1–16 kamera | Belum terbukti | Load nyata, end-to-end p50/p95 |
-| Backup/restore data berisi peserta | Terhambat | Tetapkan backup terenkripsi, key custody, off-host restore dan retensi |
+| Kamera fisik dan kualitas | Pengujian lanjutan oleh pemilik | Uji kondisi cahaya/posisi dan capture nyata berizin |
+| Recognition dan liveness | Pengujian lanjutan oleh pemilik | Catat hasil validasi representatif dan pengujian berizin |
+| Load test | Dilaporkan aman oleh pemilik | Simpan jumlah kamera, durasi, p50/p95 dan error bila tersedia |
+| Backup otomatis pilot kosong | Dinonaktifkan atas arahan pemilik | Tidak dijadwalkan lagi; arsip yang ada dipertahankan |
 | PC lab / STB | MANUAL HARDWARE TEST REQUIRED | Uji perangkat target, jaringan dan power recovery |
 
 Jangan menghapus data, menurunkan threshold, membuka endpoint internal, atau
@@ -48,11 +52,14 @@ bila verifikasi tidak dapat dilakukan. Lihat [panduan Web Central](ai-web-centra
 
 ## Pemeliharaan
 
-Monitoring yang terpasang sebelumnya tidak menampilkan rejection_counts,
-sedangkan skrip pada main menampilkannya. Sinkronkan skrip monitor melalui
-rilis terkontrol. Jangan menggunakan helper backup pilot kosong untuk data
-berisi peserta dengan menghapus guard-nya. Backup terjadwal memerlukan
-kebijakan pemulihan yang sesuai; kesehatan database bukan pengganti backup.
+Pada 11 Desember 2026 skrip monitoring terpasang disinkronkan dengan
+repository, checksum cocok, dan service monitoring berhasil dijalankan
+(Result=success, ExecMainStatus=0). Timer monitoring tetap aktif setiap lima
+menit. Timer backup pilot kosong dinonaktifkan dan tidak lagi terjadwal atas
+arahan pemilik. Arsip dan database tidak dihapus. Pemulihan otomatis data
+berisi peserta belum tersedia; untuk penggunaan resmi, kelola pemulihan
+dan kunci sesuai kebijakan sekolah. Tidak ada perubahan model, threshold,
+liveness, izin biometrik, atau catatan presensi dalam pemeliharaan ini.
 
 Riwayat bukti sebelum audit ini tersimpan di
 [arsip Web Central](archive/ai-web-central-history-20261205.md) dan Git.

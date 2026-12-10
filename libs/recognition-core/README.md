@@ -1,7 +1,7 @@
 # Recognition Core
 
-Python package for the shared face-recognition pipeline used by AI_EDGE and
-AI_CENTRAL. Domain contracts and pipeline orchestration remain framework-independent.
+Python package for the shared face-recognition pipeline used by AI_EDGE,
+AI_CENTRAL and AI_WEB_CENTRAL. Domain contracts and pipeline orchestration remain framework-independent.
 Optional OpenCV Zoo adapters provide a YuNet detector, SFace alignment/embedder, and
 cosine matcher. Frames stay transient and are not retained by the package.
 
@@ -28,7 +28,9 @@ Liveness policy must be configured explicitly when constructing
 model stage; enabled mode requires a local `LivenessModel` and an explicit
 `min_live_score`. Required mode fails closed on missing, inconclusive, or
 below-cutoff scores and does not embed or match that frame. Advisory mode can
-report scores but does not block identity recognition. The configured live-class
+report scores but does not block identity recognition. The Web Central caller
+requires enabled and required liveness; generic package options do not override
+that profile's readiness policy. The configured live-class
 score is propagated as `RecognitionDecision.liveness_score`.
 
 `MultiFrameDecisionEngine` is the configurable implementation. It gates sampling

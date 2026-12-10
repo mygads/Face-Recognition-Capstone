@@ -6,6 +6,10 @@ dan terdaftar sebagai `AI_EDGE` (`edge_pc`) atau `STB_GATEWAY`
 (`camera_gateway`). Field ini mencatat profile kamera; versi model yang
 dilaporkan gateway boleh kosong karena versioning inference milik AI service.
 
+AI_WEB_CENTRAL tidak menggunakan registrasi device native atau token agent.
+Kamera dipilih di browser dengan izin operator atau grant PIN lab.
+Lihat [panduan Web Central](../ai-web-central.md) untuk konfigurasi profil itu.
+
 ## Registrasi
 
 ADMIN membuat device di `/app/devices` (tipe + lab + profile). Kredensial

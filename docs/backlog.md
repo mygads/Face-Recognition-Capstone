@@ -9,9 +9,11 @@ Legenda status: `Belum` · `Dikerjakan` · `Menunggu verifikasi` · `Selesai`
 ## Sisa tugas
 
 Status pilot Web Central terkini: [audit operasional 11 Desember 2026](operations-status.md).
-Prioritas tambahan: diagnosis kualitas capture dan error inferensi; backup/restore
-data berisi peserta; kalibrasi dan uji kamera fisik. Riwayat di bawah bukan
-status release terkini.
+Pemilik menangani akurasi, liveness dan uji kamera fisik; load test dilaporkan
+berjalan baik oleh pemilik, tanpa laporan angka terperinci dalam repository.
+Monitoring terjadwal telah disinkronkan. Backup pilot kosong dinonaktifkan
+atas arahan pemilik; kebutuhan pemulihan data produksi tetap terpisah.
+Riwayat di bawah bukan status release terkini.
 
 | # | Tugas | Lokasi kode | Status | Pemilik |
 |---|-------|-------------|--------|---------|

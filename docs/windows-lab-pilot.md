@@ -1,6 +1,6 @@
 # Pilot AI Edge di Windows
 
-Panduan ini untuk **PC lab yang diawasi operator**, dengan Core API sudah disiapkan secara terpisah. Bukan persetujuan produksi, instal massal, atau presensi wajah otomatis. Untuk menjalankan server development di Windows, ikuti [README](../README.md#3-mulai-dari-clone-github); itu berbeda dari memasang agent di PC kamera.
+Panduan ini untuk **PC lab yang diawasi operator**, dengan Core API sudah disiapkan secara terpisah. Bukan persetujuan produksi, instal massal, atau presensi wajah otomatis. Untuk menjalankan server development di Windows, ikuti [README](../README.md#mulai-dari-clone-github); itu berbeda dari memasang agent di PC kamera.
 
 ## 1. Sebelum memasang
 

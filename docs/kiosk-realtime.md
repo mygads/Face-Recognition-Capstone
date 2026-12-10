@@ -1,5 +1,10 @@
 # Kiosk realtime: video lokal + push SSE + tanpa roster
 
+Dokumen ini menjelaskan arsitektur kiosk AI_EDGE dengan agent native.
+Untuk kiosk AI_WEB_CENTRAL berbasis PIN lab dan kamera browser, ikuti
+[panduan Web Central](ai-web-central.md#kiosk). Alur capture, grant, receipt
+dan percobaan ulang pada Web Central berbeda dari stream lokal Edge.
+
 Keputusan arsitektur kiosk (hasil audit performa): browser hanya me-render,
 inference tetap di edge-agent native (Python/ONNX). Tiga perubahan:
 

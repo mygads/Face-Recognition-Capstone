@@ -1,5 +1,9 @@
 # Kamera dan model lokal
 
+Panduan ini berfokus pada kamera native AI_EDGE dan STB. Untuk kamera
+HP/laptop pada AI_WEB_CENTRAL, gunakan [panduan Web Central](ai-web-central.md);
+browser membuka kamera sendiri dan AI Service memproses inferensi di server.
+
 Untuk pembagian konfigurasi AI_EDGE/STB, pengaturan mana yang dapat diubah,
 dan batas dashboard saat ini, lihat [panduan konfigurasi device](architecture/perangkat-dan-konfigurasi.md).
 
@@ -377,8 +381,9 @@ langsung di host saat perangkat perlu diubah.
 - Model saja belum mengaktifkan attendance. Diperlukan active session, snapshot
   roster, template terenkripsi dengan model/version yang cocok, device credential,
   nilai threshold hasil kalibrasi, dan edge-agent/AI-service yang terhubung.
-- SFace belum diberi izin penggunaan operasional oleh dokumen ini; liveness
-  contoh tetap nonaktif dan harus memakai kontrol sesi/fallback yang disetujui.
+- Persetujuan model dan batas lisensi dijelaskan di [Model](models.md).
+  Liveness contoh pada profil native dapat nonaktif; AI_WEB_CENTRAL wajib
+  menggunakan liveness. Ikuti kebijakan sesi/fallback yang disetujui.
 - Gunakan relawan dewasa yang setuju untuk uji kamera; jangan menyimpan atau
   mengirim foto siswa sebagai bukti kalibrasi.
 

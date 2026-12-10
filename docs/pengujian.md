@@ -6,6 +6,11 @@ spesifikasi harness; ringkasan benchmark deployment yang ter-generate
 (`summary.md`) diabaikan Git. Otoritas privasi: [security-and-privacy](security-and-privacy.md);
 keputusan model: [models](models.md).
 
+Untuk pengujian kamera browser AI_WEB_CENTRAL, ikuti
+[panduan Web Central](ai-web-central.md#pengujian-dan-pemeliharaan).
+Status pelaksanaan pemilik dan hasil audit terakhir dicatat terpisah di
+[status operasional](operations-status.md).
+
 ## Protokol lapangan: walk-through vs frontal
 
 Membandingkan perilaku walk-through dan fallback frontal pada AI_EDGE dan

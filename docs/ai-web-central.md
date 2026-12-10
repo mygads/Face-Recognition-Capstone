@@ -146,8 +146,10 @@ gambar, embedding, skor individu, token atau password.
 
 Gunakan fixture sintetis untuk CI. Penerimaan lapangan memerlukan uji fisik
 berizin, wajah terdaftar/tidak terdaftar, duplikasi, liveness, kondisi cahaya,
-pemutusan jaringan, penutupan sesi, dan load serentak. Backup pilot kosong
-tidak berlaku untuk database berisi peserta. Lihat
+pemutusan jaringan, penutupan sesi, dan load serentak. Load test pilot telah
+dicoba oleh pemilik; hasil terperinci belum tercatat di repository. Akurasi dan liveness lapangan ditangani pemilik proyek.
+Backup pilot kosong tidak berlaku untuk database berisi peserta dan jadwalnya
+sudah dinonaktifkan pada instalasi pilot saat ini. Lihat
 [status operasional](operations-status.md), [pengujian](pengujian.md),
 [model](models.md), dan [riwayat teknis](archive/ai-web-central-history-20261205.md).
 Riwayat tersebut bukan panduan konfigurasi saat ini.

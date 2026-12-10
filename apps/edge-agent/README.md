@@ -8,6 +8,9 @@ See `config/stb-gateway.example.yaml` for its separate starting configuration
 and the [AI_CENTRAL + STB deployment runbook](../../docs/deployment.md#4-runbook-ai_central--stb_gateway)
 for a clean Armbian install, central server, recovery, and acceptance checklists.
 
+AI_WEB_CENTRAL uses a browser camera and private server inference; it does
+not require this agent. See [Web Central](../../docs/ai-web-central.md).
+
 ## Quick setup from the device registry
 
 For a commissioning install, register one device per physical camera under

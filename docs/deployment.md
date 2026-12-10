@@ -91,7 +91,7 @@ yang sama dari clone yang sama. Update lokal `.env` diterapkan dengan mengganti
 file secara utuh setelah salinan baru selesai ditulis, bukan menimpa isinya
 langsung. Jangan jalankan dua setup atau edit `.env` bersamaan di clone itu.
 Untuk berhenti, ikuti
-[perintah dengan nama proyek yang sama](../README.md#3-mulai-dari-clone-github).
+[perintah dengan nama proyek yang sama](../README.md#mulai-dari-clone-github).
 
 Ganti profil: `--profile edge` / `--profile central` / `--profile web-central`. Lewati/ambil model
 menyusul: `--skip-model-download` / `--download-models` (~39 MB,

@@ -1,6 +1,7 @@
 # AI Inferensi: recognition-core, AI Service, Edge/STB Agent
 
-Satu pipeline Python di `libs/recognition-core` dipakai ulang edge dan central.
+Satu pipeline Python di `libs/recognition-core` dipakai ulang oleh AI_EDGE,
+AI_CENTRAL dan AI_WEB_CENTRAL.
 Tanpa FastAPI di core. Threshold identitas tidak punya default produksi — wajib
 kalibrasi lokal (lihat [pengujian](../pengujian.md) dan
 [models](../models.md)). Jangan salin threshold dari internet sebagai nilai
@@ -33,8 +34,9 @@ memblokir accept saat skor missing/inconclusive/gagal (plus guard fail-closed
 kedua terhadap custom temporal engine); optional = observasional. Kandidat
 `anti-spoof-mn3` (ONNX Runtime) hanya evaluasi: lisensi/training-dataset
 (CelebA-Spoof, non-commercial research) belum cleared untuk operasional —
-repo tanpa weights, tanpa download. Produksi tanpa liveness cleared wajib
-kontrol fisik/sesi terdokumentasi.
+repo tanpa weights, tanpa download. Pada profil native, produksi tanpa liveness cleared wajib
+kontrol fisik/sesi terdokumentasi. AI_WEB_CENTRAL selalu mensyaratkan liveness
+aktif dan wajib; ketersediaan model bukan bukti efektivitasnya.
 
 Kontrak stage = protokol Python (FaceDetection, FaceQuality, FaceEmbedding,
 CandidateMatch, RecognitionDecision, TrackDecision); adapter OpenCV/ONNX bisa
@@ -96,6 +98,16 @@ tetap dipakai, sync dilaporkan unavailable; threshold kosong → tetap degraded 
 (tidak fallback ke nilai tebak). `/health` = process check; `/metrics` =
 bounded count + p50/p95 latency burst (agregat, tanpa label student/device;
 akses dibatasi jaringan operasi). Liveness default disabled.
+
+## AI Web Central (kamera browser)
+
+Core menerima capture biner dari browser berizin, memvalidasi lease dan roster,
+lalu menghubungi AI Service privat. Worker pool melakukan inference dan
+mengembalikan keputusan kepada Core; tidak membuat attendance record sendiri.
+Preview identitas berizin tidak membuat catatan presensi. Monitoring agregat
+membedakan kualitas capture, liveness, matching, consensus dan alasan lain.
+Lihat [panduan Web Central](../ai-web-central.md) untuk kontrak, alur kiosk
+dan pemeliharaan.
 
 ## edge-agent / STB gateway
 

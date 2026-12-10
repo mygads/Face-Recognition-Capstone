@@ -34,7 +34,7 @@ Python, OpenCV dan ONNX Runtime. Core memvalidasi sesi, snapshot roster,
 otorisasi dan idempotensi sebelum mencatat presensi. Hasil inferensi bukan
 catatan kehadiran. Preview identitas tidak mencatat presensi.
 
-## 3. Mulai dari clone GitHub
+## Mulai dari clone GitHub
 
 ### Windows
 
@@ -81,7 +81,8 @@ Akun development kosong menggunakan `admin@local.test`. Ikuti
 mode. Pada Docker terkelola, baca hanya nilai `PRESENSI_BOOTSTRAP_PASSWORD`
 di file .env privat. Mode development manual lama dapat menggunakan default
 bootstrap jika tidak dioverride. Ganti password saat diminta (minimal 12
-karakter). Setup ulang tidak mereset akun existing. Production membuat akun awal secara interaktif melalui CLI
+karakter). Setup ulang tidak mereset akun yang sudah ada. Untuk production,
+buat akun awal secara interaktif melalui CLI
 `presensi_api.auth.create_user` setelah migrasi dan seed role; lihat
 [deployment](docs/deployment.md). Panduan [akun staf](docs/first-run-access.md)
 menjelaskan akses development dan pengelolaan staf.
@@ -104,6 +105,9 @@ menurut profil; lihat [panduan kamera](docs/camera-usage.md) dan
 
 ## Dokumentasi
 
+Mulai dari [indeks dokumentasi](docs/README.md) untuk memilih panduan sesuai
+peran dan profil.
+
 | Kebutuhan | Dokumen |
 | --- | --- |
 | Instalasi dan operasi | [Deployment](docs/deployment.md), [Windows](docs/windows-operator.md), [Web Central](docs/ai-web-central.md) |
@@ -125,9 +129,12 @@ sintetis; jangan memasukkan data wajah siswa atau rahasia ke Git.
 
 ## Kesiapan operasional
 
-Status sehat, model terpasang, dan tes sintetis lulus bukan bukti akurasi
-biometrik nyata. Pilot aktif harus tetap diawasi, dengan persetujuan peserta,
-fallback manual, kalibrasi dan uji fisik. Untuk rollout sekolah, selesaikan
-penerimaan lapangan, backup/restore data berisi peserta dan pengelolaan kunci.
-Lihat [status audit](docs/operations-status.md). Jangan menyalin rahasia atau
-embedding ke log, screenshot, issue, atau dokumentasi.
+Pilot Web Central aktif. Pengujian akurasi dan liveness lapangan ditangani
+oleh pemilik proyek; load test dilaporkan berjalan baik oleh pemilik.
+Hasil pengukuran terperinci perlu dicatat terpisah dari pemeriksaan kesehatan
+server dan tes sintetis. Gunakan fallback manual ketika verifikasi gagal.
+Jadwal backup otomatis pilot kosong dinonaktifkan; kebutuhan pemulihan data
+sekolah tetap harus dikelola sesuai kebijakan.
+Lihat [status operasional](docs/operations-status.md) untuk rincian dan batas
+verifikasi. Jangan menyalin rahasia atau embedding ke log, screenshot, issue,
+atau dokumentasi.

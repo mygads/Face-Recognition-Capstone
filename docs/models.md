@@ -5,13 +5,14 @@
 The camera preview and kiosk use MediaPipe Face Landmarker from the pinned
 `@mediapipe/tasks-vision` 1.2.3 package to draw a live 478-point face mesh. The
 same `CameraFrame` and mesh overlay render in both screens. Processing runs in a
-browser Web Worker and samples the agent's existing camera stream; the browser
-does not open a second camera. The worker prefers GPU and falls back to CPU.
+browser Web Worker. In AI_EDGE it samples the agent's existing camera stream
+without opening a second camera; in AI_WEB_CENTRAL it uses the authorized
+browser camera stream. The worker prefers GPU and falls back to CPU.
 
 This model only supplies visualization landmarks. It does not identify a
 student, create an attendance decision, replace YuNet/SFace, or persist camera
-frames. The AI_EDGE agent remains the owner of the camera and the existing
-recognition-core/API rules remain unchanged.
+frames. The AI_EDGE agent remains the owner of its camera; Web Central uses the browser
+stream. In both profiles recognition-core/API rules remain unchanged.
 
 The model task file is fetched from the official MediaPipe model URL on the
 first `npm run dev` or `npm run build`, then checked by exact size and SHA-256.
