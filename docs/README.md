@@ -1,6 +1,9 @@
 # Dokumentasi Presensi Praktikum
 
-Panduan ini adalah titik masuk dokumentasi. Pilih profil deployment dan
+Panduan ini adalah titik masuk dokumentasi. Profil utama yang diterima dalam
+Capstone adalah AI_EDGE dan AI_WEB_CENTRAL. Panduan STB (AI_CENTRAL)
+dipertahankan sebagai referensi pengembangan di luar cakupan penerimaan;
+belum divalidasi pada perangkat mitra. Pilih profil deployment dan
 kebutuhan Anda. Status hasil uji dan catatan historis dipisahkan dari panduan
 yang dipakai untuk instalasi.
 

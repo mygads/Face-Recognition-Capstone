@@ -3,25 +3,30 @@
 Sistem presensi praktikum SMA berbasis kamera dengan keputusan kehadiran
 terpusat, pengelolaan jadwal, enrollment, laporan, dan presensi manual.
 
-## Profil deployment
+## Profil utama dan batasan proyek
 
-| Profil | Capture | Inferensi | Panduan |
+Capstone ini memprioritaskan dua profil yang telah diuji dan dinyatakan
+berfungsi oleh tim pada pengujian bersama mitra.
+
+| Profil utama | Capture | Inferensi | Lingkungan uji |
 | --- | --- | --- | --- |
-| AI_EDGE (default) | Agent PC lab | PC lab | [Windows operator](docs/windows-operator.md) / [Deployment](docs/deployment.md) |
-| AI_CENTRAL | Gateway STB | Server pusat | [Deployment STB](docs/deployment.md#4-runbook-ai_central--stb_gateway) |
-| AI_WEB_CENTRAL | Browser HP/laptop | Server privat | [Web Central](docs/ai-web-central.md) |
+| AI_EDGE (default) | Kamera PC lab | PC lab | Windows, Lenovo All-in-One Intel Core i3 dengan kamera bawaan |
+| AI_WEB_CENTRAL | Kamera browser HP/laptop | Server privat | Ubuntu, home server Intel Core i5-10500, alokasi 4 CPU / 6 GiB |
 
-Pilih satu profil per instalasi. Ketiganya menggunakan recognition-core dan
-aturan presensi Core API yang sama. Web Central tidak memerlukan agent kamera.
+Panduan: [Windows AI Edge](docs/windows-operator.md) dan
+[AI Web Central](docs/ai-web-central.md). Pilih satu profil per instalasi;
+keduanya memakai recognition-core dan Core API yang sama.
+
+Profil AI_CENTRAL berbasis gateway STB merupakan pengembangan di luar
+cakupan penerimaan saat ini: belum diselesaikan dan belum divalidasi pada
+perangkat mitra. Kode serta dokumentasi teknis terkait dipertahankan sebagai
+referensi pengembangan, bukan rekomendasi instalasi atau klaim kelulusan UAT.
 
 ## Arsitektur
 
 ```mermaid
 flowchart LR
   E[PC lab / AI Edge] --> C[Core API]
-  S[STB gateway] --> A[AI Service]
-  A --> S
-  S --> C
   B[Browser Web Central] --> C
   C --> A
   A --> C
@@ -49,7 +54,7 @@ cd Face-Recognition-Capstone
 ```
 
 Pilih profil, lalu setup pertama. AI Edge mendukung native dan Docker;
-kedua profil Central menggunakan Docker lokal. Launcher menyediakan
+AI Web Central menggunakan Docker lokal. Launcher menyediakan
 start, stop, status dan pengaturan autostart. Ikuti
 [panduan Windows](docs/windows-operator.md) dan
 [native Edge](docs/windows-native-edge.md) untuk port, pairing, pergantian
@@ -63,7 +68,7 @@ cd Face-Recognition-Capstone
 python3 scripts/start-local.py --profile web-central --compose-project presensi-local-dev
 ```
 
-Ganti profil menjadi `edge` atau `central` sesuai kebutuhan. Pada Windows,
+Ganti profil menjadi `edge` bila menggunakan AI Edge. Profil STB `central` tidak termasuk cakupan penerimaan proyek. Pada Windows,
 gunakan `py -3` sebagai pengganti `python3`. Development hanya pada loopback.
 Untuk berhenti, hentikan Vite dengan Ctrl+C lalu jalankan:
 
@@ -129,10 +134,12 @@ sintetis; jangan memasukkan data wajah siswa atau rahasia ke Git.
 
 ## Kesiapan operasional
 
-Pilot Web Central aktif. Pengujian akurasi dan liveness lapangan ditangani
-oleh pemilik proyek; load test dilaporkan berjalan baik oleh pemilik.
-Hasil pengukuran terperinci perlu dicatat terpisah dari pemeriksaan kesehatan
-server dan tes sintetis. Gunakan fallback manual ketika verifikasi gagal.
+AI Edge dan AI Web Central dinyatakan berfungsi pada pengujian lapangan
+berdasarkan laporan tim (11 Desember 2026). Bukti penerimaan mitra berupa
+lembar checklist dan dokumentasi kegiatan dikelola terpisah. Angka akurasi,
+liveness dan latensi end-to-end belum dicantumkan tanpa catatan percobaan.
+Load test dilaporkan berjalan baik oleh tim. Hasil uji lapangan berbeda dari
+CI, health check dan tes sintetis. Gunakan fallback manual ketika verifikasi gagal.
 Jadwal backup otomatis pilot kosong dinonaktifkan; kebutuhan pemulihan data
 sekolah tetap harus dikelola sesuai kebijakan.
 Lihat [status operasional](docs/operations-status.md) untuk rincian dan batas

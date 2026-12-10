@@ -28,7 +28,15 @@ lolos karena proses dapat berhenti sebelum tahap tersebut.
 
 ## Keputusan penerimaan
 
-**Pilot aktif. Pengujian lapangan ditangani pemilik proyek.**
+**Cakupan penerimaan Capstone: AI_EDGE dan AI_WEB_CENTRAL.**
+
+Pembaruan 11 Desember 2026: tim melaporkan kedua profil utama telah diuji
+bersama mitra dan berfungsi. AI Edge menggunakan PC Lenovo All-in-One
+Intel Core i3 dengan kamera bawaan milik mitra. Web Central menggunakan
+home server Ubuntu (Intel Core i5-10500, 6 core/12 thread, RAM host 14 GiB,
+alokasi aplikasi 4 CPU/6 GiB). Spesifikasi detail PC mitra, tanggal kegiatan,
+checklist per skenario, dan foto kegiatan dicatat pada dokumen penerimaan
+terpisah. Profil STB (AI_CENTRAL) belum termasuk penerimaan saat ini.
 
 Pemilik menyampaikan load test telah dicoba dan berjalan baik pada
 11 Desember 2026. Jumlah kamera, durasi, metrik dan artefak pengukuran belum
@@ -38,11 +46,12 @@ diberikan, sehingga tidak dicatat sebagai benchmark independen.
 | --- | --- | --- |
 | Ketersediaan runtime | Lulus pada snapshot | Monitoring berkala dan uji pemulihan |
 | CI software rilis | Lulus (PR #13) | Ulangi pada perubahan kode |
-| Kamera fisik dan kualitas | Pengujian lanjutan oleh pemilik | Uji kondisi cahaya/posisi dan capture nyata berizin |
-| Recognition dan liveness | Pengujian lanjutan oleh pemilik | Catat hasil validasi representatif dan pengujian berizin |
+| Kamera fisik dan kualitas | Dilaporkan berfungsi oleh tim | Rincian kondisi dan bukti lapangan dikelola terpisah |
+| Recognition dan liveness | Dilaporkan berfungsi pada uji lapangan | Angka akurasi dan rincian percobaan belum tersedia di repository |
 | Load test | Dilaporkan aman oleh pemilik | Simpan jumlah kamera, durasi, p50/p95 dan error bila tersedia |
 | Backup otomatis pilot kosong | Dinonaktifkan atas arahan pemilik | Tidak dijadwalkan lagi; arsip yang ada dipertahankan |
-| PC lab / STB | MANUAL HARDWARE TEST REQUIRED | Uji perangkat target, jaringan dan power recovery |
+| AI Edge di PC mitra | Dilaporkan berfungsi oleh tim | Arsipkan checklist dan foto kegiatan |
+| AI Central / STB | Di luar cakupan penerimaan | Belum divalidasi pada perangkat mitra |
 
 Jangan menghapus data, menurunkan threshold, membuka endpoint internal, atau
 menonaktifkan liveness untuk mendapatkan status hijau. Gunakan presensi manual
