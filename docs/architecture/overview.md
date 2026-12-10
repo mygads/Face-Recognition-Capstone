@@ -75,13 +75,15 @@ flowchart LR
 
 ## Profile C - AI Web Central
 
-Browser operator terautentikasi membuka lease pada sesi aktif dan mengirim burst
+Browser operator terautentikasi atau kiosk dengan grant PIN lab membuka lease pada sesi aktif dan mengirim burst
 JPEG biner ke Core. Core memvalidasi permission, scope, lease dan revision
 snapshot roster. AI Service privat menjalankan recognition-core dengan
 worker pool dan cache galeri terbatas. Core melakukan pemeriksaan ulang sebelum
 commit idempoten dan mengembalikan receipt, termasuk presensi yang sudah tercatat.
 Tidak ada template atau token perangkat yang diberikan ke browser. Uji kamera
 lokal tidak membuat lease, upload, recognition event, atau attendance record.
+Preview identitas berizin terpisah dari presensi, tanpa sesi aktif. Kiosk yang
+gagal verifikasi menyediakan percobaan ulang untuk peserta yang sama.
 Profil ini sudah diimplementasikan sebagai guarded pilot; akurasi dan
 persetujuan biometrik operasional masih terpisah. Lihat [panduan](../ai-web-central.md).
 

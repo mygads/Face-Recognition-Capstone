@@ -29,17 +29,18 @@ bukan pengganti autentikasi FastAPI atau RBAC (lihat Lampiran).
 1. Clone repo, pasang prasyarat host (Git, Docker + Compose, Python 3.11+,
    Node/npm sesuai `apps/web/package.json`; Windows perlu Docker Desktop +
    WSL2 dan izin kamera desktop; Ubuntu perlu akses device kamera/V4L2).
-2. Pilih profile: `1 — AI_EDGE` (Core API/web saja) atau `2 — AI_CENTRAL`
-   (+ AI service). Pilihan tersimpan di `.env` (`--profile edge|central`
-   untuk mengganti; flag lama `--central` tetap ada).
+2. Pilih satu profil: AI_EDGE, AI_CENTRAL, atau AI_WEB_CENTRAL.
+   Gunakan `--profile edge|central|web-central` pada launcher development.
+   Web Central memakai kamera browser dan AI privat, tanpa agent native.
 3. Jalankan startup lokal (buat `.env` + secret acak, migrasi, seed role,
    bootstrap admin, install dependency web, Vite) — detail di Bagian 2.
 4. Login `admin@local.test` / `1234abcd` (atau `PRESENSI_BOOTSTRAP_PASSWORD`),
    ganti password (min 12 karakter). Buat lab, kelas, siswa, akun staf,
    jadwal (lihat [fondasi backend](architecture/fondasi-backend.md)).
-5. Daftarkan device kamera di **Perangkat**, buat kredensial satu kali,
-   unduh bundle setup, jalankan installer di host kamera (lihat
-   [perangkat dan konfigurasi](architecture/perangkat-dan-konfigurasi.md)).
+5. Untuk Edge/STB, daftarkan perangkat dan pasang bundle di host kamera
+   ([panduan](architecture/perangkat-dan-konfigurasi.md)). Untuk Web Central,
+   gunakan browser HTTPS dan PIN lab atau operator berwenang; tidak perlu
+   registrasi device native ([panduan](ai-web-central.md)).
 6. Terbitkan threshold Top-1 + margin dari laporan kalibrasi lokal di
    **AI & kamera** (tanpa ini recognition degraded/nonaktif; jangan pakai
    nilai tebakan). Selesaikan school approval (tujuan, notice/dasar hukum
@@ -92,7 +93,7 @@ langsung. Jangan jalankan dua setup atau edit `.env` bersamaan di clone itu.
 Untuk berhenti, ikuti
 [perintah dengan nama proyek yang sama](../README.md#3-mulai-dari-clone-github).
 
-Ganti profile: `--profile edge` / `--profile central`. Lewati/ambil model
+Ganti profil: `--profile edge` / `--profile central` / `--profile web-central`. Lewati/ambil model
 menyusul: `--skip-model-download` / `--download-models` (~39 MB,
 checksum-verified ke `models/weights/`, diabaikan Git). SFace tetap evaluasi
 sampai sekolah meninjau izin. API/DB dev hanya bind loopback; remote kamera

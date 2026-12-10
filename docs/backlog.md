@@ -8,6 +8,11 @@ Legenda status: `Belum` · `Dikerjakan` · `Menunggu verifikasi` · `Selesai`
 
 ## Sisa tugas
 
+Status pilot Web Central terkini: [audit operasional 11 Desember 2026](operations-status.md).
+Prioritas tambahan: diagnosis kualitas capture dan error inferensi; backup/restore
+data berisi peserta; kalibrasi dan uji kamera fisik. Riwayat di bawah bukan
+status release terkini.
+
 | # | Tugas | Lokasi kode | Status | Pemilik |
 |---|-------|-------------|--------|---------|
 | P0-5 | Jalankan kalibrasi threshold lokal (harness `tests/ai-benchmark`) + gate sebelum threshold produksi. `MANUAL HARDWARE TEST REQUIRED` | `tests/ai-benchmark/` | Belum | |
