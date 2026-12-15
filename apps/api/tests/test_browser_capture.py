@@ -564,3 +564,38 @@ def test_identity_preview_can_run_with_no_attendance_session_open(
     with factory() as db:
         assert db.query(AttendanceRecord).count() == 0
         assert db.query(RecognitionEvent).count() == 0
+
+
+def test_camera_feedback_safe_on_retry_and_replay(
+    web_db: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, factory, _ = web_db
+    lease = _lease(client)
+
+    def reject(**kwargs: Any) -> InternalDecision:
+        return InternalDecision(
+            attempt_id=kwargs["attempt_id"],
+            revision=kwargs["revision"],
+            model_version=kwargs["version"],
+            accepted=False,
+            student_id=None,
+            confidence=None,
+            margin=None,
+            liveness_score=None,
+            reason=reason,
+        )
+
+    monkeypatch.setattr(browser_capture, "request_inference", reject)
+    for reason, expected in (
+        ("frame_blurry", "frame_blurry"),
+        ("liveness_below_threshold", "face_not_verified"),
+        ("inference_busy", "face_not_verified"),
+    ):
+        attempt, receipt = _scan(client, lease)
+        assert receipt["outcome"] == "retry"
+        assert receipt["reason"] == expected
+        assert receipt.get("student_name") is None
+        assert client.get(f"{ROOT}/leases/{lease}/attempts/{attempt}").json() == receipt
+    with factory() as db:
+        assert db.query(AttendanceRecord).count() == 0

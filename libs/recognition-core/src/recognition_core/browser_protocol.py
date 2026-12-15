@@ -69,3 +69,16 @@ def unpack_internal(body: bytes) -> tuple[dict[str, Any], tuple[bytes, ...]]:
     if not isinstance(metadata, dict):
         raise ValueError("Invalid internal metadata.")
     return metadata, unpack_frames(body[4 + length :])
+
+
+def capture_feedback(reason: str | None) -> str:
+    """Expose only actionable camera cues. Never disclose match or PAD details."""
+    if reason in (
+        "no_face",
+        "multiple_faces",
+        "face_too_small",
+        "frame_blurry",
+        "lighting_out_of_range",
+    ):
+        return reason
+    return "face_not_verified"

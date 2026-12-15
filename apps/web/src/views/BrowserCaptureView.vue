@@ -18,6 +18,7 @@ import {
   type CaptureReceipt,
 } from '../api/browserCapture'
 import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
+import { captureGuidance, retryGuidance } from '../utils/captureGuidance'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
 const props = defineProps<{
@@ -107,7 +108,8 @@ const notice = ref('Aktifkan kamera untuk memulai.')
 const receipt = shallowRef<CaptureReceipt | null>(null)
 const autoScan = ref(true)
 const armed = ref(true)
-const stable = ref(0)
+const guidance = captureGuidance()
+const positionHint = ref('')
 const absent = ref(0)
 // The worker already bounds its rate and keeps a single frame in flight.
 // Use the shared visual budget rather than forcing four landmark updates per second.
@@ -148,7 +150,7 @@ const help = computed(() =>
                 ? notice.value
                 : faceCount.value === 0
                   ? 'Arahkan satu wajah ke kamera.'
-                  : 'Posisikan wajah di tengah dan tahan sebentar.',
+                  : positionHint.value || 'Posisikan wajah di tengah dan tahan sebentar.',
 )
 
 function message(err: unknown) {
@@ -267,7 +269,7 @@ async function stop(text = 'Kamera dihentikan.') {
   if (video.value) video.value.srcObject = null
   receipt.value = null
   armed.value = true
-  stable.value = 0
+  guidance.reset()
   absent.value = 0
   notice.value = text
   if (previous) {
@@ -537,7 +539,7 @@ async function scan() {
         : result.outcome === 'unavailable'
           ? 'AI belum siap. Gunakan presensi manual bila diperlukan.'
           : result.outcome === 'retry'
-            ? 'Wajah belum terverifikasi. Atur posisi dan coba lagi.'
+            ? retryGuidance(result.reason)
             : 'Hasil presensi terkonfirmasi.'
     receiptTimer = setTimeout(() => {
       if (active === generation) receipt.value = null
@@ -557,7 +559,7 @@ async function scan() {
   } finally {
     if (active === generation) {
       scanning.value = false
-      stable.value = 0
+      guidance.reset()
     }
   }
 }
@@ -595,7 +597,7 @@ watch(landmarks.faces, () => {
   if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
     return
   if (faceCount.value === 0) {
-    stable.value = 0
+    guidance.reset()
     absent.value++
     if (absent.value >= 2 && !unresolvedReceipt.value) {
       waitingForNextParticipant.value = false
@@ -604,8 +606,8 @@ watch(landmarks.faces, () => {
     }
   } else {
     absent.value = 0
-    stable.value = faceCount.value === 1 ? stable.value + 1 : 0
-    if (autoScan.value && armed.value && stable.value >= 2) void scan()
+    positionHint.value = guidance.update(landmarks.faces.value, performance.now())
+    if (autoScan.value && armed.value && !positionHint.value) void scan()
   }
 })
 // Automatic preview is a camera lifecycle feature, not biometric consent.

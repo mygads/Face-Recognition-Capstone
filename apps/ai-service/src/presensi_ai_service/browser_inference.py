@@ -24,7 +24,11 @@ from pydantic import BaseModel, ConfigDict, Field
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.image_decode import ImageDecodeError, decode_image_bytes
 from presensi_ai_service.inference import RecognitionRunner, build_model_runner
-from recognition_core.browser_protocol import MAX_FRAME_BYTES, unpack_internal
+from recognition_core.browser_protocol import (
+    MAX_FRAME_BYTES,
+    capture_feedback,
+    unpack_internal,
+)
 from recognition_core.domain import FaceEmbedding, FrameObservation, GalleryEntry
 from recognition_core.opencv_models import SFaceModel
 from recognition_core.prepared_matching import PreparedExactMatcher
@@ -411,7 +415,7 @@ class BrowserPool:
                 "confidence": result.confidence if accepted else None,
                 "margin": result.margin if accepted else None,
                 "liveness_score": result.liveness_score if accepted else None,
-                "reason": None if accepted else "face_not_verified",
+                "reason": None if accepted else capture_feedback(result.reason_code),
             }
         except HTTPException as exc:
             if isinstance(exc.detail, str):

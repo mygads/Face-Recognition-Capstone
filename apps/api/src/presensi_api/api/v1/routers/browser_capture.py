@@ -67,7 +67,7 @@ from presensi_api.db.models import (
 from presensi_api.db.session import get_db_session
 from presensi_api.deployment_profile import deployment_name, require_web_profile
 from presensi_api.session_lifecycle import as_utc, scheduled_end_at
-from recognition_core.browser_protocol import unpack_frames
+from recognition_core.browser_protocol import capture_feedback, unpack_frames
 
 logger = logging.getLogger(__name__)
 
@@ -628,7 +628,9 @@ def _process_attempt(
         device.last_seen_at = datetime.now(UTC)
         device.camera_status = "online"
         attempt.state = "finished"
-        attempt.reason = "face_not_verified" if not result.accepted else None
+        attempt.reason = (
+            capture_feedback(result.reason) if not result.accepted else None
+        )
         lease.active_attempt_id = None
         if result.accepted:
             assert (

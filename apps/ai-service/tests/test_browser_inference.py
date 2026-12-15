@@ -198,6 +198,7 @@ def test_rejected_frames_never_return_candidate(
     metadata, frames = _input()
     result = pool.infer(pack_internal(metadata, frames))
     assert result["accepted"] is False
+    assert result["reason"] == ("multiple_faces" if two_faces else "face_not_verified")
     assert result["student_id"] is None
     assert result["confidence"] is None
     stats = pool.metrics.snapshot()

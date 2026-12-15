@@ -916,7 +916,9 @@ test('PIN grant activates Web Central presensi without staff login and survives 
         const body = route.request().postDataBuffer()
         expect(body && body.readUInt32BE(0)).toBe(3)
         if (attempts === 1) {
-          await route.fulfill({ json: { attempt_id: 'synthetic-retry', outcome: 'retry' } })
+          await route.fulfill({
+            json: { attempt_id: 'synthetic-retry', outcome: 'retry', reason: 'frame_blurry' },
+          })
           return
         }
         await expect(page.getByRole('heading', { name: 'Memverifikasi wajah' })).toBeVisible()
@@ -956,7 +958,9 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect(
-    page.getByText('Wajah belum terverifikasi. Atur posisi dan coba lagi.', { exact: true }),
+    page.getByText('Gambar buram. Bersihkan lensa dan tahan posisi saat memindai.', {
+      exact: true,
+    }),
   ).toBeVisible()
   await expect(
     page.getByText('Peserta berikutnya: kosongkan area kamera terlebih dahulu.'),
