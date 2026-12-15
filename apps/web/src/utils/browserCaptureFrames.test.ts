@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { delay, ensureCaptureEligible, packCaptureFrames } from './browserCaptureFrames'
+import {
+  captureScale,
+  delay,
+  ensureCaptureEligible,
+  packCaptureFrames,
+} from './browserCaptureFrames'
 
 function jpeg(value: number): ArrayBuffer {
   return new Uint8Array([255, 216, value, 255, 217]).buffer
@@ -35,4 +40,13 @@ describe('browser capture binary framing', () => {
     controller.abort()
     await expect(waiting).rejects.toBeDefined()
   })
+})
+
+it('keeps full framing and only scales down large faces after blur, including portrait cameras', () => {
+  expect(captureScale(960, 720)).toBe(1)
+  expect(captureScale(720, 960, { width: 0.45, height: 0.5 })).toBeCloseTo(640 / 960)
+  expect(captureScale(960, 720, { width: 0.12, height: 0.22 })).toBe(1)
+  expect(captureScale(1280, 720, { width: 0.2, height: 0.4 })).toBeCloseTo(160 / 256)
+  expect(captureScale(640, 480, { width: 0.5, height: 0.5 })).toBe(1)
+  expect(captureScale(1920, 1080, { width: NaN, height: 0 })).toBe(0.5)
 })

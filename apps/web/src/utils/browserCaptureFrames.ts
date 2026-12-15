@@ -67,18 +67,35 @@ export function ensureCaptureEligible(signal: AbortSignal, eligible: () => boole
   if (!eligible()) throw new Error('Posisi wajah berubah. Ulangi pemindaian tanpa mengirim gambar.')
 }
 
+// Scale the whole image once per retry. Keep bystanders visible to the server.
+export function captureScale(
+  width: number,
+  height: number,
+  blurryRetryFace?: { width: number; height: number },
+) {
+  const normal = Math.min(1, 960 / Math.max(width, height))
+  if (!blurryRetryFace) return normal
+  const facePixels = Math.min(width * blurryRetryFace.width, height * blurryRetryFace.height)
+  if (!Number.isFinite(facePixels) || facePixels <= 0) return normal
+  // Approximate the face size of the pilot enrollment images, preserving detail
+  // on small faces. This is a resize target, never an acceptance criterion.
+  return Math.min(normal, Math.max(640 / Math.max(width, height), 160 / facePixels))
+}
+
 export async function captureFrameBurst(
   video: HTMLVideoElement,
   count: number,
   signal: AbortSignal,
   eligible: () => boolean = () => true,
   onFrame?: (completed: number, total: number) => void,
+  blurryRetryFace?: { width: number; height: number },
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
   const context = canvas.getContext('2d', { alpha: false })
   if (!context) throw new Error('Browser tidak mendukung capture gambar.')
   const frames: ArrayBuffer[] = []
+  const scale = captureScale(video.videoWidth, video.videoHeight, blurryRetryFace)
   let previous = -1
   try {
     for (let index = 0; index < count; index++) {
@@ -86,14 +103,14 @@ export async function captureFrameBurst(
       ensureCaptureEligible(signal, eligible)
       previous = await waitForFreshFrame(video, previous, signal)
       ensureCaptureEligible(signal, eligible)
-      const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight))
+
       const width = Math.max(1, Math.round(video.videoWidth * scale))
       const height = Math.max(1, Math.round(video.videoHeight * scale))
       if (canvas.width !== width) canvas.width = width
       if (canvas.height !== height) canvas.height = height
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, 'image/jpeg', 0.8),
+        canvas.toBlob(resolve, 'image/jpeg', blurryRetryFace ? 0.9 : 0.8),
       )
       signal.throwIfAborted()
       if (!blob || blob.size > MAX_JPEG_BYTES)

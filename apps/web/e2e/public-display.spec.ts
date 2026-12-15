@@ -844,13 +844,13 @@ test('PIN grant activates Web Central presensi without staff login and survives 
       configurable: true,
       value: async () => {
         const canvas = document.createElement('canvas')
-        canvas.width = 640
-        canvas.height = 480
+        canvas.width = 960
+        canvas.height = 720
         const context = canvas.getContext('2d')!
         let n = 0
         const draw = () => {
           context.fillStyle = 'hsl(' + (n++ % 360) + ',70%,50%)'
-          context.fillRect(0, 0, 640, 480)
+          context.fillRect(0, 0, 960, 720)
         }
         draw()
         const stream = canvas.captureStream(20)
@@ -915,6 +915,10 @@ test('PIN grant activates Web Central presensi without staff login and survives 
         expect(route.request().method()).toBe('POST')
         const body = route.request().postDataBuffer()
         expect(body && body.readUInt32BE(0)).toBe(3)
+        const jpeg = body!.subarray(8, 8 + body!.readUInt32BE(4))
+        const sof = jpeg.indexOf(Buffer.from([0xff, 0xc0]))
+        expect(sof).toBeGreaterThan(0)
+        expect(jpeg.readUInt16BE(sof + 7)).toBe(attempts === 2 ? 640 : 960)
         if (attempts === 1) {
           await route.fulfill({
             json: { attempt_id: 'synthetic-retry', outcome: 'retry', reason: 'frame_blurry' },

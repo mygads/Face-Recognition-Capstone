@@ -108,6 +108,7 @@ const notice = ref('Aktifkan kamera untuk memulai.')
 const receipt = shallowRef<CaptureReceipt | null>(null)
 const autoScan = ref(true)
 const armed = ref(true)
+let lastBlur = false
 const guidance = captureGuidance()
 const positionHint = ref('')
 const absent = ref(0)
@@ -270,6 +271,7 @@ async function stop(text = 'Kamera dihentikan.') {
   receipt.value = null
   armed.value = true
   guidance.reset()
+  lastBlur = false
   absent.value = 0
   notice.value = text
   if (previous) {
@@ -443,6 +445,11 @@ async function scan() {
   const signal = controller.signal
   const grant = leaseGrant
   let receiptUnresolved = false
+  const retryFace =
+    needsManualRetry.value && lastBlur && landmarks.state.value === 'ready'
+      ? landmarks.faces.value[0]
+      : undefined
+  lastBlur = false
   const scanStarted = performance.now()
   scanning.value = true
   retryInterrupted = false
@@ -475,6 +482,7 @@ async function scan() {
           (done, total) => {
             if (active === generation) scanStage.value = `Mengambil gambar ${done} dari ${total}`
           },
+          retryFace,
         )
         ensureCaptureEligible(signal, eligible)
         scanStage.value = 'Memverifikasi wajah'
@@ -513,6 +521,7 @@ async function scan() {
     )
     if (active !== generation) return
     receipt.value = result
+    lastBlur = result.outcome === 'retry' && result.reason === 'frame_blurry'
     if (result.outcome === 'recorded') {
       confirmationSeconds.value = ((performance.now() - scanStarted) / 1000)
         .toFixed(1)
