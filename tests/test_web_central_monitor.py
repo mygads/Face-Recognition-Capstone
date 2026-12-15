@@ -25,7 +25,24 @@ def test_monitor_aggregates_without_unexpected_fields() -> None:
             "status": "ready",
             "metrics": {
                 "counts": {"processed": 7, "busy": 2, "error": 1},
+                "error_counts": {
+                    "gallery_missing": 1,
+                    "model_version_mismatch": 0,
+                    "invalid_burst": 0,
+                    "inference_timeout": 0,
+                    "other": 0,
+                    "unexpected_private_field": 9,
+                },
                 "window": 256,
+                "quality_counts": {
+                    "no_face": 1,
+                    "multiple_faces": 0,
+                    "face_too_small": 0,
+                    "frame_blurry": 0,
+                    "lighting_out_of_range": 0,
+                    "other": 0,
+                    "unexpected_private_field": 1,
+                },
                 "stages": {
                     "total": {"samples": 8, "p50_ms": 10, "p95_ms": 20},
                     "unexpected": {"samples": 99},
@@ -51,9 +68,13 @@ def test_monitor_aggregates_without_unexpected_fields() -> None:
     )
     assert result["busy_pct"] == 20
     assert result["error_pct"] == 10
+    assert result["quality_counts"]["no_face"] == 1
+    assert "unexpected_private_field" not in result["quality_counts"]
     assert result["admission"]["waiting"] == 2
     assert result["stages"] == {"total": {"samples": 8, "p50_ms": 10.0, "p95_ms": 20.0}}
     assert "unexpected_private_field" not in result
+    assert result["error_counts"]["gallery_missing"] == 1
+    assert "unexpected_private_field" not in result["error_counts"]
     assert result["rejection_counts"] == {
         "capture_quality": 1,
         "liveness": 2,
@@ -79,6 +100,8 @@ def test_monitor_no_samples_does_not_report_rate() -> None:
     assert result["error_pct"] is None
     assert result["admission"] is None
     assert result["rejection_counts"] is None
+    assert result["error_counts"] is None
+    assert result["quality_counts"] is None
 
 
 def test_guarded_pilot_does_not_invent_an_inference_failure() -> None:

@@ -1,5 +1,9 @@
 # Pengujian: Lapangan, Benchmark, dan Privasi Uji
 
+> Capstone hanya menggunakan AI_EDGE dan AI_WEB_CENTRAL. AI_CENTRAL (STB)
+> merupakan konsep yang belum final dan belum diuji pada perangkat mitra.
+> Lihat [status penerimaan](operations-status.md).
+
 Satu file ini menggantikan folder `docs/test-plans/` (protokol manual) dan
 meringkas harness di `tests/`. README di tiap folder `tests/` tetap menjadi
 spesifikasi harness; ringkasan benchmark deployment yang ter-generate

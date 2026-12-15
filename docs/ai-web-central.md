@@ -142,6 +142,15 @@ Counter processed, busy, error dan rejection per tahap bersifat agregat;
 latensi p50/p95 internal bukan waktu kamera sampai presensi. Jangan log
 gambar, embedding, skor individu, token atau password.
 
+Pada versi dengan metrik terperinci, periksa `error_counts` untuk
+memisahkan galeri yang belum dimuat dari timeout, versi model dan burst
+tidak valid. `quality_counts` merangkum alasan akhir penolakan kualitas
+per burst, termasuk wajah tidak terlihat, lebih dari satu wajah, ukuran,
+ketajaman dan cahaya. Nilai null berarti layanan lama belum mengirim data.
+Durasi `detect`, `liveness`, `embed` dan `match` dijumlahkan per burst
+untuk tahap yang dijalankan. Sampel tidak ada bila proses berhenti lebih awal.
+Lihat [hasil uji home server](audit-capstone.md).
+
 ## Pengujian dan pemeliharaan
 
 Gunakan fixture sintetis untuk CI. Penerimaan lapangan memerlukan uji fisik

@@ -174,6 +174,8 @@ def test_private_route_binary_decode_consensus_cache_and_isolation(
         assert stats.status_code == 200
         report = stats.json()
         assert report["counts"] == {"processed": 2, "busy": 0, "error": 1}
+        assert report["error_counts"]["gallery_missing"] == 1
+        assert sum(report["error_counts"].values()) == 1
         assert report["admission"] == {
             "workers": 1,
             "workers_busy": 0,
@@ -183,6 +185,8 @@ def test_private_route_binary_decode_consensus_cache_and_isolation(
         }
         assert report["stages"]["total"]["samples"] == 3
         assert report["stages"]["inference"]["samples"] == 2
+        for stage in ("detect", "liveness", "embed", "match"):
+            assert report["stages"][stage]["samples"] == 2
         assert str(FIRST) not in stats.text
 
 
@@ -198,6 +202,8 @@ def test_rejected_frames_never_return_candidate(
     assert result["confidence"] is None
     stats = pool.metrics.snapshot()
     assert sum(stats["rejection_counts"].values()) == 1
+    assert stats["quality_counts"]["multiple_faces"] == int(two_faces)
+    assert "embed" not in stats["stages"]
     assert (
         stats["rejection_counts"]["capture_quality" if two_faces else "liveness"] == 1
     )
@@ -219,6 +225,11 @@ def test_busy_worker_rejects_before_decode(tmp_path: Path) -> None:
     metadata, frames = _input()
     assert pool.infer(pack_internal(metadata, frames))["accepted"] is True
     assert pool.metrics.snapshot()["counts"] == {"processed": 1, "busy": 1, "error": 1}
+    assert pool.metrics.snapshot()["error_counts"]["invalid_burst"] == 1
+    pool.metrics.record("error", {}, str(FIRST))
+    stats = pool.metrics.snapshot()
+    assert stats["error_counts"]["other"] == 1
+    assert str(FIRST) not in str(stats)
 
 
 def test_fifo_waiters_cannot_be_overtaken(tmp_path: Path) -> None:

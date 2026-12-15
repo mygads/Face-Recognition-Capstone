@@ -1,4 +1,4 @@
-# Panduan cepat operator Windows (tiga profil lokal)
+# Panduan cepat operator Windows untuk AI Edge dan AI Web Central
 
 Panduan ini untuk **uji/development pada satu PC Windows**, dengan alamat
 loopback. Bukan pengganti [runbook produksi sekolah](deployment.md) atau
@@ -202,7 +202,7 @@ development ini ke LAN atau internet.
 
 ## Profil Central Docker lokal
 
-Klik Presensi.cmd dan pilih AI Central (STB) atau AI Web Central (browser).
+Klik Presensi.cmd dan pilih **AI Web Central (browser)**. Opsi AI Central (STB) masih eksperimental dan tidak digunakan untuk capstone.
 Menu menawarkan Setup, Start, Stop, Status, Restart, Aktifkan dan Nonaktifkan
 autostart Docker. Kedua profil central tidak menggunakan launcher native Edge.
 Default web http://127.0.0.1:19002, Core 19000, AI 19001, PostgreSQL 19003.

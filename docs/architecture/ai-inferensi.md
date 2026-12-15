@@ -1,5 +1,9 @@
 # AI Inferensi: recognition-core, AI Service, Edge/STB Agent
 
+> Capstone hanya menggunakan AI_EDGE dan AI_WEB_CENTRAL. AI_CENTRAL (STB)
+> merupakan konsep yang belum final dan belum diuji pada perangkat mitra.
+> Lihat [status penerimaan](../operations-status.md).
+
 Satu pipeline Python di `libs/recognition-core` dipakai ulang oleh AI_EDGE,
 AI_CENTRAL dan AI_WEB_CENTRAL.
 Tanpa FastAPI di core. Threshold identitas tidak punya default produksi — wajib

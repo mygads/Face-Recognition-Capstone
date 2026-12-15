@@ -3,10 +3,14 @@
 Sistem presensi praktikum SMA berbasis kamera dengan keputusan kehadiran
 terpusat, pengelolaan jadwal, enrollment, laporan, dan presensi manual.
 
-## Profil utama dan batasan proyek
+## Pilih satu dari dua profil capstone
 
-Capstone ini memprioritaskan dua profil yang telah diuji dan dinyatakan
-berfungsi oleh tim pada pengujian bersama mitra.
+Gunakan **AI_EDGE** bila webcam terhubung ke PC lab yang menjalankan AI.
+Pilih **AI_WEB_CENTRAL** bila kamera dibuka dari browser HP atau laptop dan
+inferensi dijalankan di server privat. Tim melaporkan keduanya berfungsi
+bersama mitra pada [laporan 11 Desember](docs/operations-status.md).
+Lihat [audit performa dan batas bukti](docs/audit-capstone.md) sebelum
+menetapkan kapasitas atau menyatakan target akurasi tercapai.
 
 | Profil utama | Capture | Inferensi | Lingkungan uji |
 | --- | --- | --- | --- |
@@ -17,20 +21,19 @@ Panduan: [Windows AI Edge](docs/windows-operator.md) dan
 [AI Web Central](docs/ai-web-central.md). Pilih satu profil per instalasi;
 keduanya memakai recognition-core dan Core API yang sama.
 
-Profil AI_CENTRAL berbasis gateway STB merupakan pengembangan di luar
-cakupan penerimaan saat ini: belum diselesaikan dan belum divalidasi pada
-perangkat mitra. Kode serta dokumentasi teknis terkait dipertahankan sebagai
-referensi pengembangan, bukan rekomendasi instalasi atau klaim kelulusan UAT.
+> **Di luar capstone** — AI_CENTRAL (gateway STB) tetap berupa konsep dengan
+> implementasi parsial. Belum final, belum diuji di perangkat mitra dan
+> tidak digunakan dalam capstone. Materi STB hanya untuk pengembangan.
 
 ## Arsitektur
 
 ```mermaid
 flowchart LR
-  E[PC lab / AI Edge] --> C[Core API]
-  B[Browser Web Central] --> C
-  C --> A
-  A --> C
-  C --> D[(PostgreSQL)]
+  E[AI_EDGE · webcam dan AI di PC lab] -->|Event pengenalan| C[Core API]
+  B[AI_WEB_CENTRAL · kamera browser] -->|Burst JPEG| C
+  C -->|Khusus Web Central| A[AI Service privat]
+  A -->|Hasil inferensi| C
+  C -->|Presensi tervalidasi| D[(PostgreSQL)]
   W[Dashboard Vue] --> C
 ```
 
@@ -68,7 +71,7 @@ cd Face-Recognition-Capstone
 python3 scripts/start-local.py --profile web-central --compose-project presensi-local-dev
 ```
 
-Ganti profil menjadi `edge` bila menggunakan AI Edge. Profil STB `central` tidak termasuk cakupan penerimaan proyek. Pada Windows,
+Ganti profil menjadi `edge` bila menggunakan AI Edge. Untuk Edge, jalankan juga agent native pada PC yang terhubung ke kamera. Pada Windows,
 gunakan `py -3` sebagai pengganti `python3`. Development hanya pada loopback.
 Untuk berhenti, hentikan Vite dengan Ctrl+C lalu jalankan:
 
@@ -91,6 +94,19 @@ buat akun awal secara interaktif melalui CLI
 `presensi_api.auth.create_user` setelah migrasi dan seed role; lihat
 [deployment](docs/deployment.md). Panduan [akun staf](docs/first-run-access.md)
 menjelaskan akses development dan pengelolaan staf.
+
+## Cara memastikan sistem siap
+
+| Pemeriksaan | AI_EDGE | AI_WEB_CENTRAL |
+| --- | --- | --- |
+| Setelah startup | Perangkat online, kamera aktif, heartbeat baru dan konfigurasi diterapkan | AI privat siap dan capture diizinkan di Konfigurasi AI |
+| Saat menguji kamera | Buka Preview Kamera di PC agent. Lanjutkan kamera bila dijeda | Izinkan kamera di HTTPS atau localhost. Uji kamera lokal hanya memeriksa gambar |
+| Saat presensi | Pastikan sesi lab aktif dan roster termuat | Buka sesi, gunakan PIN lab di kiosk atau kamera dari detail sesi |
+| Bukti berhasil | Periksa satu catatan untuk siswa di roster sesi | Periksa konfirmasi Core dan catatan yang sama di roster |
+
+Docker saja tidak menjalankan agent webcam Edge. Jika kamera aktif tetapi
+presensi belum muncul, periksa sesi, keanggotaan siswa saat sesi dibuka,
+template dan konfigurasi pengenalan sebelum mengubah ambang.
 
 ## Penggunaan harian
 

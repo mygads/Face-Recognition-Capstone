@@ -63,7 +63,18 @@ def summarize_metrics(report: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Negative counter")
     total = sum(counts.values())
     stages = {}
-    for key in ("queue_wait", "unpack", "gallery", "decode", "inference", "total"):
+    for key in (
+        "queue_wait",
+        "unpack",
+        "gallery",
+        "decode",
+        "detect",
+        "liveness",
+        "embed",
+        "match",
+        "inference",
+        "total",
+    ):
         if key in metrics["stages"]:
             stage = metrics["stages"][key]
             stages[key] = {
@@ -72,6 +83,37 @@ def summarize_metrics(report: dict[str, Any]) -> dict[str, Any]:
                 "p95_ms": float(stage["p95_ms"]),
             }
     admission = metrics.get("admission")
+    quality = metrics.get("quality_counts")
+    quality_summary = None
+    if isinstance(quality, dict):
+        quality_summary = {
+            key: int(quality[key])
+            for key in (
+                "no_face",
+                "multiple_faces",
+                "face_too_small",
+                "frame_blurry",
+                "lighting_out_of_range",
+                "other",
+            )
+        }
+        if any(value < 0 for value in quality_summary.values()):
+            raise ValueError("Negative quality counter")
+    errors = metrics.get("error_counts")
+    error_summary = None
+    if isinstance(errors, dict):
+        error_summary = {
+            key: int(errors[key])
+            for key in (
+                "gallery_missing",
+                "model_version_mismatch",
+                "invalid_burst",
+                "inference_timeout",
+                "other",
+            )
+        }
+        if any(value < 0 for value in error_summary.values()):
+            raise ValueError("Negative error counter")
     rejection_counts = metrics.get("rejection_counts")
     rejection_summary = (
         {
@@ -86,6 +128,8 @@ def summarize_metrics(report: dict[str, Any]) -> dict[str, Any]:
     return {
         "status": "ready",
         "counts": counts,
+        "error_counts": error_summary,
+        "quality_counts": quality_summary,
         "rejection_counts": rejection_summary,
         "busy_pct": round(100 * counts["busy"] / total, 2) if total else None,
         "error_pct": round(100 * counts["error"] / total, 2) if total else None,

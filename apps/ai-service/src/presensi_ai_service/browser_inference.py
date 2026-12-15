@@ -66,6 +66,16 @@ class BrowserStageMetrics:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._counts = {"processed": 0, "busy": 0, "error": 0}
+        self._error_counts = dict.fromkeys(
+            (
+                "gallery_missing",
+                "model_version_mismatch",
+                "invalid_burst",
+                "inference_timeout",
+                "other",
+            ),
+            0,
+        )
         self._rejection_counts = {
             "capture_quality": 0,
             "liveness": 0,
@@ -73,6 +83,17 @@ class BrowserStageMetrics:
             "consensus": 0,
             "other": 0,
         }
+        self._quality_counts = dict.fromkeys(
+            (
+                "no_face",
+                "multiple_faces",
+                "face_too_small",
+                "frame_blurry",
+                "lighting_out_of_range",
+                "other",
+            ),
+            0,
+        )
         self._samples: dict[str, deque[float]] = {
             stage: deque(maxlen=256)
             for stage in (
@@ -80,14 +101,23 @@ class BrowserStageMetrics:
                 "unpack",
                 "gallery",
                 "decode",
+                "detect",
+                "liveness",
+                "embed",
+                "match",
                 "inference",
                 "total",
             )
         }
 
-    def record(self, outcome: str, timings: dict[str, float]) -> None:
+    def record(
+        self, outcome: str, timings: dict[str, float], error_code: str = "other"
+    ) -> None:
         with self._lock:
             self._counts[outcome] += 1
+            if outcome == "error":
+                category = error_code if error_code in self._error_counts else "other"
+                self._error_counts[category] += 1
             for stage, duration in timings.items():
                 self._samples[stage].append(max(0.0, duration * 1000))
 
@@ -126,15 +156,22 @@ class BrowserStageMetrics:
             category = "other"
         with self._lock:
             self._rejection_counts[category] += 1
+            if category == "capture_quality":
+                key = reason if reason and reason in self._quality_counts else "other"
+                self._quality_counts[key] += 1
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             counts = dict(self._counts)
+            error_counts = dict(self._error_counts)
             rejection_counts = dict(self._rejection_counts)
+            quality_counts = dict(self._quality_counts)
             samples = {key: sorted(values) for key, values in self._samples.items()}
         return {
             "counts": counts,
+            "error_counts": error_counts,
             "rejection_counts": rejection_counts,
+            "quality_counts": quality_counts,
             "window": 256,
             "stages": {
                 key: {
@@ -287,6 +324,7 @@ class BrowserPool:
         started = time.monotonic()
         timings: dict[str, float] = {"queue_wait": started - arrival}
         outcome = "error"
+        error_code = "other"
         track_id: str | None = None
         old_matcher = runner.pipeline.matcher
         try:
@@ -322,6 +360,16 @@ class BrowserPool:
             track_id = f"{data.station_id}:{data.session_id}:{data.attempt_id}"
             captured = datetime.now(UTC)
             decision = None
+            # The pipeline reports milliseconds per frame. Accumulate only
+            # stages actually run, in seconds per completed burst.
+            stage_totals: dict[str, float] = {}
+
+            def observe(stage: str, milliseconds: float) -> None:
+                if stage in ("detect", "liveness", "embed", "match"):
+                    stage_totals[stage] = (
+                        stage_totals.get(stage, 0.0) + milliseconds / 1000
+                    )
+
             phase = time.monotonic()
             for index, image in enumerate(decoded):
                 if (
@@ -335,10 +383,12 @@ class BrowserPool:
                     FrameObservation(
                         track_id, captured + timedelta(milliseconds=100 * index)
                     ),
+                    timing_observer=observe,
                 )
             if time.monotonic() - started >= self.settings.inference_timeout_seconds:
                 raise HTTPException(504, "inference_timeout")
             timings["inference"] = time.monotonic() - phase
+            timings.update(stage_totals)
             assert decision is not None
             result = decision.decision
             accepted = (
@@ -363,6 +413,10 @@ class BrowserPool:
                 "liveness_score": result.liveness_score if accepted else None,
                 "reason": None if accepted else "face_not_verified",
             }
+        except HTTPException as exc:
+            if isinstance(exc.detail, str):
+                error_code = exc.detail
+            raise
         finally:
             # A timed-out HTTP caller does not release the worker until this
             # synchronous inference actually ends. Never mix track evidence.
@@ -372,7 +426,7 @@ class BrowserPool:
             runner.pipeline.matcher = old_matcher
             self._release(runner)
             timings["total"] = time.monotonic() - arrival
-            self.metrics.record(outcome, timings)
+            self.metrics.record(outcome, timings, error_code)
 
 
 def browser_secret() -> str:

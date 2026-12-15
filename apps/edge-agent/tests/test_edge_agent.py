@@ -312,6 +312,10 @@ def test_downscaling_detector_maps_boxes_back_to_full_resolution() -> None:
     assert detection.landmarks == ((192.0, 108.0),)
     assert detection.confidence == 0.95
 
+    (odd,) = detector.detect(numpy.zeros((721, 1280, 3), dtype=numpy.uint8))
+    assert odd.box.height == pytest.approx(72 * 721 / seen_shapes[-1][0])
+    assert odd.landmarks[0][1] == pytest.approx(54 * 721 / seen_shapes[-1][0])
+
 
 def test_build_pipeline_wraps_detector_when_downscale_enabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -2057,6 +2061,21 @@ def test_recognizer_keeps_all_template_candidates_for_distinct_student_margin() 
 
     assert pipeline.max_candidates == 5
 
+    from recognition_core.matching import CosineSimilarityMatcher
+    from recognition_core.prepared_matching import PreparedExactMatcher
+
+    pipeline.matcher = CosineSimilarityMatcher()
+    recognizer.process(object(), gallery, datetime.now(UTC))
+    prepared = pipeline.matcher
+    assert isinstance(prepared, PreparedExactMatcher)
+    assert pipeline.max_candidates == 2
+    recognizer.process(object(), gallery, datetime.now(UTC))
+    assert pipeline.matcher is prepared
+    recognizer.process(object(), gallery[::-1], datetime.now(UTC))
+    assert pipeline.matcher is not prepared
+    recognizer.process(object(), (), datetime.now(UTC))
+    assert isinstance(pipeline.matcher, CosineSimilarityMatcher)
+
 
 def test_transient_api_failures_leave_edge_service_and_outbox_usable(
     tmp_path: Path,
@@ -3712,6 +3731,7 @@ def test_calibration_uses_exact_template_gallery_after_cache_refresh(
         service._process_frame(object())
         assert probe.process_calls == 1
 
+        previous_resets = service.recognizer.reset_calls
         student = bundle.students[0]
         template = replace(
             student.templates[0],
@@ -3731,6 +3751,7 @@ def test_calibration_uses_exact_template_gallery_after_cache_refresh(
         calibration = preview.status()["calibration"]
         assert isinstance(calibration, dict)
         assert calibration["sample_pending"] is not changed
+        assert service.recognizer.reset_calls == previous_resets + int(changed)
         assert calibration["genuine"]["sample_count"] == int(not changed)
         assert probe.reset_calls == int(changed)
         assert probe.process_calls == (1 if changed else 2)

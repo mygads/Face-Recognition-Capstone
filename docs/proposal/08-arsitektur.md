@@ -5,59 +5,31 @@ Sumber: `docs/architecture/*`, `docs/adr/*`, `libs/recognition-core`,
 
 Stack terverifikasi: Vue 3 + Vite + TypeScript, FastAPI, PostgreSQL
 (+ pgvector opsional untuk embedding), Python + OpenCV + ONNX Runtime
-melalui `libs/recognition-core`. Panah pada diagram di bawah menunjukkan
-arah request yang terverifikasi dari kode (siapa memanggil siapa),
-bukan arah aliran data semata.
+melalui `libs/recognition-core`. Diagram menunjukkan jalur data untuk masing-masing instalasi.
 
-## 8.1 Container (render → "Arsitektur Sistem")
+## 8.1 Komponen sistem
 
 ```mermaid
-flowchart TB
-  subgraph Lab
-    CAM[(Kamera UVC)]
-    PC[Edge PC AI_EDGE<br/>native agent + recognition-core]
-    STB[STB Gateway<br/>capture + burst tanpa model]
-  end
-  subgraph Server
-    AI[AI Service pusat<br/>recognition-core]
-    API[Core API FastAPI<br/>otoritas attendance tunggal]
-    DB[(PostgreSQL<br/>pgvector opsional)]
-    WEB[Vue 3 SPA<br/>token Gentelella v4 + brand navy/emas]
-  end
-  CAM --> PC
-  CAM --> STB
-  PC -->|event idempoten + outbox SQLite| API
-  STB -->|burst JPEG LAN| AI
-  AI -->|decision| STB
-  STB -->|event idempoten| API
-  PC & STB -->|discovery gallery + heartbeat| API
-  AI -->|tarik managed config via sync token| API
-  API -->|health probe via ai-readiness| AI
-  WEB -->|preview loopback :8765 khusus AI_EDGE| PC
-  API <--> DB
-  WEB --> API
+flowchart LR
+  E[AI_EDGE · webcam dan AI di PC lab] -->|Event pengenalan| C[Core API]
+  B[AI_WEB_CENTRAL · kamera browser] -->|Burst JPEG| C
+  C -->|Khusus Web Central| A[AI Service privat]
+  A -->|Hasil inferensi| C
+  C -->|Presensi tervalidasi| D[(PostgreSQL)]
+  W[Dashboard Vue] --> C
 ```
 
-Arah tarik (pull, bukan push): edge (PC dan STB) yang memanggil Core API
-untuk discovery gallery, heartbeat, dan runtime-configuration; AI service
-yang memanggil Core API untuk sync managed config; Core API hanya aktif
-memanggil AI service pada health probe `GET /health` saat profil central.
+## 8.2 Dua profil, satu core
 
-## 8.2 Dua profil, satu core (ADR-001)
+| Aspek | AI_EDGE | AI_WEB_CENTRAL |
+| --- | --- | --- |
+| Kamera | Agent native PC lab | Browser petugas atau kiosk |
+| Inferensi | PC lab dengan galeri sesi | AI Service privat dengan cache per revisi |
+| Jaringan | Event dengan UUID dan antrean lokal | Burst melalui Core dan hasil per percobaan |
+| Ketika gagal | Periksa status agent dan masa berlaku galeri | Periksa izin, koneksi dan ketersediaan AI |
 
-| Aspek | AI_EDGE (default) | AI_CENTRAL (opsional) |
-|---|---|---|
-| Inference | PC lab (YuNet + SFace lokal) | AI service pusat |
-| STB | — | Capture + motion/quality gate + burst ≤5 frame JPEG (default 3, interval 0,2 dtk, kualitas 75), tanpa model |
-| Gallery | Cache lokal; discovery via `GET active-sessions` + `GET active-session-cache` (bearer device), heartbeat `POST device-heartbeat` | Gallery per sesi di AI service (`CoreApiGalleryProvider` menarik `active-session-cache` + validasi `active-sessions`/`device-status` memakai device token), TTL 300 dtk |
-| Kirim hasil | Event langsung + outbox SQLite (FIFO, allowlist 13 field, tanpa image/embedding) | STB teruskan decision sebagai event |
-| Konfig & readiness | Edge MENARIK `GET runtime-configuration` + lapor status; Core tidak push | AI service MENARIK `GET /api/v1/internal/ai-central-configuration` (Bearer sync token, tiap 15 dtk, tolak rollback revisi); Core API probe `GET /health` AI service via `GET /admin/system/ai-readiness` (profil central saja) lapor enrollment-ready, central ready/degraded/unreachable, thresholds_configured, revisi sync |
-| Preview pra-sesi | Loopback browser → PC `:8765` (bind loopback-only, token operator 300 dtk); tanpa sesi aktif; jendela mulai−15 mnt; kandidat tanpa event (lihat 8.7) | Tanpa preview loopback; observasi via dashboard + `ai-readiness` |
-| Fail-closed | Model/threshold hilang → `ValueError`, nonaktif | Runner belum siap → 503; token hilang → `auth_misconfigured` |
-
-Keduanya override `pipeline.max_candidates = max(2, len(gallery))` sehingga
-margin Top-1/Top-2 selalu dihitung di atas galeri penuh; re-query internal
-pipeline menjadi pengaman kedua.
+Kedua profil menggunakan aturan presensi Core. Lihat [alur sesi](06-proses-bisnis-dan-alur.md)
+dan [ADR kamera browser](../adr/ADR-004-browser-only-central-proposal.md).
 
 ## 8.3 Pipeline recognition-core (urutan stage + waktu per stage)
 
@@ -106,23 +78,21 @@ Threshold Top-1/margin default KOSONG = service degraded, bukan angka tebak.
 
 Belum boleh diklaim sebelum uji hardware target: nilai threshold terkalibrasi,
 latency p50/p95 per profil, throughput, walk-through vs frontal di 2 ruang
-paralel, dan perbandingan AI_EDGE vs AI_CENTRAL (harness `tests/ai-benchmark`,
+paralel, dan perbandingan AI_EDGE vs AI_WEB_CENTRAL (harness `tests/ai-benchmark`,
 protokol `docs/pengujian.md`, deployment-benchmark).
 
-## 8.7 Arah tarik, probe, preview, dan event-vs-record (verifikasi kode)
+## 8.7 Komunikasi agent dan preview khusus AI_EDGE
 
 ```mermaid
 sequenceDiagram
-  participant PC as Edge PC / STB
+  participant PC as Edge PC
   participant API as Core API FastAPI
-  participant AI as AI Service pusat
   participant WEB as Vue SPA (browser lab)
   PC->>API: POST device-heartbeat (camera_metrics)
   PC->>API: GET active-sessions (discovery)
   PC->>API: GET active-session-cache / preview-gallery
   PC->>API: GET runtime-configuration + POST status
-  AI->>API: GET /internal/ai-central-configuration (Bearer sync token)
-  API->>AI: GET /health (hanya saat cek ai-readiness, profil central)
+  Note over API: Kesiapan agent dipantau melalui heartbeat
   WEB->>PC: Preview loopback http://127.0.0.1:8765 (khusus AI_EDGE)
 ```
 

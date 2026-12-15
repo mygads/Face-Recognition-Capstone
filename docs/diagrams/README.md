@@ -1,5 +1,9 @@
 # Diagram Siap-Import — Sistem Presensi Praktikum Face Recognition
 
+> Capstone hanya menggunakan AI_EDGE dan AI_WEB_CENTRAL. AI_CENTRAL (STB)
+> merupakan konsep yang belum final dan belum diuji pada perangkat mitra.
+> Lihat [status penerimaan](../operations-status.md).
+
 Seluruh diagram proposal dalam 5 format siap-import. Sumber kebenaran teks:
 [docs/proposal/](../proposal/) (§2–§10) dan `schema-erd.sql` untuk ERD/DDL.
 

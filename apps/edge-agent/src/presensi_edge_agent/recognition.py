@@ -26,6 +26,7 @@ from recognition_core.opencv_models import (
 )
 from recognition_core.opencv_quality import OpenCVFaceQualityAssessor
 from recognition_core.pipeline import RecognitionPipeline
+from recognition_core.prepared_matching import PreparedExactMatcher
 from recognition_core.protocols import ImageFrame
 from recognition_core.temporal import MultiFrameDecisionEngine, TemporalDecisionConfig
 
@@ -147,6 +148,7 @@ class DownscalingDetector:
         )
         detections = self._inner.detect(small)
         upscale = width / self._max_width
+        vertical = height / small_height
         rescaled: list[FaceDetection] = []
         for detection in detections:
             box = detection.box
@@ -154,13 +156,13 @@ class DownscalingDetector:
                 FaceDetection(
                     box=BoundingBox(
                         min(max(0.0, box.x * upscale), float(width)),
-                        min(max(0.0, box.y * upscale), float(height)),
+                        min(max(0.0, box.y * vertical), float(height)),
                         max(1e-6, box.width * upscale),
-                        max(1e-6, box.height * upscale),
+                        max(1e-6, box.height * vertical),
                     ),
                     confidence=detection.confidence,
                     landmarks=tuple(
-                        (x * upscale, y * upscale) for x, y in detection.landmarks
+                        (x * upscale, y * vertical) for x, y in detection.landmarks
                     ),
                 )
             )
@@ -184,6 +186,7 @@ class LocalRecognizer:
         # path enforces this via require_attendance_recognizer().
         self.diagnostic_only = diagnostic_only
         self._pipeline_lock = threading.RLock()
+        self._prepared_for: tuple[GalleryEntry, ...] | None = None
         self._timing_observer: Callable[[str, float], None] | None = None
 
     def set_timing_observer(
@@ -200,10 +203,19 @@ class LocalRecognizer:
         with self._pipeline_lock:
             if self.pipeline is None:
                 raise RuntimeError("Recognition is waiting for calibrated settings.")
-            # The temporal engine needs candidates from distinct students to apply
-            # Top-1 vs Top-2 correctly when the gallery has multiple templates per
-            # student. Return all template matches; the engine collapses by student.
-            self.pipeline.max_candidates = max(2, len(gallery))
+            matcher = getattr(self.pipeline, "matcher", None)
+            if isinstance(matcher, (CosineSimilarityMatcher, PreparedExactMatcher)):
+                if gallery is not self._prepared_for:
+                    self.pipeline.matcher = (
+                        PreparedExactMatcher(gallery)
+                        if gallery
+                        else CosineSimilarityMatcher()
+                    )
+                    self._prepared_for = gallery
+                # Prepared matching ranks distinct students across all templates.
+                self.pipeline.max_candidates = 2
+            else:
+                self.pipeline.max_candidates = max(2, len(gallery))
             observer = self._timing_observer
             started = time.perf_counter_ns() if observer is not None else 0
             decision = self.pipeline.process(
@@ -234,11 +246,15 @@ class LocalRecognizer:
             before_publish()
         with self._pipeline_lock:
             self.pipeline = next_pipeline
+            self._prepared_for = None
 
     def reset(self) -> None:
         with self._pipeline_lock:
             if self.pipeline is None:
                 return
+            if self._prepared_for is not None:
+                self.pipeline.matcher = CosineSimilarityMatcher()
+                self._prepared_for = None
             temporal_engine = cast(Any, self.pipeline.temporal_decision)
             temporal_engine.reset_track(self.track_id)
             self.pipeline.target_tracker.clear(self.track_id)

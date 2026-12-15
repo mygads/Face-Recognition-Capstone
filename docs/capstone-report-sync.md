@@ -1,6 +1,6 @@
 # Sinkronisasi laporan Capstone V4.1 dengan implementasi
 
-Audit 5 Desember 2026. Sumber akademik: laporan akhir Team JosJis V4.1 (PDF)
+Cakupan diperbarui 15 Desember 2026 mengikuti [laporan tim](operations-status.md). Audit naskah awal 5 Desember 2026. Sumber akademik: laporan akhir Team JosJis V4.1 (PDF)
 dan pedoman Capstone Design & Project. Sumber implementasi: AGENTS.md,
 docs/architecture/overview.md, docs/ai-web-central.md, ADR-004, kode aplikasi
 dan hasil pengujian terpisah. Dokumen ini merupakan usulan revisi, bukan
@@ -11,12 +11,12 @@ pengganti laporan final dan bukan bukti persetujuan mitra.
 | Bagian V4.1 (halaman cetak) | Temuan | Revisi yang diperlukan |
 | --- | --- | --- |
 | II.1.2 (11–12), II.2.4 (13) | Hanya dua profil | Tambah AI_WEB_CENTRAL, tetap jelaskan AI_EDGE sebagai profil utama awal |
-| III.2 butir 3 (19) | Dua skema pemrosesan | Tiga profil eksklusif, satu Core API sebagai otoritas pencatatan |
+| III.2 butir 3 (19) | Dua skema pemrosesan | Dua profil capstone yang dipilih terpisah. Hanya Core API mencatat presensi |
 | III.2 butir 4–8 (19–20) | Batasan belum mencakup kamera browser | Tambah lease operator, HTTPS, persetujuan, liveness wajib untuk Web Central, fallback manual dan uji tiap profil |
 | III.3.3 dan Tabel III.5 (25–28) | Target penerimaan sudah ditentukan | Pertahankan target; pisahkan hasil per profil, perangkat, kondisi, dan sumber data |
 | IV.2.2, Gambar IV.3 dan Tabel IV.5 (38–40) | Diagram dan komponen dua profil | Tambah jalur browser ke Core dan AI Service privat; jangan gambarkan browser menulis presensi langsung |
 | IV.2.4/IV.2.5 (41–55) | Diagram interaksi/struktur data perlu diperiksa | Cocokkan dengan lease, receipt, roster revision, dan migration aktual; hanya ubah diagram yang terdampak |
-| IV.3.2 dan IV.4 (57–66) | Uraian serta tabel skenario belum mewakili profil ketiga | Tambahkan alur operator, retry busy, receipt idempotent, penolakan akses dan bukti aktual |
+| IV.3.2 dan IV.4 (57–66) | Uraian serta tabel skenario belum mewakili kamera browser | Tambahkan alur operator, retry busy, receipt idempotent, penolakan akses dan bukti aktual |
 | V (67) | Masih petunjuk template | Isi biaya/manfaat yang dapat ditelusuri, alternatif profil, dan roadmap yang mempunyai dependensi |
 | VI (68) | Masih petunjuk template | Isi UAT dan evaluasi efektivitas hanya berdasarkan pelaksanaan nyata |
 | VII (69) | Masih petunjuk template | Jawab tiga tujuan pengembangan dengan hasil aktual dan keterbatasan |
@@ -28,21 +28,16 @@ bukan sumber yang aman untuk menimpa V4.1.
 
 ## Draf pengganti penjelasan arsitektur
 
-Prototipe menyediakan tiga profil instalasi yang digunakan secara eksklusif,
-yaitu AI_EDGE, AI_CENTRAL dan AI_WEB_CENTRAL. Pada AI_EDGE, komputer
-laboratorium mengambil citra kamera dan menjalankan recognition-core secara
-lokal, lalu mengirim peristiwa pengenalan ke Core API. Pada AI_CENTRAL,
-perangkat STB mengambil rangkaian tangkapan kamera dan mengirimnya ke
-layanan AI pusat; hasil pengenalan diteruskan oleh gateway ke Core API.
-Pada AI_WEB_CENTRAL, operator yang telah masuk ke aplikasi menggunakan
-kamera browser melalui HTTPS, memperoleh izin penggunaan kamera berjangka
-pendek dan mengirim rangkaian tangkapan ke Core API. Core API meneruskan
-permintaan inferensi ke layanan AI privat. Ketiga profil menggunakan
-recognition-core dan aturan pencatatan yang sama. Core API memeriksa
-kewenangan, konteks sesi, daftar peserta, hasil pengenalan dan duplikasi
-sebelum menetapkan catatan kehadiran. Pengujian Web Central masih berupa
-pilot dengan persetujuan biometrik dinonaktifkan sampai kalibrasi,
-persetujuan, liveness, dan penerimaan lapangan terpenuhi.
+Capstone menggunakan dua profil instalasi. Pada AI_EDGE, PC laboratorium
+menjalankan pengenalan dan mengirim event ke Core API. Pada AI_WEB_CENTRAL,
+browser operator atau kiosk berizin mengirim rangkaian gambar melalui Core
+ke layanan AI privat. Kedua jalur memakai recognition-core. Core memeriksa
+otorisasi, sesi, daftar peserta dan duplikasi sebelum mencatat kehadiran.
+
+AI_CENTRAL dengan gateway STB hanya dibahas sebagai konsep pengembangan.
+Implementasinya belum final, belum diuji di perangkat mitra dan tidak
+digunakan dalam capstone. Pisahkan hasil uji mitra dari [benchmark
+sintetis](audit-capstone.md). Tabel berikut memuat target evaluasi.
 
 ## Matriks evaluasi berdasarkan Tabel III.5
 

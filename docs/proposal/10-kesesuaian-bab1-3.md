@@ -5,7 +5,7 @@
 
 ## 10.1 Bab I — yang perlu diselaraskan
 
-1. Sebutkan dua profil deployment (AI_EDGE default, AI_CENTRAL opsional) +
+1. Sebutkan dua profil deployment (AI_EDGE dan AI_WEB_CENTRAL) +
    satu otoritas attendance (Core API) — lihat [01](01-pendahuluan.md).
 2. Batasan wajib memuat: tanpa foto default, embedding terenkripsi, tanpa data
    wajah nyata di repo/cloud/CI, threshold kalibrasi lokal, koreksi = pending,

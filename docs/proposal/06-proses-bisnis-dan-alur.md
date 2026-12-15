@@ -3,96 +3,56 @@
 Konsisten dengan [03](03-fitur-dan-peran.md) (F-03, F-05, F-06, F-12),
 [04](04-use-case.md) (UC4, UC6, UC7), [05](05-activity.md) (§5.3, §5.5, §5.6),
 dan [08](08-arsitektur.md) (satu core, pipeline, keamanan data wajah).
-Otoritas attendance tunggal selalu Core API untuk AI_EDGE maupun AI_CENTRAL:
+Otoritas attendance tunggal selalu Core API untuk AI_EDGE maupun AI_WEB_CENTRAL:
 AI service dan edge agent tidak pernah menulis `attendance_records`.
 
-## 6.1 Alur end-to-end (render → "Diagram Alir Keseluruhan")
+## 6.1 Alur presensi capstone
 
 ```mermaid
 flowchart TD
-  subgraph Persiapan
-    A1[Master data + import CSV] --> A2[Jadwal praktikum]
-    A2 --> A3[Enrollment wajah lokal Core API: YuNet + SFace]
-    A3 --> A4[Hanya template terenkripsi + model name-version tersimpan; bytes gambar dibuang]
-    A5[Managed config berversi ditarik device dan AI service] --> A2
-  end
-  subgraph Pelaksanaan
-    B1[Guru buka sesi + snapshot roster] --> B2[Discovery gallery + cache expiry max 300 dtk]
-    B2 --> B3{Profil deployment}
-    B3 -- AI_EDGE --> B4[Pipeline recognition-core lokal di PC lab]
-    B3 -- AI_CENTRAL --> B5[STB kirim burst max 5 JPEG ke AI service]
-    B5 --> B6[Decision + kandidat tanpa image dan embedding]
-    B6 --> B7
-    B4 --> B7[Event idempoten ke Core API]
-    B7 --> B8{Keputusan Core API: otoritas attendance tunggal}
-    B8 -- matched valid --> B9[Record present atau late]
-    B8 -- ambigu --> B10[NEED_FRONTAL_RETRY: fallback frontal look]
-    B8 -- duplikat atau kedaluwarsa --> B11[Event audit saja]
-    B10 --> B4
-    B9 --> B12[Presensi manual bila perlu]
-  end
-  subgraph Observabilitas
-    O1[Heartbeat device + camera status] --> O2[Cache dan gallery expiry]
-    O2 --> O3[Health probe Core ke AI service via ai-readiness]
-  end
-  subgraph Penutupan
-    C1[Auto atau manual close sesi] --> C2[Laporan + ekspor]
-    C2 --> C3[EWS watchlist]
-    C3 --> C4[Tindak lanjut manusia]
-  end
-  A4 --> B1
-  B12 --> C1
-  B11 --> C1
+  A[Guru membuka sesi] --> B[Core menyimpan snapshot roster]
+  B --> C{Profil instalasi}
+  C -->|AI_EDGE| D[Agent memuat galeri dan memproses kamera lokal]
+  C -->|AI_WEB_CENTRAL| E[Browser berizin mengirim burst melalui Core ke AI privat]
+  D --> F{Core memvalidasi hasil dan sesi}
+  E --> F
+  F -->|Sah dan baru| G[Catat presensi]
+  F -->|Sudah tercatat| H[Tampilkan status yang ada]
+  F -->|Ambigu atau gagal| I[Ulangi atau minta bantuan petugas]
+  G --> J[Guru meninjau roster dan menutup sesi]
+  H --> J
+  I --> J
 ```
 
-Narasi: guru membuka sesi (UC6, §5.5) → device/STB discovery gallery sesi
-aktif dan menarik snapshot roster + template sesuai model name-version →
-walk-through recognition cepat di jalur utama, frontal look sebagai fallback
-(§5.6) → event idempoten ke Core API → Core API satu-satunya yang boleh
-menerbitkan `attendance_records` → dashboard live, laporan, lalu EWS watchlist
-dengan tindak lanjut manusia.
-
-## 6.2 Sequence sesi → presensi (render → "Sequence Diagram")
+## 6.2 Sequence sesi dan presensi
 
 ```mermaid
 sequenceDiagram
-  participant Guru
-  participant Web as Vue SPA
-  participant API as Core API FastAPI
+  participant Teacher
+  participant Web as Vue
+  participant API as Core API
   participant DB as PostgreSQL
-  participant Dev as Edge PC atau STB
-  participant AI as recognition-core atau AI service
-  Guru->>Web: Buka sesi terjadwal
-  Web->>API: POST /sessions (201)
-  API->>DB: INSERT attendance_sessions + snapshot session_students
-  loop Worker 10 dtk dan heartbeat device
-    Dev->>API: Discovery sesi aktif (bearer device)
-    Dev->>API: Tarik gallery sesi (model name-version)
-    API-->>Dev: Gallery + expiry max 300 dtk
-    Dev->>API: Tarik managed config berversi + lapor status
+  participant Device as Agent PC lab
+  participant AI as AI Service privat
+  Teacher->>Web: Buka sesi terjadwal
+  Web->>API: Buka sesi
+  API->>DB: Simpan sesi dan snapshot roster
+  alt AI_EDGE
+    Device->>API: Minta galeri sesi dengan kredensial perangkat
+    API-->>Device: Galeri terbatas dan masa berlaku
+    Device->>Device: Inferensi lokal
+    Device->>API: Event pengenalan dengan event_id
+  else AI_WEB_CENTRAL
+    Web->>API: Minta izin capture sementara
+    API-->>Web: Lease sesi
+    Web->>API: Burst JPEG dan ID percobaan
+    API->>AI: Inferensi dengan galeri sesuai revisi
+    AI-->>API: Hasil verifikasi
   end
-  opt Cek ai-readiness (profil central)
-    API->>AI: Health probe /health
-  end
-  alt AI_EDGE: inference lokal di PC lab
-    Dev->>AI: Frame kamera via pipeline inti
-    AI-->>Dev: Track decision + kandidat (tanpa image dan embedding)
-  else AI_CENTRAL: STB gateway tanpa model
-    Dev->>AI: Burst max 5 JPEG + gallery sesi dari Core
-    AI-->>Dev: Burst decision + kandidat (tanpa image dan embedding)
-  end
-  Dev->>API: POST recognition-events + event_id
-  API->>DB: Simpan event; validasi rantai; INSERT record bila lolos
-  API-->>Web: WS update dashboard
+  API->>DB: Validasi dan catat hanya jika sah dan belum tercatat
+  Web->>API: Periksa roster
+  API-->>Web: Status kehadiran terbaru
 ```
-
-Rantai validasi record: device aktif + kamera enabled + lab sama, sesi
-`active`/`manual_override`, kandidat ada di snapshot roster sesi, outcome
-`matched` + liveness lolos, dan belum ada record student+sesi. Grace default
-15 menit dan configurable: sesi auto-open dihitung dari jam mulai jadwal,
-sesi manual dari `opened_at`; lewat batas = `late`, selain itu `present`.
-Retry jaringan idempoten memakai event UUID; `recognition_events` selalu
-disimpan sebagai audit, `attendance_records` hanya lahir bila rantai lolos.
 
 ## 6.3 Sequence enrollment
 

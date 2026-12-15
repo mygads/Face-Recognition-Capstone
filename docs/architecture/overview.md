@@ -1,34 +1,27 @@
 # Arsitektur Presensi Face Recognition
 
-Pintu masuk sistem: presensi praktikum SMA. Satu Vue SPA, satu Core API FastAPI,
-satu PostgreSQL, satu pipeline recognition (`libs/recognition-core`). Tiga profil eksklusif memakai core yang sama; berbeda lokasi capture dan inferensi.
+Capstone memakai satu aplikasi Vue, Core API FastAPI, PostgreSQL dan
+`libs/recognition-core`. Pilih satu jalur per instalasi.
 
-```text
-kamera lab -> edge-agent/STB -> Core API + PostgreSQL -> dashboard guru
-AI_EDGE: AI di PC lab | AI_CENTRAL: STB dan AI server | AI_WEB_CENTRAL: browser dan AI server
-```
+- **AI_EDGE** menjalankan inferensi pada PC lab dan mengirim event ke Core.
+- **AI_WEB_CENTRAL** mengirim burst dari browser melalui Core ke AI privat.
 
-`recognition_events` mencatat keluaran pengenalan (audit, selalu disimpan).
-`attendance_records` hanya lahir setelah Core API memvalidasi sesi aktif,
-snapshot roster, device, grace period, dan idempotency. Hasil AI ambigu tidak
-pernah auto-accept: kembalikan `retry_frontal` / `NEED_FRONTAL_RETRY`.
+Core memeriksa otorisasi, sesi, snapshot roster dan duplikasi. Hasil ambigu
+memerlukan percobaan ulang atau penanganan manual. Event pengenalan dan
+catatan kehadiran disimpan terpisah. Preview tidak mencatat presensi.
 
-Keputusan tim 2026-10-21: **`AI_EDGE` adalah profile default** (inference di PC
-tiap lab). `STB_GATEWAY` + `AI_CENTRAL` didukung penuh dan opsional untuk lab
-tanpa PC memadai. Pilihan akhir per lab wajib dibandingkan pada hardware nyata
-(latency p50/p95, throughput, resource, biaya); angka asumsi bukan hasil
-benchmark. Lihat [ADR-001](../adr/ADR-001-shared-recognition-core.md),
-[ADR-002](../adr/ADR-002-session-opening-and-camera-preview-safety.md), dan
-[ADR-003](../adr/ADR-003-per-teacher-opening-mode-and-manual-override.md).
+Rujukan desain meliputi [core bersama](../adr/ADR-001-shared-recognition-core.md),
+[preview](../adr/ADR-002-session-opening-and-camera-preview-safety.md),
+[pembukaan sesi](../adr/ADR-003-per-teacher-opening-mode-and-manual-override.md)
+dan [kamera browser](../adr/ADR-004-browser-only-central-proposal.md).
 
 ## Matriks deployment
 
 | Bentuk | Profile recognition | Di server | Di kamera |
 | --- | --- | --- | --- |
 | VPS + PC edge lab | AI_EDGE | PostgreSQL, Core API, Vue statis/reverse proxy | Native AI_EDGE edge-agent + YuNet/SFace per PC Ubuntu |
-| Server pusat + STB | AI_CENTRAL | PostgreSQL, Core API, Vue, AI service pusat | Native STB_GATEWAY per STB ARM64; tanpa model identitas |
 | Browser guru/laboran | AI_WEB_CENTRAL | PostgreSQL, Core, Vue, AI Service privat | Browser HTTPS/localhost; tanpa agent |
-| Satu komputer | Biasanya AI_EDGE (AI_CENTRAL bisa diuji) | Compose lokal + web | Native edge-agent membuka webcam komputer yang sama |
+| Satu komputer | AI_EDGE | Compose lokal + web | Native edge-agent membuka webcam komputer yang sama |
 
 Single-computer adalah topologi development/demo, bukan profil recognition tambahan. Untuk development, Docker menampung
 PostgreSQL/Core API, Vite native untuk HMR, edge-agent/webcam native. Target
@@ -52,28 +45,7 @@ flowchart LR
   API --> DB[(PostgreSQL)]
 ```
 
-## Profile B — STB camera gateway + AI_CENTRAL
-
-STB ARM64 menjalankan agent ringan tanpa model recognition lokal: capture UVC
-640×360 pada 10 FPS (batas runtime 1280×720/15 FPS), motion/quality gate,
-cooldown, lalu burst maksimal 5 JPEG melalui LAN tepercaya ke AI service pusat.
-AI service mengambil gallery sesi aktif dari Core API dengan kredensial
-perangkat, menjalankan `recognition-core` yang sama, mengembalikan keputusan
-terbatas ke gateway untuk dikirim sebagai event ke Core API. Frame transient,
-tidak disimpan default. Gallery AI Central hanya di memory dengan expiry.
-
-```mermaid
-flowchart LR
-  Camera[Webcam lab] --> STB[Edge Agent di STB]
-  STB -->|frame burst via LAN| AI[Central AI Service]
-  AI --> Core[libs/recognition-core]
-  AI -->|hasil recognition| STB
-  STB -->|recognition event| API[FastAPI Core API]
-  Web[Vue SPA] --> API
-  API --> DB[(PostgreSQL)]
-```
-
-## Profile C - AI Web Central
+## Profil B — AI_WEB_CENTRAL
 
 Browser operator terautentikasi atau kiosk dengan grant PIN lab membuka lease pada sesi aktif dan mengirim burst
 JPEG biner ke Core. Core memvalidasi permission, scope, lease dan revision
@@ -140,11 +112,10 @@ python3 scripts/start-local.py
 
 Perintah ini membuat `.env` lokal, menjalankan PostgreSQL/Core API, migrasi
 Alembic + seed role, bootstrap admin, memasang dependency web, dan menjalankan
-Vite (`http://127.0.0.1:5173`, API `http://127.0.0.1:8000`). Login awal:
-`admin@local.test` / `1234abcd` (override via `PRESENSI_BOOTSTRAP_PASSWORD`),
-wajib ganti password (min 12 karakter) saat login pertama. Tiga penyebab login
-gagal paling sering: password lama yang salah, bootstrap tidak me-reset akun
-yang sudah ada, dan token awal yang dibatasi endpoint ganti password.
+Vite pada loopback. Untuk Edge, jalankan agent pada host webcam. Untuk Web
+Central, tambahkan `--profile web-central` dan ikuti [panduan aktivasi](../ai-web-central.md).
+Lihat [akses awal](../first-run-access.md) untuk akun baru. Bootstrap tidak
+mengatur ulang akun lama.
 
 ## Alur enrollment dan session-to-attendance
 
@@ -154,18 +125,26 @@ sequenceDiagram
   participant Web as Vue
   participant API as Core API
   participant DB as PostgreSQL
-  participant Device as Edge / STB
-  participant AI as recognition-core / AI service
+  participant Device as Agent PC lab
+  participant AI as AI Service privat
   Teacher->>Web: Buka sesi terjadwal
-  Web->>API: Open session
-  API->>DB: Buat sesi + snapshot roster
-  Device->>API: Discovery/cache dengan kredensial device
-  API-->>Device: Gallery sesi aktif + expiry
-  Device->>AI: Sampel frame / bounded burst
-  AI-->>Device: Metadata kandidat saja
-  Device->>API: Recognition event + event_id
-  API->>DB: Simpan evidence, validasi, buat presensi final bila sah
-  API-->>Web: Update WebSocket dashboard
+  Web->>API: Buka sesi
+  API->>DB: Simpan sesi dan snapshot roster
+  alt AI_EDGE
+    Device->>API: Minta galeri sesi dengan kredensial perangkat
+    API-->>Device: Galeri terbatas dan masa berlaku
+    Device->>Device: Inferensi lokal
+    Device->>API: Event pengenalan dengan event_id
+  else AI_WEB_CENTRAL
+    Web->>API: Minta izin capture sementara
+    API-->>Web: Lease sesi
+    Web->>API: Burst JPEG dan ID percobaan
+    API->>AI: Inferensi dengan galeri sesuai revisi
+    AI-->>API: Hasil verifikasi
+  end
+  API->>DB: Validasi dan catat hanya jika sah dan belum tercatat
+  Web->>API: Periksa roster
+  API-->>Web: Status kehadiran terbaru
 ```
 
 Enrollment: operator ADMIN/LABORANT memilih kelas + siswa, capture 4 frame
@@ -200,9 +179,9 @@ prefix `--st` agar tidak menabrak Gentelella); `theme-color` + favicon navy di
 | --- | --- |
 | Master data, roster, jadwal, sesi, import, device registry, report | Tersedia; lihat sisa tugas di backlog |
 | Enrollment, template terenkripsi, revoke/re-enroll | Tersedia |
-| AI_EDGE dan AI_CENTRAL via recognition-core + otoritas Core API | Tersedia; kalibrasi threshold menyusul |
+| AI_EDGE dan AI_WEB_CENTRAL | Berfungsi menurut [laporan tim](../operations-status.md) |
 | Presensi manual guru, opening_mode per guru, manual_override | Tersedia |
-| Kalibrasi threshold lokal, field test, deployment-benchmark | Belum — `MANUAL HARDWARE TEST REQUIRED` |
+| Validasi kuantitatif akurasi dan latensi di perangkat sasaran | Bukti belum lengkap — `MANUAL HARDWARE TEST REQUIRED` |
 
 Tabel sisa tugas dan riwayat: [backlog](../backlog.md). Detail tiap subsistem:
 [fondasi backend](fondasi-backend.md), [siklus presensi](siklus-presensi.md),
@@ -231,3 +210,26 @@ Kiosk yang berpasangan menerima satu kartu sementara dari Core melalui SSE
 atau polling, hanya untuk event kamera yang sesuai. Kartu pertama dan kartu
 deteksi kembali memakai nama/NIS snapshot, waktu presensi asli, serta status
 catatan awal. Tidak ada perubahan skema tabel atau aturan idempotency.
+
+## Lampiran konsep AI_CENTRAL
+
+Gateway STB belum final, belum diuji pada perangkat mitra dan tidak digunakan dalam capstone.
+
+STB ARM64 menjalankan agent ringan tanpa model recognition lokal: capture UVC
+640×360 pada 10 FPS (batas runtime 1280×720/15 FPS), motion/quality gate,
+cooldown, lalu burst maksimal 5 JPEG melalui LAN tepercaya ke AI service pusat.
+AI service mengambil gallery sesi aktif dari Core API dengan kredensial
+perangkat, menjalankan `recognition-core` yang sama, mengembalikan keputusan
+terbatas ke gateway untuk dikirim sebagai event ke Core API. Frame transient,
+tidak disimpan default. Gallery AI Central hanya di memory dengan expiry.
+
+```mermaid
+flowchart LR
+  Camera[Webcam lab] --> STB[Edge Agent di STB]
+  STB -->|frame burst via LAN| AI[Central AI Service]
+  AI --> Core[libs/recognition-core]
+  AI -->|hasil recognition| STB
+  STB -->|recognition event| API[FastAPI Core API]
+  Web[Vue SPA] --> API
+  API --> DB[(PostgreSQL)]
+```

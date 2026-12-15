@@ -4,6 +4,10 @@ Audit: 11 Desember 2026, 00:10 WIB. Runtime dan GitHub main saat pengukuran:
 `66e54f5cfce223dba8f48dec8780c0ac9c23e21e`. Pengukuran melalui Genfity MCP
 (home-admin SSH), tanpa mengambil frame atau identitas peserta.
 
+Untuk hasil pengujian lokal 15 Desember dan perubahan penghitung galat,
+lihat [audit capstone](audit-capstone.md). Angka berikut tetap merujuk
+pada versi pilot 11 Desember.
+
 ## Snapshot pilot Web Central
 
 | Pemeriksaan | Hasil |

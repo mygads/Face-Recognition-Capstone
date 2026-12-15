@@ -831,9 +831,15 @@ class EdgeService:
             next_gallery = bundle.gallery()
             # Compare the existing in-memory entries only on cache refresh,
             # without logging or retaining another copy of biometric templates.
-            templates_changed = (
-                self.preview is not None and self._gallery != next_gallery
-            )
+            templates_changed = self._gallery != next_gallery
+            if templates_changed and not session_changed:
+                # Evidence collected before a revocation or re-enrollment must
+                # not count towards consensus on the new roster revision.
+                self.recognizer.reset()
+                self._last_decision = None
+                self._queue_full_retry = None
+                if self.preview is not None:
+                    self.preview.update_diagnostic_candidate(None, None)
             if (session_changed or templates_changed) and (
                 self._calibration_recognizer is not None
             ):

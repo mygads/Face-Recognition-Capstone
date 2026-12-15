@@ -6,12 +6,15 @@ development ke Internet. Jangan nyatakan siap operasi sebelum acceptance
 checklist lolos; hardware yang belum tersedia = **MANUAL HARDWARE TEST
 REQUIRED**. Ganti semua hostname/IP/commit contoh sebelum menjalankan perintah.
 
-## 0. Router: pilih topologi
+## 0. Pilihan instalasi capstone
+
+> Bagian 4 dan semua instruksi STB di dokumen ini hanya referensi pengembangan
+> AI_CENTRAL. Profil ini belum final, belum diuji di perangkat mitra dan
+> tidak digunakan untuk capstone.
 
 | Deployment | Sisi kamera | Sisi server | Mulai dari |
 | --- | --- | --- | --- |
 | AI_EDGE + VPS | Satu native AI_EDGE agent + YuNet/SFace per PC lab; Ubuntu target dokumentasi | Ubuntu VPS: PostgreSQL + Core API (Compose production), Vue statis di Nginx/TLS | Bagian 3 |
-| AI_CENTRAL + STB | Satu native STB_GATEWAY per STB ARM64; burst JPEG via LAN tepercaya | Ubuntu server: PostgreSQL + Core API + AI service pusat; Nginx HTTPS | Bagian 4 |
 | AI_WEB_CENTRAL | Browser HTTPS dengan operator terautentikasi, tanpa agent/token native | Core + PostgreSQL + AI privat | [AI Web Central](ai-web-central.md) |
 | Satu komputer (dev) | Native edge-agent akses webcam lokal | PostgreSQL/Core API Compose lokal; Vite native; AI service opsional | Bagian 2 |
 | Satu host Ubuntu (demo/deploy terbatas) | Native systemd AI_EDGE di host yang sama | Compose production + Nginx + Vue build lokal | Bagian 2 lalu 3 |
@@ -29,7 +32,7 @@ bukan pengganti autentikasi FastAPI atau RBAC (lihat Lampiran).
 1. Clone repo, pasang prasyarat host (Git, Docker + Compose, Python 3.11+,
    Node/npm sesuai `apps/web/package.json`; Windows perlu Docker Desktop +
    WSL2 dan izin kamera desktop; Ubuntu perlu akses device kamera/V4L2).
-2. Pilih satu profil: AI_EDGE, AI_CENTRAL, atau AI_WEB_CENTRAL.
+2. Untuk capstone pilih AI_EDGE atau AI_WEB_CENTRAL.
    Gunakan `--profile edge|central|web-central` pada launcher development.
    Web Central memakai kamera browser dan AI privat, tanpa agent native.
 3. Jalankan startup lokal (buat `.env` + secret acak, migrasi, seed role,
@@ -352,6 +355,8 @@ roles+admin. Prosedur dan status: [pengujian](pengujian.md#uat-live-postgres--ap
 dan [backlog](backlog.md) baris P2-2.
 
 ## 4. Runbook AI_CENTRAL + STB_GATEWAY
+
+**Konsep pengembangan di luar capstone. Belum divalidasi pada STB mitra.**
 
 Topologi contoh (RFC1918, sesuaikan): server `192.168.40.10` (reservasi IP);
 `attendance.example.edu` + `ai.attendance.example.edu` DNS internal ke server;

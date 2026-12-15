@@ -1,6 +1,6 @@
 # Kamera dan model lokal
 
-Panduan ini berfokus pada kamera native AI_EDGE dan STB. Untuk kamera
+Panduan ini berfokus pada kamera native AI_EDGE. Catatan STB hanya untuk pengembangan di luar capstone. Untuk kamera
 HP/laptop pada AI_WEB_CENTRAL, gunakan [panduan Web Central](ai-web-central.md);
 browser membuka kamera sendiri dan AI Service memproses inferensi di server.
 

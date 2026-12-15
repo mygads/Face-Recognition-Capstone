@@ -15,7 +15,7 @@ yang dipakai untuk instalasi.
 | Menjalankan aplikasi lokal di Windows | [Operator Windows](windows-operator.md) |
 | Windows AI Edge tanpa Docker | [Native Edge](windows-native-edge.md) |
 | Menyiapkan akun staf | [Akses awal dan akun](first-run-access.md) |
-| Deployment server / STB / PC lab | [Deployment](deployment.md) |
+| Deployment server dan PC lab | [Deployment](deployment.md) |
 | Kamera browser HP/laptop | [AI Web Central](ai-web-central.md) |
 
 ## Operator dan administrator
@@ -30,19 +30,20 @@ yang dipakai untuk instalasi.
 
 | Komponen | Panduan |
 | --- | --- |
-| Arsitektur tiga profil | [Overview](architecture/overview.md) |
+| Arsitektur Edge dan Web Central | [Overview](architecture/overview.md) |
 | Backend, API dan master data | [Fondasi backend](architecture/fondasi-backend.md) |
 | Sesi, presensi dan laporan | [Siklus presensi](architecture/siklus-presensi.md) |
 | Pipeline dan inferensi AI | [Arsitektur AI](architecture/ai-inferensi.md) |
 | Device registry dan konfigurasi | [Perangkat](architecture/perangkat-dan-konfigurasi.md) |
 | AI Service | [README](../apps/ai-service/README.md) |
-| Agent Edge/STB | [README](../apps/edge-agent/README.md) |
+| Agent PC lab | [README](../apps/edge-agent/README.md) |
 | Recognition Core | [README](../libs/recognition-core/README.md) |
 | Compose dan infrastruktur | [README](../infra/README.md) |
 | Model dan lisensi | [Model](models.md), [lisensi](licenses/) |
 
 ## Pengujian dan status
 
+- [Audit capstone dan pengukuran lokal](audit-capstone.md)
 - [Status operasional terkini](operations-status.md)
 - [Protokol pengujian](pengujian.md)
 - [AI Edge release gate](ai-edge-release-gate.md)

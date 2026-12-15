@@ -1,5 +1,9 @@
 # Perangkat dan Konfigurasi
 
+> Capstone hanya menggunakan AI_EDGE dan AI_WEB_CENTRAL. AI_CENTRAL (STB)
+> merupakan konsep yang belum final dan belum diuji pada perangkat mitra.
+> Lihat [status penerimaan](../operations-status.md).
+
 Core API memiliki device registry. `device_id` = UUID `devices.id` dipakai
 konfigurasi agent dan recognition event. Setiap device terikat satu lab aktif
 dan terdaftar sebagai `AI_EDGE` (`edge_pc`) atau `STB_GATEWAY`

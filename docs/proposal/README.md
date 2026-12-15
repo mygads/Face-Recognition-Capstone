@@ -1,14 +1,15 @@
 # Proposal & Rancangan Sistem — Presensi Praktikum Face Recognition + EWS
 
-> Satu paket rancangan untuk dikirim ke tim penulis laporan (Word / Bab IV).
-> Teman Anda tidak perlu membaca kode — cukup render diagram Mermaid → screenshot
-> sebagai Gambar, dan salin tabel ke Word.
+> Capstone hanya menggunakan AI_EDGE dan AI_WEB_CENTRAL. AI_CENTRAL (STB)
+> merupakan konsep yang belum final dan belum diuji pada perangkat mitra.
+> Lihat [status penerimaan](../operations-status.md).
 
-## Aturan pengikat (jangan dilanggar saat menulis laporan)
+Arsip rancangan awal. Untuk naskah akhir, gunakan [sinkronisasi laporan](../capstone-report-sync.md).
+Diagram lama yang memuat STB menggambarkan opsi yang pernah dipertimbangkan.
 
-1. Arsitektur mengikuti sistem yang sudah ±80% berjalan: Vue 3 + FastAPI +
-   PostgreSQL + `libs/recognition-core`; profil `AI_EDGE` default + `AI_CENTRAL`
-   opsional. Otoritas attendance tunggal: Core API.
+## Acuan penulisan
+
+1. Gunakan AI_EDGE dan AI_WEB_CENTRAL dengan satu Core API sebagai otoritas presensi.
 2. **Metode pengembangan = Prototype** (lihat [02](02-metode-prototype.md)) —
    ada siklus dengar → mockup → uji coba → review → revisi. Bukan waterfall,
    bukan incremental-iteratif ala sprint.
@@ -37,7 +38,7 @@
 
 ## Cara pakai untuk Word
 
-1. Setiap blok ` ```mermaid ` dirender (Mermaid Live Editor / MermaidChart /
+1. Setiap blok `mermaid` dirender (Mermaid Live Editor / MermaidChart /
    plugin Mermaid di Word) lalu screenshot sebagai **Gambar** + beri nomor
    (Gambar 4.x) dan judul sesuai sub-bab.
 2. `schema-erd.sql`: buat database PostgreSQL kosong → jalankan file → buat

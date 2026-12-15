@@ -29,7 +29,7 @@
    auto-accept saat wajah ambigu?
 2. Bagaimana menjamin satu event pengenalan tidak menghasilkan presensi ganda,
    dan presensi hanya lahir dari sesi + roster yang sah?
-3. Bagaimana mendukung dua kondisi lab (PC memadai vs STB gateway) tanpa
+3. Bagaimana mendukung dua kondisi lab (PC lab dengan agent atau kamera browser) tanpa
    menduplikasi logika AI dan aturan attendance?
 4. Bagaimana melindungi data wajah (tanpa menyimpan foto default, embedding
    terenkripsi) sekaligus menjaga jejak audit?
@@ -39,7 +39,7 @@
 ## 1.4 Batasan masalah
 
 1. Objek hanya presensi **praktikum terjadwal** (bukan presensi harian sekolah).
-2. Dua profil deployment (`AI_EDGE`, `AI_CENTRAL`) memakai
+2. Dua profil deployment (`AI_EDGE`, `AI_WEB_CENTRAL`) memakai
    `libs/recognition-core` yang sama dan satu otoritas attendance (Core API).
 3. Raw image tidak disimpan secara default; embedding AES-256-GCM; tidak ada
    data wajah siswa nyata/minor di repository, cloud, atau CI.
