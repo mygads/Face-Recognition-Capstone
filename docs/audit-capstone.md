@@ -159,3 +159,31 @@ terputus, pengiriman ulang dan sesi ditutup saat proses berjalan. Catat
 jumlah percobaan, salah identitas, penolakan, duplikasi, p50 dan p95 per
 profil tanpa merekam foto, embedding atau kredensial. Uji pemulihan backup
 sebelum penggunaan resmi.
+
+## Uji kamera lintas perangkat, 15 Desember 2026
+
+Backend pilot `ac675d1e` dan frontend `b60683ff`. Pada sesi QA, empat
+dari lima kiriman pukul 15.35.08–15.36.03 WIB berakhir dengan
+`frame_blurry`. Revisi 5 mengubah batas varians Laplacian Web Central
+dari 45 ke 25 untuk uji terawasi. Ambang liveness 0,80, kemiripan 0,65,
+margin 0,20 dan tiga bukti konsisten tetap berlaku. Pengaturan ini
+berlaku untuk seluruh layanan Web Central sampai ada revisi pengganti.
+Untuk mengembalikan nilai awal, publikasikan revisi baru dengan batas
+ketajaman 45 setelah memeriksa pengaturan terkini.
+
+Delapan percobaan pertama setelah perubahan menghasilkan dua penolakan
+tanpa wajah, empat liveness, satu pencocokan dan satu keberhasilan.
+Tidak ada penolakan akhir karena buram pada sampel ini. Kamera dan kondisi
+dapat berbeda antarpercobaan. Angka ini tidak mengukur akurasi produksi.
+Dua siswa yang berhasil masing-masing memiliki satu presensi dengan
+event matched dan liveness lulus. Selisih waktu penerimaan Core hingga
+recorded_at adalah 374 dan 366 ms. Waktu ini tidak mencakup pengambilan
+gambar, unggahan atau pengiriman respons ke layar.
+
+Uji sintetis membuktikan bahwa penolakan frame terakhir dapat membatalkan
+konsensus sebelumnya. Versi diagnostik `99a42738` menambahkan penghitung
+agregat privat `frame_counts` dan `lost_consensus_bursts`. Angka tersebut
+tidak tersedia untuk percobaan sebelumnya. Hindari menyimpulkan penyebab
+kelima frame hanya dari hasil akhir. Penghitung dimulai ulang ketika
+pool AI diganti. Jangan mengubah threshold identitas berdasarkan satu
+peserta atau memakai kecocokan lama sesudah penolakan.
