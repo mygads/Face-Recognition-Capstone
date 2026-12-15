@@ -27,7 +27,7 @@ describe('browser capture binary framing', () => {
       const canvas = {
         getContext: () => ({ drawImage: () => times.push(performance.now()) }),
         toBlob: (resolve: (blob: unknown) => void) =>
-          setTimeout(() => resolve({ size: 5, arrayBuffer: () => jpeg(1) }), 60),
+          setTimeout(() => resolve({ size: 5, arrayBuffer: () => jpeg(times.length) }), 60),
       }
       vi.stubGlobal('document', { createElement: () => canvas })
       const progress = vi.fn()
@@ -40,6 +40,34 @@ describe('browser capture binary framing', () => {
         [2, 3],
         [3, 3],
       ])
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
+  it('waits for new JPEG pixels even when the webcam advances its clock', async () => {
+    vi.useFakeTimers()
+    try {
+      const values = [1, 1, 2, 3]
+      const video = {
+        readyState: 4,
+        videoWidth: 640,
+        videoHeight: 480,
+        get currentTime() {
+          return performance.now() / 1000
+        },
+      } as HTMLVideoElement
+      const canvas = {
+        getContext: () => ({ drawImage: vi.fn() }),
+        toBlob: (done: (b: unknown) => void) =>
+          done({ size: 5, arrayBuffer: () => jpeg(values.shift()!) }),
+      }
+      vi.stubGlobal('document', { createElement: () => canvas })
+      const progress = vi.fn()
+      const burst = captureFrameBurst(video, 3, new AbortController().signal, undefined, progress)
+      await vi.advanceTimersByTimeAsync(500)
+      expect(await burst).toEqual(packCaptureFrames([jpeg(1), jpeg(2), jpeg(3)]))
+      expect(progress).toHaveBeenCalledTimes(3)
     } finally {
       vi.unstubAllGlobals()
       vi.useRealTimers()

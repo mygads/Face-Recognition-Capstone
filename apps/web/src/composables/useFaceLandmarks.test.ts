@@ -225,6 +225,25 @@ describe('visual worker lifecycle', () => {
     expect(createBitmap).not.toHaveBeenCalled()
   })
 
+  it('falls back once to CPU after GPU frame failure without reopening the webcam', async () => {
+    const output = setup()
+    await vi.dynamicImportSettled()
+    workers[0]?.dispatchEvent(
+      new MessageEvent('message', { data: { type: 'ready', delegate: 'GPU' } }),
+    )
+    await vi.advanceTimersByTimeAsync(70)
+    workers[0]?.dispatchEvent(new Event('error'))
+    await vi.dynamicImportSettled()
+    expect(workers[0]?.terminate).toHaveBeenCalledOnce()
+    expect(workers[1]?.postMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'initialize', preferCpu: true }),
+    )
+    workers[1]?.ready()
+    workers[1]?.dispatchEvent(new Event('error'))
+    expect(output.state.value).toBe('unavailable')
+    expect(workers).toHaveLength(2)
+  })
+
   it('drops the last overlay and stops polling after a frame timeout', async () => {
     const output = setup()
     await vi.dynamicImportSettled()

@@ -104,10 +104,11 @@ export async function captureFrameBurst(
   if (!context) throw new Error('Browser tidak mendukung capture gambar.')
   const frames: ArrayBuffer[] = []
   const scale = captureScale(video.videoWidth, video.videoHeight, targetFace, retryBlur)
+  let repeats = 0
   let previous = -1
   let nextCaptureAt = 0
   try {
-    for (let index = 0; index < count; index++) {
+    while (frames.length < count) {
       // JPEG encoding already consumes part of the interval between samples.
       const remaining = nextCaptureAt - performance.now()
       if (remaining > 0) await delay(Math.ceil(remaining), signal)
@@ -128,7 +129,20 @@ export async function captureFrameBurst(
       signal.throwIfAborted()
       if (!blob || blob.size > MAX_JPEG_BYTES)
         throw new Error('Ukuran gambar kamera terlalu besar.')
-      frames.push(await blob.arrayBuffer())
+      const encoded = await blob.arrayBuffer()
+      const bytes = new Uint8Array(encoded)
+      if (
+        frames.some((f) => {
+          if (f.byteLength !== encoded.byteLength) return false
+          const existing = new Uint8Array(f)
+          return bytes.every((value, i) => existing[i] === value)
+        })
+      ) {
+        if (++repeats > count)
+          throw new Error('Gambar kamera tidak berubah. Periksa kamera lalu coba lagi.')
+        continue
+      }
+      frames.push(encoded)
       signal.throwIfAborted()
       onFrame?.(frames.length, count)
     }

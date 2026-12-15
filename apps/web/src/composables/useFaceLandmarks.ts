@@ -145,7 +145,18 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
   }
 
   function fail(message: string): void {
+    // A GPU can initialize successfully then fail on its first real frame.
+    const recover =
+      worker &&
+      delegate.value === 'GPU' &&
+      !document.hidden &&
+      enabled.value &&
+      workerSource === image.value
     stop()
+    if (recover) {
+      startForSource(image.value, true, true)
+      return
+    }
     state.value = 'unavailable'
     errorMessage.value = message
   }
