@@ -778,6 +778,7 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
 test('PIN grant activates Web Central presensi without staff login and survives refresh', async ({
   page,
 }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
   const snapshot = {
     laboratory_id: 'lab-browser',
     laboratory_name: 'Lab Browser',
@@ -937,7 +938,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
       await route.fulfill({
         json: {
           attempt_id: 'synthetic-attempt',
-          outcome: 'recorded',
+          outcome: attempts === 3 ? 'already_recorded' : 'recorded',
           student_name: 'Siswa Sintetis',
           student_number: 'S-001',
           status: 'present',
@@ -973,6 +974,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   ).toHaveCount(0)
   const retry = page.getByRole('button', { name: 'Coba lagi', exact: true })
   await expect(retry).toBeEnabled()
+  await expect(page.getByText(/Hasil diterima dalam/)).toBeVisible()
+  await expect(page.locator('.live-hint')).toBeVisible()
   expect(attempts).toBe(1)
   await retry.click()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
@@ -982,6 +985,10 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     () => performance.getEntriesByName('presensi.capture-to-confirmation')[0]?.duration,
   )
   expect(duration).toBeGreaterThan(0)
+  const endToEnd = await page.evaluate(
+    () => performance.getEntriesByName('presensi.face-to-confirmation')[0]?.duration,
+  )
+  expect(endToEnd! - duration!).toBeGreaterThanOrEqual(240)
   expect(checks).toBe(1)
   await expect(page.getByText(/Dikonfirmasi dalam/)).toBeVisible()
   expect(leases).toBe(1)
@@ -992,6 +999,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   expect(leases).toBe(2)
   expect(attempts).toBe(3)
+  await expect(page.getByRole('heading', { name: 'Sudah melakukan presensi' })).toBeVisible()
+  await expect(page.getByText(/Dikonfirmasi dalam .* sejak wajah terdeteksi/)).toBeVisible()
   expect(staffRefreshes).toBe(0)
   expect(forbiddenRequests).toEqual([])
 })

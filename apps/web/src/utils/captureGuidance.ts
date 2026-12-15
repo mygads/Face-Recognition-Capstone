@@ -53,6 +53,8 @@ export function retryGuidance(reason?: string | null) {
       return 'Pastikan hanya satu orang terlihat di kamera.'
     case 'no_face':
       return 'Wajah belum terlihat. Tatap kamera dan coba lagi.'
+    case 'face_not_verified':
+      return 'Wajah belum terverifikasi. Tatap lensa dari depan dengan wajah terang merata. Jika tetap gagal, minta bantuan petugas.'
     default:
       return 'Wajah belum terverifikasi. Atur posisi dan coba lagi.'
   }

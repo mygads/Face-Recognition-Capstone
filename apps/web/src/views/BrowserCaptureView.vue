@@ -93,6 +93,9 @@ function updateProgress(done: number, total: number) {
   capturePercent.value = Math.round((100 * done) / total)
 }
 const confirmationSeconds = ref('')
+let faceSeenAt: number | undefined
+let retryPending = false
+const scanDuration = ref('')
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
 const cameraId = ref('')
@@ -283,6 +286,10 @@ async function stop(text = 'Kamera dihentikan.') {
   receipt.value = null
   armed.value = true
   guidance.reset()
+  faceSeenAt = undefined
+  retryPending = false
+  scanDuration.value = ''
+  positionHint.value = ''
   lastBlur = false
   absent.value = 0
   notice.value = text
@@ -463,6 +470,9 @@ async function scan() {
       : undefined
   lastBlur = false
   const scanStarted = performance.now()
+  const detectedAt = faceSeenAt
+  retryPending = false
+  scanDuration.value = ''
   scanning.value = true
   retryInterrupted = false
   const requiresLocalGuidance = landmarks.state.value === 'ready'
@@ -537,14 +547,21 @@ async function scan() {
     if (active !== generation) return
     receipt.value = result
     lastBlur = result.outcome === 'retry' && result.reason === 'frame_blurry'
-    if (result.outcome === 'recorded') {
-      confirmationSeconds.value = ((performance.now() - scanStarted) / 1000)
-        .toFixed(1)
-        .replace('.', ',')
+    const confirmedAt = performance.now()
+    if (detectedAt !== undefined) {
+      scanDuration.value = ((confirmedAt - detectedAt) / 1000).toFixed(1).replace('.', ',')
+    }
+    if (result.outcome === 'recorded' || result.outcome === 'already_recorded') {
+      confirmationSeconds.value = ((confirmedAt - scanStarted) / 1000).toFixed(1).replace('.', ',')
       try {
         const metric = 'presensi.capture-to-confirmation'
         performance.clearMeasures(metric)
-        performance.measure(metric, { start: scanStarted })
+        performance.measure(metric, { start: scanStarted, end: confirmedAt })
+        if (detectedAt !== undefined) {
+          const fromFace = 'presensi.face-to-confirmation'
+          performance.clearMeasures(fromFace)
+          performance.measure(fromFace, { start: detectedAt, end: confirmedAt })
+        }
       } catch {
         // Older browsers may not support User Timing Level 3. Keep the receipt.
       }
@@ -583,6 +600,7 @@ async function scan() {
   } finally {
     if (active === generation) {
       scanning.value = false
+      faceSeenAt = undefined
       guidance.reset()
     }
   }
@@ -592,6 +610,16 @@ function retryCapture() {
   if (scanning.value || !needsManualRetry.value || unresolvedReceipt.value) return
   if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
   armed.value = true
+  if (landmarks.state.value === 'ready') {
+    guidance.reset()
+    retryPending = true
+    faceSeenAt = undefined
+    receipt.value = null
+    error.value = ''
+    notice.value = 'Tatap kamera dan tahan posisi.'
+    positionHint.value = notice.value
+    return
+  }
   void scan()
 }
 
@@ -620,18 +648,27 @@ watch(landmarks.faces, () => {
   if (scanning.value && faceCount.value !== 1) retryInterrupted = true
   if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
     return
+  if (faceCount.value !== 1) faceSeenAt = undefined
   if (faceCount.value === 0) {
     guidance.reset()
     absent.value++
     if (absent.value >= 2 && !unresolvedReceipt.value) {
+      retryPending = false
+      if (waitingForNextParticipant.value || needsManualRetry.value) {
+        receipt.value = null
+        scanDuration.value = ''
+        notice.value = 'Kamera siap.'
+      }
       waitingForNextParticipant.value = false
       armed.value = true
       needsManualRetry.value = false
     }
   } else {
     absent.value = 0
-    positionHint.value = guidance.update(landmarks.faces.value, performance.now())
-    if (autoScan.value && armed.value && !positionHint.value) void scan()
+    const now = performance.now()
+    if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
+    positionHint.value = guidance.update(landmarks.faces.value, now)
+    if ((autoScan.value || retryPending) && armed.value && !positionHint.value) void scan()
   }
 })
 // Automatic preview is a camera lifecycle feature, not biometric consent.
@@ -956,6 +993,21 @@ onBeforeUnmount(() => {
         <div v-if="!enabled" class="camera-placeholder">
           {{ starting ? 'Menyiapkan kamera...' : 'Kamera belum aktif' }}
         </div>
+        <div v-if="kioskMode && enabled && !diagnosticMode" class="live-hint" aria-hidden="true">
+          <template v-if="scanning">
+            {{
+              capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + capturePercent + '%'
+            }}
+          </template>
+          <template v-else-if="receiptSuccess">
+            {{ receipt?.outcome === 'recorded' ? 'Presensi berhasil' : 'Presensi sudah tercatat' }}
+          </template>
+          <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
+          <template v-else-if="needsManualRetry && !armed"
+            >Periksa posisi lalu tekan Coba lagi</template
+          >
+          <template v-else>{{ help }}</template>
+        </div>
       </div>
       <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
         <div v-if="kioskMode" class="capture-session">
@@ -1071,12 +1123,16 @@ onBeforeUnmount(() => {
           <p>{{ receipt.student_number }}</p>
           <strong>{{ receipt.status === 'late' ? 'Terlambat' : 'Tepat waktu' }}</strong>
           <p>{{ receiptTime }} WIB</p>
-          <small v-if="receipt.outcome === 'recorded'"
-            >Dikonfirmasi dalam {{ confirmationSeconds }} detik</small
+          <small v-if="scanDuration"
+            >Dikonfirmasi dalam {{ scanDuration }} detik sejak wajah terdeteksi</small
           >
+          <small v-else>Dikonfirmasi dalam {{ confirmationSeconds }} detik sejak pemindaian</small>
         </template>
         <template v-else>
           <h2>{{ scanning ? scanStage : receipt || unresolvedReceipt ? notice : help }}</h2>
+          <small v-if="!scanning && receipt && scanDuration"
+            >Hasil diterima dalam {{ scanDuration }} detik sejak wajah terdeteksi</small
+          >
           <p
             v-if="
               starting || scanning || (!receipt && !unresolvedReceipt && enabled && help !== notice)
@@ -1109,7 +1165,14 @@ onBeforeUnmount(() => {
           Pindai peserta
         </button>
         <button
-          v-if="enabled && !diagnosticMode && !scanning && needsManualRetry && !unresolvedReceipt"
+          v-if="
+            enabled &&
+            !diagnosticMode &&
+            !scanning &&
+            needsManualRetry &&
+            !unresolvedReceipt &&
+            (!armed || landmarks.state.value !== 'ready')
+          "
           type="button"
           :disabled="landmarks.state.value === 'ready' && faceCount !== 1"
           @click="retryCapture"
@@ -1241,6 +1304,24 @@ video {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+.live-hint {
+  position: absolute;
+  z-index: 2;
+  inset: auto 0.75rem 0.75rem;
+  padding: 0.65rem 0.85rem;
+  text-align: center;
+  background: rgb(8 24 43 / 88%);
+  border-radius: 0.75rem;
+  color: white;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+@media (min-width: 761px) {
+  .live-hint {
+    display: none;
+  }
 }
 .camera-placeholder {
   position: absolute;

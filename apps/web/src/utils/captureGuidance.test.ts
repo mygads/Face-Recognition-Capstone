@@ -16,5 +16,6 @@ it('waits for a stable face and resets after motion, a second person or a gap', 
 it('only displays safe capture guidance', () => {
   expect(retryGuidance('frame_blurry')).toContain('buram')
   expect(retryGuidance('multiple_faces')).toContain('satu orang')
+  expect(retryGuidance('face_not_verified')).toContain('petugas')
   expect(retryGuidance('liveness')).toBe(retryGuidance(null))
 })
