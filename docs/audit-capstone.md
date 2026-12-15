@@ -101,6 +101,54 @@ ulang dengan dua worker, 93 permintaan terukur selesai setelah retry,
 28 balasan sibuk, dan dua galat uji yang disengaja terklasifikasi tepat
 sebagai galeri tidak tersedia dan burst tidak valid.
 
+## Verifikasi rilis 77e4ee82 pada 15 Desember 2026
+
+Web Central berjalan di [layar presensi](https://absen.genfity.my.id/presensi).
+Image AI memuat perubahan penghitung dan waktu per tahap. Kode API tetap
+sama sehingga image API lama diberi tag rilis baru. Setelah upgrade,
+empat container sehat, capture pilot aktif, aset publik cocok dengan build,
+dan akses anonim ke kapabilitas petugas ditolak. Endpoint metrik internal
+tidak tersedia lewat origin publik. Tidak ada migrasi database.
+
+### Pengujian webcam laptop
+
+YuNet dengan dua thread pada 640 × 480 menemukan satu wajah di 120/120
+frame. Loop baca dan deteksi berjalan 10,1 FPS, waktu deteksi p50 48,36 ms
+dan p95 54,96 ms. Pengukuran berikut mengirim lima JPEG per percobaan
+melalui SSH ke fungsi inferensi privat menggunakan galeri sesi QA. Tidak
+ada penulisan presensi. Kolom waktu mencakup pengambilan, deteksi lokal,
+transfer dan respons AI. Format, kompresi dan kondisi berubah antarseri.
+
+| Ukuran JPEG | Mutu JPEG | Durasi tiga percobaan (ms) | Hasil akhir |
+| --- | ---: | --- | --- |
+| 640 × 480 | 80 | 870, 758, 663 | 3 buram |
+| 1280 × 720 | 90 | 1386, 1452, 1345 | 3 buram |
+| 480 × 360 | 90 | 613, 492, 549 | 3 buram |
+
+Pada konfigurasi tersinkron revisi 4, ambang ketajaman 45 menolak ketiga
+burst tambahan 480 × 270 dalam proses terisolasi. Dengan input yang sama,
+25 menolak ketiganya karena buram, 20 menghasilkan satu penolakan buram
+dan dua liveness, 15 menghasilkan tiga penolakan liveness. Percobaan awal
+yang hanya mengubah atribut pembungkus pencatat dikeluarkan dari hasil.
+Ambang layanan tidak berubah. Hasil ini tidak mengukur akurasi pencocokan.
+
+### Uji perangkat lunak dan pemulihan
+
+- 581 tes Vitest, 9 skenario Chromium pada build produksi, 72 tes terarah
+  AI/Edge, 44 tes API lokal dan 12 pengujian capture pada PostgreSQL 16
+  terisolasi lulus. WebKit Windows tidak menyediakan API kamera pada
+  pengujian ini. Uji pada HP fisik masih diperlukan.
+- Playwright menyimulasikan respons POST hilang. Browser memeriksa hasil
+  dengan GET memakai ID yang sama tanpa mengunggah ulang. Saat berhasil,
+  kios menampilkan waktu sejak awal capture hingga respons konfirmasi.
+  Metrik browser `presensi.capture-to-confirmation` mencakup jaringan dan
+  penantian respons setelah transaksi. Pengukuran waktu commit persis
+  memerlukan instrumentasi database tersendiri.
+- Backup terenkripsi dipulihkan ke PostgreSQL 16 sementara tanpa jaringan.
+  Revisi Alembic `b24d9e0f5123` dan jumlah baris sebelum sesi QA sesuai
+  (4 siswa, 24 baris template termasuk riwayat, 6 sesi, 1 presensi, 3 event).
+  Salinan uji dihapus. Penjadwalan backup masih nonaktif.
+
 ## Batas penerimaan
 
 **MANUAL HARDWARE TEST REQUIRED** untuk membuktikan target median ≤3 detik
