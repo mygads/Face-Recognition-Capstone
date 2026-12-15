@@ -285,3 +285,25 @@ def test_bounded_admission_timeout_releases_ticket(tmp_path: Path) -> None:
         pool._release(worker)
     worker = pool._claim()
     pool._release(worker)
+
+
+@pytest.mark.parametrize("case", ["unknown", "ambiguous", "second"])
+def test_browser_gallery_identity_boundaries(tmp_path: Path, case: str) -> None:
+    pool = _pool(tmp_path)
+    metadata, frames = _input()
+    first, second = metadata["templates"]
+    if case == "unknown":
+        first["values"] = [0.0, 0.0, 1.0] + [0.0] * 125
+    elif case == "ambiguous":
+        second["values"] = [0.99, 0.14106736] + [0.0] * 126
+    else:
+        first["values"], second["values"] = second["values"], first["values"]
+    result = pool.infer(pack_internal(metadata, frames))
+    if case == "second":
+        assert result["accepted"] is True
+        assert result["student_id"] == str(SECOND)
+    else:
+        assert result["accepted"] is False
+        assert result["reason"] == "face_not_verified"
+        for field in ("student_id", "confidence", "margin", "liveness_score"):
+            assert result[field] is None
