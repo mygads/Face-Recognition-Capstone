@@ -87,6 +87,23 @@ class BrowserStageMetrics:
             "consensus": 0,
             "other": 0,
         }
+        self._frame_counts = dict.fromkeys(
+            (
+                "matched",
+                "frame_blurry",
+                "no_face",
+                "multiple_faces",
+                "face_too_small",
+                "lighting_out_of_range",
+                "awaiting_consensus",
+                "top1_below_threshold",
+                "top1_top2_margin_too_small",
+                "liveness",
+                "other",
+            ),
+            0,
+        )
+        self._lost_consensus = 0
         self._quality_counts = dict.fromkeys(
             (
                 "no_face",
@@ -124,6 +141,17 @@ class BrowserStageMetrics:
                 self._error_counts[category] += 1
             for stage, duration in timings.items():
                 self._samples[stage].append(max(0.0, duration * 1000))
+
+    def record_frames(self, reasons: list[str], accepted: bool) -> None:
+        """Aggregate intermediate decisions without retaining probes or identities."""
+        with self._lock:
+            for reason in reasons:
+                if reason == "spoof" or reason.startswith("liveness_"):
+                    reason = "liveness"
+                key = reason if reason in self._frame_counts else "other"
+                self._frame_counts[key] += 1
+            if not accepted and "matched" in reasons:
+                self._lost_consensus += 1
 
     def record_rejection(self, reason: str | None) -> None:
         # Keep only bounded stage-level counts. Never expose identities, scores,
@@ -170,12 +198,16 @@ class BrowserStageMetrics:
             error_counts = dict(self._error_counts)
             rejection_counts = dict(self._rejection_counts)
             quality_counts = dict(self._quality_counts)
+            frame_counts = dict(self._frame_counts)
+            lost_consensus = self._lost_consensus
             samples = {key: sorted(values) for key, values in self._samples.items()}
         return {
             "counts": counts,
             "error_counts": error_counts,
             "rejection_counts": rejection_counts,
             "quality_counts": quality_counts,
+            "frame_counts": frame_counts,
+            "lost_consensus_bursts": lost_consensus,
             "window": 256,
             "stages": {
                 key: {
@@ -364,6 +396,7 @@ class BrowserPool:
             track_id = f"{data.station_id}:{data.session_id}:{data.attempt_id}"
             captured = datetime.now(UTC)
             decision = None
+            frame_reasons: list[str] = []
             # The pipeline reports milliseconds per frame. Accumulate only
             # stages actually run, in seconds per completed burst.
             stage_totals: dict[str, float] = {}
@@ -389,6 +422,11 @@ class BrowserPool:
                     ),
                     timing_observer=observe,
                 )
+                frame_reasons.append(
+                    "matched"
+                    if decision.state == "accepted"
+                    else decision.decision.reason_code or "other"
+                )
             if time.monotonic() - started >= self.settings.inference_timeout_seconds:
                 raise HTTPException(504, "inference_timeout")
             timings["inference"] = time.monotonic() - phase
@@ -404,6 +442,7 @@ class BrowserPool:
                 and self.settings.liveness_enabled
             )
             outcome = "processed"
+            self.metrics.record_frames(frame_reasons, accepted)
             if not accepted:
                 self.metrics.record_rejection(result.reason_code)
             return {

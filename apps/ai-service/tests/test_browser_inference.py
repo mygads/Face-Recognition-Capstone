@@ -307,3 +307,23 @@ def test_browser_gallery_identity_boundaries(tmp_path: Path, case: str) -> None:
         assert result["reason"] == "face_not_verified"
         for field in ("student_id", "confidence", "margin", "liveness_score"):
             assert result[field] is None
+
+
+def test_trailing_blur_is_diagnosed_without_reusing_stale_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = _pool(tmp_path)
+    pipeline = pool._available.queue[0].pipeline
+    good = FaceQuality(score=0.95, acceptable=True)
+    blurry = FaceQuality(score=0.1, acceptable=False, reason_codes=("frame_blurry",))
+    sequence = iter([good, good, good, good, blurry])
+    monkeypatch.setattr(pipeline.quality_assessor, "assess", lambda *_: next(sequence))
+    metadata, frames = _input()
+    result = pool.infer(pack_internal(metadata, frames))
+    assert not result["accepted"] and result["student_id"] is None
+    assert result["reason"] == "frame_blurry"
+    stats = pool.status_snapshot()
+    assert stats["frame_counts"]["matched"] == 2
+    assert stats["frame_counts"]["frame_blurry"] == 1
+    assert stats["lost_consensus_bursts"] == 1
+    assert str(FIRST) not in str(stats)
