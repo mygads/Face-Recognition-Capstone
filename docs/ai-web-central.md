@@ -22,7 +22,7 @@ grant capture khusus lab, bukan akses staf. Tanpa sesi aktif, kamera menunggu.
 Refresh tab memulihkan grant yang belum kedaluwarsa. Ganti layar jika perlu
 mengubah lab; rotasi PIN membatalkan grant lama.
 
-Jika verifikasi gagal, peserta yang sama dapat menekan **Coba lagi**.
+Jika verifikasi wajah gagal, tetap tatap kamera untuk pemindaian ulang otomatis.
 Setelah presensi berhasil atau sudah tercatat, kosongkan area kamera untuk
 peserta berikutnya. Catatan pertama tidak ditimpa. Jika hasil belum
 terkonfirmasi, periksa catatan sesi sebelum mencoba ulang. Presensi manual
@@ -30,10 +30,10 @@ tetap tersedia.
 
 ### Preview identitas
 
-Operator dengan izin enrollment dapat memilih **Mulai preview identitas**
+Operator dengan izin pendaftaran wajah dapat mencentang **Peserta setuju dan saya mengawasi**
 setelah memastikan peserta menyetujui pemeriksaan dan diawasi. Tidak
 memerlukan sesi presensi aktif; hasil tidak mencatat kehadiran.
-Gunakan **Hentikan preview identitas** untuk mengakhiri pemeriksaan. Preview
+Hapus centang untuk mengakhiri pemeriksaan. Preview
 anonim hanya memberikan panduan lokal, tanpa lookup identitas.
 
 ## Instalasi lokal
@@ -120,8 +120,17 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 - Galeri sesi dibatasi 3.000 template dan minimal dua identitas terdaftar.
   AI Service memproses frame dalam RAM; template tidak diberikan ke browser.
 - Worker pool terbatas, maksimum enam penunggu pada konfigurasi pilot,
-  batas tunggu 250 ms. Retry otomatis hanya untuk busy eksplisit, maksimal
-  dua kali. Hasil ambigu diambil ulang melalui receipt, bukan upload ulang.
+  batas tunggu 250 ms. Saat server menyatakan sibuk, klien mencoba ulang
+  maksimal dua kali. Jika status penyimpanan belum pasti, klien memeriksa
+  tanda terima dengan ID yang sama tanpa mengunggah ulang gambar.
+- Setelah penolakan kualitas atau wajah belum terverifikasi, kiosk menunggu
+  satu wajah stabil dan memulai pemindaian baru dengan ID baru. Jeda naik
+  dari 0,85 hingga 6 detik untuk wajah yang terus terlihat. Setelah berhasil,
+  kosongkan area kamera sebelum peserta berikutnya. Warna hijau hanya muncul
+  setelah konfirmasi Core. Durasi di layar dihitung dari deteksi satu wajah
+  pada percobaan tersebut sampai respons diterima, termasuk waktu jaringan.
+- Preview petugas mengulang pemeriksaan setelah persetujuan selama kamera
+  aktif. Preview publik tidak menampilkan identitas atau mencatat presensi.
 - Core memeriksa kembali otorisasi dan roster sebelum commit idempoten.
   Receipt memenuhi kebijakan retensi yang berlaku.
 

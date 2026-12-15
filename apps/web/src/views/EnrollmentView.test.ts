@@ -1027,8 +1027,9 @@ describe('enrollment camera source', () => {
         videoWidth: { configurable: true, value: 640 },
         videoHeight: { configurable: true, value: 480 },
       })
-      await new Promise((resolve) => setTimeout(resolve, 80))
-      await flushPromises()
+      await vi.waitFor(() => {
+        expect(wrapper.find('.enrollment-view__face-overlay').exists()).toBe(true)
+      })
 
       expect(getUserMedia).toHaveBeenCalledOnce()
       expect(getUserMedia).toHaveBeenCalledWith(

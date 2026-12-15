@@ -1466,7 +1466,8 @@ async function toggleFullscreen(): Promise<void> {
     if (document.fullscreenElement) {
       await document.exitFullscreen()
     } else if (displayRoot.value?.requestFullscreen) {
-      await displayRoot.value.requestFullscreen({ navigationUI: 'hide' })
+      if (props.browserMode) await displayRoot.value.requestFullscreen()
+      else await displayRoot.value.requestFullscreen({ navigationUI: 'hide' })
     } else {
       throw new Error('Fullscreen tidak didukung browser ini.')
     }
@@ -1724,7 +1725,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="displayRoot" class="display-view kiosk" aria-label="Layar presensi publik">
+  <section
+    ref="displayRoot"
+    class="display-view kiosk"
+    :class="{ 'web-board': browserMode && display && !isRestoringDisplay }"
+    aria-label="Layar presensi publik"
+  >
     <header class="kiosk__top">
       <div class="kiosk__brand">
         <img
@@ -1748,13 +1754,24 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="kiosk__header-button"
+            aria-label="Layar penuh"
+            title="Layar penuh"
             data-testid="web-kiosk-fullscreen-open"
             @click="toggleFullscreen"
           >
-            Layar penuh
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5" /></svg
+            ><span>Layar penuh</span>
           </button>
-          <button type="button" class="kiosk__header-button" @click="resetSession">
-            Ganti layar
+          <button
+            type="button"
+            class="kiosk__header-button"
+            aria-label="Ganti layar"
+            title="Ganti layar"
+            @click="resetSession"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M5 19L19 5" /></svg
+            ><span>Ganti layar</span>
           </button>
         </div>
         <div class="kiosk__clock">
@@ -1770,7 +1787,9 @@ onBeforeUnmount(() => {
           data-testid="web-kiosk-fullscreen-close"
           @click="toggleFullscreen"
         >
-          <span aria-hidden="true">?</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9h5V4m11 5h-5V4M4 15h5v5m11-5h-5v5" />
+          </svg>
         </button>
       </div>
     </header>
@@ -1991,6 +2010,14 @@ onBeforeUnmount(() => {
       aria-label="Layar presensi kiosk"
       data-testid="display-board"
     >
+      <p
+        v-if="browserMode && fullscreenError"
+        class="web-fullscreen-error"
+        role="alert"
+        @click="fullscreenError = null"
+      >
+        Layar penuh tidak tersedia. Buka langsung di Chrome dan coba lagi.
+      </p>
       <BrowserKiosk
         v-if="browserMode"
         kiosk-mode
@@ -3071,5 +3098,100 @@ onBeforeUnmount(() => {
   .kiosk__browser-actions > * {
     flex: 1 1 auto;
   }
+}
+
+.kiosk__header-button svg {
+  width: 22px;
+  height: 22px;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  fill: none;
+  vertical-align: middle;
+}
+.kiosk__header-button span {
+  margin-left: 6px;
+}
+.web-fullscreen-error {
+  position: absolute;
+  top: 60px;
+  z-index: 9;
+  inset-inline: 12px;
+  background: #793019;
+  color: white;
+  padding: 8px;
+  border-radius: 8px;
+}
+.display-view.kiosk.web-board {
+  height: 100dvh;
+  min-height: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.display-view.kiosk.web-board .kiosk__board--web {
+  height: 100%;
+  min-height: 0;
+}
+@media (max-width: 760px), (max-height: 520px) {
+  .display-view.kiosk.web-board .kiosk__top {
+    min-height: 0;
+    padding: 5px 9px;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .web-board .kiosk__top-right,
+  .web-board .kiosk__top-actions {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .web-board .kiosk__header-button {
+    flex: none;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    width: 40px;
+    border-radius: 12px;
+  }
+  .web-board .kiosk__camera-controls {
+    min-width: 0;
+  }
+  .web-board .kiosk__camera-controls :deep(label) {
+    font-size: 0;
+    gap: 0;
+  }
+  .web-board .kiosk__camera-controls :deep(select) {
+    font-size: 13px;
+    max-width: 32vw;
+    min-width: 0;
+    height: 40px;
+  }
+  .web-board .kiosk__clock,
+  .web-board .kiosk__brand-text small,
+  .web-board .kiosk__header-button span {
+    display: none;
+  }
+  .web-board .kiosk__brand {
+    gap: 6px;
+    min-width: 0;
+  }
+  .web-board .kiosk__brand-text strong {
+    font-size: 12px;
+  }
+  .web-board .kiosk__logo {
+    width: 34px;
+    height: 34px;
+  }
+  .display-view.kiosk.web-board .kiosk__board--web {
+    padding: 6px 8px max(6px, env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 370px) {
+  .web-board .kiosk__brand-text {
+    display: none;
+  }
+}
+:global(body:has(.web-board)),
+:global(#app:has(.web-board)) {
+  min-height: 100dvh;
 }
 </style>

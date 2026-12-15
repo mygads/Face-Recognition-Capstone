@@ -954,7 +954,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
       body: `self.addEventListener('message', ({data}) => {
       if(data.type === 'initialize') self.postMessage({type:'ready',delegate:'CPU'});
       if(data.type === 'frame') {
-        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true,landmarks:Array.from({length:478},(_,i)=>[.4+(i%13)/100,.4+(i%17)/100])}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
       }
     });`,
@@ -964,20 +964,10 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.getByTestId('display-pin-input').fill('1234')
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
-  await expect(
-    page.getByText('Gambar buram. Bersihkan lensa dan tahan posisi saat memindai.', {
-      exact: true,
-    }),
-  ).toBeVisible()
-  await expect(
-    page.getByText('Peserta berikutnya: kosongkan area kamera terlebih dahulu.'),
-  ).toHaveCount(0)
-  const retry = page.getByRole('button', { name: 'Coba lagi', exact: true })
-  await expect(retry).toBeEnabled()
-  await expect(page.getByText(/Hasil diterima dalam/)).toBeVisible()
+  await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Coba lagi', exact: true })).toHaveCount(0)
   await expect(page.locator('.live-hint')).toBeVisible()
   expect(attempts).toBe(1)
-  await retry.click()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByRole('heading', { name: 'Presensi berhasil' })).toBeVisible()
   expect(attempts).toBe(2)
@@ -989,6 +979,28 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     () => performance.getEntriesByName('presensi.face-to-confirmation')[0]?.duration,
   )
   expect(endToEnd! - duration!).toBeGreaterThanOrEqual(240)
+  await expect(page.locator('.live-hint.confirmed')).toContainText('Sudah absen')
+  await expect
+    .poll(() =>
+      page
+        .locator('.face-overlay__mesh')
+        .evaluate((el) => (el as HTMLCanvasElement).getContext('2d')?.fillStyle),
+    )
+    .toBe('#42ff87')
+  for (const [width, height] of [
+    [390, 844],
+    [360, 640],
+    [800, 390],
+  ] as const) {
+    await page.setViewportSize({ width, height })
+    await expect
+      .poll(() => page.evaluate(() => document.documentElement.scrollHeight - innerHeight))
+      .toBeLessThanOrEqual(1)
+    const panel = await page.locator('.capture-result').boundingBox()
+    expect(panel!.y + panel!.height).toBeLessThanOrEqual(height + 1)
+    await expect(page.locator('.capture-video')).toBeInViewport()
+  }
+  await page.setViewportSize({ width: 390, height: 844 })
   expect(checks).toBe(1)
   await expect(page.getByText(/Dikonfirmasi dalam/)).toBeVisible()
   expect(leases).toBe(1)

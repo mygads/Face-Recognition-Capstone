@@ -64,7 +64,7 @@ const previewMessage = ref('')
 let previewController: AbortController | null = null
 let previewEpoch = 0
 let previewArmed = true
-let previewStable = 0
+
 let previewAbsent = 0
 const video = ref<HTMLVideoElement | null>(null)
 const station = ref<HTMLElement | null>(null)
@@ -95,6 +95,22 @@ function updateProgress(done: number, total: number) {
 const confirmationSeconds = ref('')
 let faceSeenAt: number | undefined
 let retryPending = false
+const retryAt = ref(0)
+let retryCount = 0
+let previewRetryAt = 0
+let previewRetries = 0
+const previewGuidance = captureGuidance()
+const autoRetryReasons = new Set([
+  'frame_blurry',
+  'face_not_verified',
+  'no_face',
+  'face_too_small',
+  'lighting_out_of_range',
+  'multiple_faces',
+])
+function retryDelay(count: number) {
+  return Math.min(6000, 850 * 2 ** Math.min(count, 3))
+}
 const scanDuration = ref('')
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
@@ -134,6 +150,7 @@ let renewTimer: ReturnType<typeof setInterval> | undefined
 let receiptTimer: ReturnType<typeof setTimeout> | undefined
 let mounted = true
 
+const continuousFace = ref(false)
 const receiptSuccess = computed(
   () => receipt.value?.outcome === 'recorded' || receipt.value?.outcome === 'already_recorded',
 )
@@ -183,8 +200,10 @@ function clearIdentityPreview(rearm = true) {
   previewController = null
   previewReceipt.value = null
   previewMessage.value = ''
-  previewStable = 0
   previewAbsent = 0
+  previewGuidance.reset()
+  previewRetryAt = 0
+  previewRetries = 0
   previewArmed = rearm
 }
 
@@ -230,12 +249,16 @@ async function scanIdentityPreview() {
     const result = await verifyPreviewIdentity(bytes, signal)
     if (!eligible() || signal.aborted) return
     previewReceipt.value = result
+    if (result.outcome === 'retry' || result.outcome === 'busy') {
+      previewRetryAt = performance.now() + retryDelay(previewRetries++)
+      previewGuidance.reset()
+    }
     previewMessage.value =
       result.outcome === 'verified'
         ? ''
         : result.outcome === 'busy'
-          ? 'AI sedang sibuk. Coba lagi.'
-          : 'Identitas belum terverifikasi.'
+          ? 'Menunggu giliran. Kamera tetap aktif.'
+          : 'Tatap lensa. Pemeriksaan diulang otomatis.'
   } catch (err) {
     if (epoch === previewEpoch && !signal.aborted)
       previewMessage.value =
@@ -248,6 +271,7 @@ async function scanIdentityPreview() {
   }
 }
 function retryIdentityPreview() {
+  previewRetryAt = 0
   previewArmed = true
   void scanIdentityPreview()
 }
@@ -291,6 +315,8 @@ async function stop(text = 'Kamera dihentikan.') {
   scanDuration.value = ''
   positionHint.value = ''
   lastBlur = false
+  retryAt.value = 0
+  retryCount = 0
   absent.value = 0
   notice.value = text
   if (previous) {
@@ -463,6 +489,7 @@ async function scan() {
   const active = generation
   const signal = controller.signal
   const grant = leaseGrant
+  let submitted = false
   let receiptUnresolved = false
   const retryFace =
     needsManualRetry.value && lastBlur && landmarks.state.value === 'ready'
@@ -473,6 +500,7 @@ async function scan() {
   const detectedAt = faceSeenAt
   retryPending = false
   scanDuration.value = ''
+  continuousFace.value = landmarks.state.value === 'ready' && faceCount.value === 1
   scanning.value = true
   retryInterrupted = false
   const requiresLocalGuidance = landmarks.state.value === 'ready'
@@ -513,6 +541,7 @@ async function scan() {
         notice.value = 'Tunggu konfirmasi presensi.'
         let result: CaptureReceipt
         try {
+          submitted = true
           receiptUnresolved = true
           result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
         } catch (err) {
@@ -570,6 +599,17 @@ async function scan() {
       result.outcome === 'recorded' || result.outcome === 'already_recorded'
     needsManualRetry.value =
       result.outcome === 'retry' || result.outcome === 'busy' || result.outcome === 'unavailable'
+    if (
+      props.kioskMode &&
+      result.outcome === 'retry' &&
+      autoRetryReasons.has(result.reason ?? '') &&
+      landmarks.state.value === 'ready'
+    ) {
+      retryAt.value = performance.now() + retryDelay(retryCount++)
+    } else {
+      retryAt.value = 0
+      retryCount = 0
+    }
     if (result.outcome === 'session_closed') {
       await stop('Sesi sudah ditutup.')
       return
@@ -580,13 +620,21 @@ async function scan() {
         : result.outcome === 'unavailable'
           ? 'AI belum siap. Gunakan presensi manual bila diperlukan.'
           : result.outcome === 'retry'
-            ? retryGuidance(result.reason)
+            ? retryAt.value
+              ? retryGuidance(result.reason, true)
+              : retryGuidance(result.reason)
             : 'Hasil presensi terkonfirmasi.'
     receiptTimer = setTimeout(() => {
       if (active === generation) receipt.value = null
     }, 4500)
   } catch (err) {
     if (active === generation) {
+      if (props.kioskMode && !submitted && retryInterrupted && !signal.aborted) {
+        armed.value = true
+        positionHint.value = ''
+        notice.value = 'Posisikan satu wajah di tengah kamera.'
+        return
+      }
       error.value = message(err)
       // Re-arm only if no unresolved submission could have committed attendance.
       unresolvedReceipt.value = receiptUnresolved
@@ -610,6 +658,7 @@ function retryCapture() {
   if (scanning.value || !needsManualRetry.value || unresolvedReceipt.value) return
   if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
   armed.value = true
+  retryAt.value = 0
   if (landmarks.state.value === 'ready') {
     guidance.reset()
     retryPending = true
@@ -633,18 +682,30 @@ function prepareNextParticipant() {
 watch(landmarks.faces, () => {
   if (props.previewOnly && enabled.value) {
     if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
-      if (previewController || previewReceipt.value) clearIdentityPreview(false)
-      previewStable = 0
+      if (previewController || previewReceipt.value) clearIdentityPreview(true)
+      previewGuidance.reset()
       if (faceCount.value === 0) {
         previewAbsent++
         if (previewAbsent >= 2) previewArmed = true
       } else previewAbsent = 0
     } else {
       previewAbsent = 0
-      if (++previewStable >= 2) void scanIdentityPreview()
+      const now = performance.now()
+      if (previewRetryAt && now >= previewRetryAt && !scanning.value) {
+        previewArmed = true
+        previewRetryAt = 0
+        previewGuidance.reset()
+      }
+      if (
+        previewArmed &&
+        previewAgreed.value &&
+        !previewGuidance.update(landmarks.faces.value, now)
+      )
+        void scanIdentityPreview()
     }
     return
   }
+  if (faceCount.value !== 1) continuousFace.value = false
   if (scanning.value && faceCount.value !== 1) retryInterrupted = true
   if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
     return
@@ -654,6 +715,8 @@ watch(landmarks.faces, () => {
     absent.value++
     if (absent.value >= 2 && !unresolvedReceipt.value) {
       retryPending = false
+      retryAt.value = 0
+      retryCount = 0
       if (waitingForNextParticipant.value || needsManualRetry.value) {
         receipt.value = null
         scanDuration.value = ''
@@ -666,6 +729,15 @@ watch(landmarks.faces, () => {
   } else {
     absent.value = 0
     const now = performance.now()
+    if (
+      retryAt.value &&
+      now >= retryAt.value &&
+      faceCount.value === 1 &&
+      needsManualRetry.value &&
+      !unresolvedReceipt.value
+    ) {
+      retryCapture()
+    }
     if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
     positionHint.value = guidance.update(landmarks.faces.value, now)
     if ((autoScan.value || retryPending) && armed.value && !positionHint.value) void scan()
@@ -827,7 +899,15 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section ref="station" class="capture-page" :class="{ 'capture-page--kiosk': kioskMode }">
+  <section
+    ref="station"
+    class="capture-page"
+    :class="{
+      'capture-page--kiosk': kioskMode,
+      'capture-page--preview': previewOnly,
+      'capture-page--public': publicPreview,
+    }"
+  >
     <button
       v-if="!kioskMode && fullscreenActive"
       type="button"
@@ -881,7 +961,7 @@ onBeforeUnmount(() => {
     >
       <label v-if="canPreviewIdentity && identityPreviewReady" class="preview-permission">
         <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-toggle" />
-        Peserta setuju diperiksa dan saya mengawasi
+        Peserta setuju dan saya mengawasi
       </label>
       <label v-if="!diagnosticOnly && !kioskMode"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
@@ -918,10 +998,24 @@ onBeforeUnmount(() => {
         <button
           v-if="!kioskMode && !fullscreenActive"
           type="button"
+          aria-label="Layar penuh"
+          title="Layar penuh"
           data-testid="browser-fullscreen-open"
           @click="fullscreen"
         >
-          Layar penuh
+          <svg
+            v-if="previewOnly"
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            aria-hidden="true"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+          >
+            <path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5" />
+          </svg>
+          <span v-else>Layar penuh</span>
         </button>
         <label v-if="!kioskMode && showCameraPicker" class="capture-camera-picker">
           Kamera
@@ -988,24 +1082,28 @@ onBeforeUnmount(() => {
           :image-width="video?.videoWidth"
           :image-height="video?.videoHeight"
           fit="contain"
+          :confirmed="receiptSuccess && continuousFace && faceCount === 1 && !scanning"
           :box-only="false"
         />
         <div v-if="!enabled" class="camera-placeholder">
           {{ starting ? 'Menyiapkan kamera...' : 'Kamera belum aktif' }}
         </div>
-        <div v-if="kioskMode && enabled && !diagnosticMode" class="live-hint" aria-hidden="true">
-          <template v-if="scanning">
-            {{
-              capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + capturePercent + '%'
-            }}
-          </template>
-          <template v-else-if="receiptSuccess">
-            {{ receipt?.outcome === 'recorded' ? 'Presensi berhasil' : 'Presensi sudah tercatat' }}
-          </template>
-          <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
-          <template v-else-if="needsManualRetry && !armed"
-            >Periksa posisi lalu tekan Coba lagi</template
+        <div
+          v-if="kioskMode && enabled && !diagnosticMode"
+          class="live-hint"
+          :class="{ confirmed: receiptSuccess }"
+          aria-hidden="true"
+        >
+          <template v-if="scanning">{{
+            capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + capturePercent + '%'
+          }}</template>
+          <template v-else-if="receiptSuccess"
+            >✓ Sudah absen · {{ receipt?.student_name }}</template
           >
+          <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
+          <template v-else-if="retryAt">{{
+            faceCount > 1 ? 'Satu orang saja' : 'Tatap lensa · Memindai ulang otomatis'
+          }}</template>
           <template v-else>{{ help }}</template>
         </div>
       </div>
@@ -1029,7 +1127,7 @@ onBeforeUnmount(() => {
           <progress v-else aria-label="Menunggu hasil"></progress>
         </div>
         <template v-if="diagnosticMode && enabled">
-          <h2>
+          <h2 v-if="!previewOnly">
             {{
               kioskMode
                 ? !sessionId
@@ -1052,7 +1150,7 @@ onBeforeUnmount(() => {
           >
             Pengenalan wajah belum siap. Hubungi petugas.
           </p>
-          <p>
+          <p v-if="previewReceipt?.outcome !== 'verified'">
             {{
               landmarks.state.value === 'ready'
                 ? faceCount === 1
@@ -1062,6 +1160,9 @@ onBeforeUnmount(() => {
                     : 'Posisikan wajah di tengah.'
                 : 'Panduan wajah sedang disiapkan atau belum tersedia.'
             }}
+          </p>
+          <p v-if="publicPreview">
+            Preview publik hanya mendeteksi wajah. Identitas tersedia di Preview Kamera petugas.
           </p>
           <div
             v-if="canPreviewIdentity"
@@ -1084,7 +1185,7 @@ onBeforeUnmount(() => {
             <template v-else-if="previewMessage">
               <p>{{ previewMessage }}</p>
               <button
-                v-if="!scanning && faceCount === 1 && previewAgreed"
+                v-if="!scanning && !previewReceipt && faceCount === 1 && previewAgreed"
                 type="button"
                 @click="retryIdentityPreview"
               >
@@ -1171,7 +1272,7 @@ onBeforeUnmount(() => {
             !scanning &&
             needsManualRetry &&
             !unresolvedReceipt &&
-            (!armed || landmarks.state.value !== 'ready')
+            ((!armed && !retryAt) || landmarks.state.value !== 'ready')
           "
           type="button"
           :disabled="landmarks.state.value === 'ready' && faceCount !== 1"
@@ -1319,7 +1420,7 @@ video {
   pointer-events: none;
 }
 @media (min-width: 761px) {
-  .live-hint {
+  .live-hint:not(.confirmed) {
     display: none;
   }
 }
@@ -1543,5 +1644,224 @@ video {
 }
 .capture-identity-preview > * {
   margin: 0;
+}
+
+.live-hint.confirmed {
+  inset: 12px auto auto 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 94%;
+  color: #effff7;
+  background: #04643e;
+  border: 1px solid #74f7aa;
+  border-radius: 24px;
+}
+.capture-page--preview {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 128px);
+  gap: 10px;
+}
+.capture-page--preview .capture-header p {
+  display: none;
+}
+.capture-page--preview .capture-header {
+  align-items: center;
+}
+.capture-page--preview .capture-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  padding: 8px;
+}
+.capture-page--preview .capture-buttons {
+  flex-wrap: nowrap;
+}
+.capture-page--preview .capture-workspace,
+.capture-page--kiosk .capture-workspace {
+  flex: 1;
+  min-height: 0;
+  grid-template-rows: minmax(0, 1fr);
+}
+.capture-page--preview .capture-video,
+.capture-page--kiosk .capture-video {
+  height: 100%;
+  min-height: 0;
+  max-height: none;
+  aspect-ratio: auto;
+}
+.capture-page--preview:fullscreen {
+  height: 100dvh;
+}
+.capture-page--preview .preview-permission input {
+  width: 20px;
+  height: 20px;
+  accent-color: #00775c;
+}
+.capture-page--preview .capture-result {
+  background: white;
+}
+.capture-page--preview .capture-result h2 {
+  font-size: 1.1rem;
+}
+.capture-page--preview .capture-identity-preview {
+  padding: 6px 0;
+}
+@media (max-width: 760px), (max-height: 520px) {
+  .capture-page--preview {
+    height: calc(100dvh - 80px);
+    gap: 6px;
+    padding: 4px;
+  }
+  .capture-page--preview:fullscreen {
+    height: 100dvh;
+    padding-top: 52px;
+  }
+  .capture-page--preview .capture-header h1 {
+    font-size: 1rem;
+  }
+  .capture-page--preview .capture-header {
+    gap: 4px;
+    font-size: 12px;
+  }
+  .capture-page--preview .capture-buttons {
+    width: auto;
+    font-size: 12px;
+  }
+  .capture-page--preview .capture-controls {
+    gap: 4px;
+    font-size: 13px;
+    padding: 5px;
+  }
+  .capture-page--preview .capture-buttons button {
+    flex: none;
+    padding: 8px 10px;
+  }
+  .capture-page--preview .capture-buttons label {
+    flex: 1;
+  }
+  .capture-page--preview .capture-buttons select {
+    max-width: 42vw;
+    padding: 6px;
+  }
+  .capture-page--preview .capture-workspace,
+  .capture-page--kiosk .capture-workspace {
+    gap: 6px;
+    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .capture-page--preview .capture-result,
+  .capture-page--kiosk .capture-result {
+    padding: 9px 12px;
+    gap: 3px;
+    font-size: 13px;
+    line-height: 1.35;
+  }
+  .capture-page--preview .capture-result h2,
+  .capture-page--kiosk .capture-result h2 {
+    font-size: 15px;
+    line-height: 1.3;
+  }
+  .capture-page--kiosk .capture-session {
+    gap: 2px;
+    margin: 0;
+    padding-bottom: 5px;
+  }
+  .capture-page--kiosk .capture-session h2 {
+    font-size: 13px;
+  }
+  .capture-page--kiosk .capture-result > .eyebrow {
+    font-size: 10px;
+    letter-spacing: 0.1em;
+  }
+  .capture-page--kiosk .capture-session .eyebrow {
+    display: none;
+  }
+  .capture-page--kiosk .capture-result.success {
+    display: flex;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: flex-start;
+    column-gap: 10px;
+  }
+  .capture-page--kiosk .capture-result.success h2 {
+    font-size: 14px;
+  }
+  .capture-page--preview .capture-identity-preview {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+  }
+  .capture-page--preview .capture-identity-preview h2 {
+    width: 100%;
+  }
+  .capture-page--preview .capture-identity-preview small {
+    display: none;
+  }
+}
+@media (max-height: 520px) and (orientation: landscape) {
+  .capture-page--preview .capture-workspace,
+  .capture-page--kiosk .capture-workspace {
+    grid-template-columns: minmax(0, 1fr) minmax(210px, 38%);
+    grid-template-rows: minmax(0, 1fr);
+  }
+  .capture-page--preview .capture-header {
+    display: none;
+  }
+  .capture-page--preview .capture-controls {
+    flex-wrap: nowrap;
+  }
+  .capture-page--preview .capture-buttons {
+    width: auto;
+  }
+  .capture-page--preview .capture-buttons select {
+    max-width: 20vw;
+  }
+}
+.capture-page.capture-page--public {
+  height: 100dvh;
+}
+:global(.app-shell__main:has(.capture-page--preview)) {
+  padding: 8px;
+  min-height: 0;
+}
+:global(body:has(.capture-page--preview)),
+:global(#app:has(.capture-page--preview)),
+:global(.app-shell:has(.capture-page--preview)),
+:global(.app-shell__workspace:has(.capture-page--preview)) {
+  min-height: 100dvh;
+}
+
+.capture-page--preview .capture-buttons button[data-testid='browser-fullscreen-open'] {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 12px;
+}
+.capture-page--preview .capture-controls {
+  gap: 6px;
+}
+.capture-page--preview .preview-permission {
+  flex: 1;
+  min-width: 12rem;
+  line-height: 1.25;
+}
+.capture-page--preview .preview-permission input {
+  flex: none;
+}
+.capture-page--preview .capture-buttons:has(select) {
+  flex-wrap: nowrap;
+}
+.capture-page--preview .capture-identity-preview:has(.student-name) {
+  color: #075e49;
+}
+.capture-page--preview .capture-identity-preview .student-name {
+  width: 100%;
+}
+.capture-page--kiosk .capture-result.success {
+  align-content: center;
 }
 </style>

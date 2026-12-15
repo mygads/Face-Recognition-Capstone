@@ -41,7 +41,23 @@ export function captureGuidance() {
   return { update, reset }
 }
 
-export function retryGuidance(reason?: string | null) {
+export function retryGuidance(reason?: string | null, automatic = false) {
+  if (automatic) {
+    switch (reason) {
+      case 'frame_blurry':
+        return 'Gambar buram. Tahan posisi untuk pemindaian ulang otomatis.'
+      case 'face_too_small':
+        return 'Mendekat sedikit. Kamera akan memindai ulang.'
+      case 'multiple_faces':
+        return 'Kamera akan memindai ulang saat satu orang terlihat.'
+      case 'lighting_out_of_range':
+        return 'Cari cahaya merata. Kamera akan memindai ulang.'
+      case 'no_face':
+        return 'Kembali ke tengah kamera untuk dipindai ulang.'
+      default:
+        return 'Tatap lensa untuk dipindai ulang. Jika tetap gagal, minta bantuan petugas.'
+    }
+  }
   switch (reason) {
     case 'face_too_small':
       return 'Wajah terlalu jauh. Mendekatlah lalu coba lagi.'

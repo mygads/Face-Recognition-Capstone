@@ -475,12 +475,14 @@ test('authorized identity preview requests verification only with consent and ne
     });`,
     }),
   )
+  await page.setViewportSize({ width: 360, height: 640 })
   let attempts = 0
   const requests = await prepare(page, false, 'AI_WEB_CENTRAL', '', true)
   await page.route('**/api/v1/browser-capture/identity-preview?supervised=true', async (route) => {
     attempts++
     expect(route.request().method()).toBe('POST')
     expect(route.request().postDataBuffer()?.readUInt32BE(0)).toBe(5)
+    if (attempts === 1) return route.fulfill({ json: { outcome: 'retry' } })
     await route.fulfill({
       json: {
         outcome: 'verified',
@@ -497,7 +499,11 @@ test('authorized identity preview requests verification only with consent and ne
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByText('S-001', { exact: true })).toBeVisible()
   await expect(page.getByText('Kelas Sintetis', { exact: true })).toBeVisible()
-  expect(attempts).toBe(1)
+  expect(attempts).toBe(2)
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.scrollHeight - innerHeight))
+    .toBeLessThanOrEqual(1)
+  await expect(page.locator('.capture-video')).toBeInViewport()
   await page.getByTestId('identity-preview-toggle').uncheck()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toHaveCount(0)
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()

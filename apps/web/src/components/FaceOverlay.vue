@@ -18,6 +18,7 @@ const props = withDefaults(
   defineProps<{
     faces?: OverlayFace[] | null
     label?: string | null
+    confirmed?: boolean
     boxOnly?: boolean
     /** Resolusi natural frame kamera (px). Tanpa ini = fill 1:1 (lama). */
     imageWidth?: number | null
@@ -102,20 +103,20 @@ function drawFaceMesh(): void {
     const isPrimary = index === visualPrimaryIndex.value
     if (isPrimary) {
       context.lineWidth = 0.72
-      context.strokeStyle = 'rgba(245, 252, 255, 0.72)'
+      context.strokeStyle = props.confirmed ? '#42ff87' : 'rgba(245, 252, 255, 0.72)'
       drawConnections(context, points, FACE_MESH_TESSELLATION, width, height)
     }
 
     context.lineWidth = 1.15
-    context.strokeStyle = isPrimary ? '#68f4d5' : '#ffc16c'
+    context.strokeStyle = isPrimary ? (props.confirmed ? '#42ff87' : '#68f4d5') : '#ffc16c'
     drawConnections(context, points, FACE_MESH_FACE_OVAL, width, height)
 
     if (isPrimary) {
       context.lineWidth = 1.15
-      context.strokeStyle = '#68f4d5'
+      context.strokeStyle = props.confirmed ? '#42ff87' : '#68f4d5'
       drawConnections(context, points, FACE_MESH_CONTOURS, width, height)
       context.lineWidth = 1
-      context.strokeStyle = 'rgba(255,255,255,0.9)'
+      context.strokeStyle = props.confirmed ? '#42ff87' : 'rgba(255,255,255,0.9)'
       drawConnections(context, points, FACE_MESH_LIPS, width, height)
       drawConnections(context, points, FACE_MESH_LEFT_EYE, width, height)
       drawConnections(context, points, FACE_MESH_RIGHT_EYE, width, height)
@@ -124,7 +125,7 @@ function drawFaceMesh(): void {
     }
 
     if (isPrimary) {
-      context.fillStyle = 'rgba(255, 255, 255, 0.92)'
+      context.fillStyle = props.confirmed ? '#42ff87' : 'rgba(255, 255, 255, 0.92)'
       for (const point of points) {
         if (!Number.isFinite(point[0]) || !Number.isFinite(point[1])) continue
         context.beginPath()
@@ -195,7 +196,7 @@ function labelX(face: OverlayFace): number {
   return Math.min(0.98, Math.max(0, displayedLeft))
 }
 
-watch(boxes, drawFaceMesh, { flush: 'post' })
+watch([boxes, () => props.confirmed], drawFaceMesh, { flush: 'post' })
 </script>
 
 <template>
