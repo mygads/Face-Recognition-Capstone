@@ -80,6 +80,8 @@ const starting = ref(false)
 // A native permission dialog can briefly hide the document on mobile.
 let awaitingCameraPermission = false
 const scanning = ref(false)
+const scanStage = ref('')
+const confirmationSeconds = ref('')
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
 const cameraId = ref('')
@@ -439,6 +441,7 @@ async function scan() {
   const signal = controller.signal
   const grant = leaseGrant
   let receiptUnresolved = false
+  const scanStarted = performance.now()
   scanning.value = true
   retryInterrupted = false
   const requiresLocalGuidance = landmarks.state.value === 'ready'
@@ -460,13 +463,20 @@ async function scan() {
       async () => {
         const attempt = crypto.randomUUID()
         if (!video.value) throw new Error('Kamera tidak tersedia.')
+        scanStage.value = 'Mengambil gambar'
+        notice.value = 'Tatap kamera dan tahan posisi sebentar.'
         const bytes = await captureFrameBurst(
           video.value,
           current.frames_per_attempt ?? 5,
           signal,
           eligible,
+          (done, total) => {
+            if (active === generation) scanStage.value = `Mengambil gambar ${done} dari ${total}`
+          },
         )
         ensureCaptureEligible(signal, eligible)
+        scanStage.value = 'Memverifikasi wajah'
+        notice.value = 'Tunggu konfirmasi presensi.'
         let result: CaptureReceipt
         try {
           receiptUnresolved = true
@@ -474,10 +484,14 @@ async function scan() {
         } catch (err) {
           signal.throwIfAborted()
           if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
+          scanStage.value = 'Memeriksa catatan presensi'
+          notice.value = 'Koneksi terganggu. Jangan pindai ulang dulu.'
           result = await resolveReceipt(current.id, attempt, signal, grant)
         }
-        if (result.outcome === 'checking')
+        if (result.outcome === 'checking') {
+          scanStage.value = 'Memeriksa catatan presensi'
           result = await resolveReceipt(current.id, attempt, signal, grant)
+        }
         receiptUnresolved = false
         return result
       },
@@ -491,11 +505,24 @@ async function scan() {
         landmarks.state.value === 'ready' &&
         faceCount.value === 1,
       () => {
+        scanStage.value = 'Menunggu giliran'
         notice.value = 'Server sibuk. Menunggu sebentar untuk mencoba ulang.'
       },
     )
     if (active !== generation) return
     receipt.value = result
+    if (result.outcome === 'recorded') {
+      confirmationSeconds.value = ((performance.now() - scanStarted) / 1000)
+        .toFixed(1)
+        .replace('.', ',')
+      try {
+        const metric = 'presensi.capture-to-confirmation'
+        performance.clearMeasures(metric)
+        performance.measure(metric, { start: scanStarted })
+      } catch {
+        // Older browsers may not support User Timing Level 3. Keep the receipt.
+      }
+    }
     waitingForNextParticipant.value =
       result.outcome === 'recorded' || result.outcome === 'already_recorded'
     needsManualRetry.value =
@@ -1004,10 +1031,17 @@ onBeforeUnmount(() => {
           <p>{{ receipt.student_number }}</p>
           <strong>{{ receipt.status === 'late' ? 'Terlambat' : 'Tepat waktu' }}</strong>
           <p>{{ receiptTime }} WIB</p>
+          <small v-if="receipt.outcome === 'recorded'"
+            >Dikonfirmasi dalam {{ confirmationSeconds }} detik</small
+          >
         </template>
         <template v-else>
-          <h2>{{ scanning ? 'Memverifikasi' : receipt ? notice : help }}</h2>
-          <p v-if="starting || scanning || (!receipt && enabled && help !== notice)">
+          <h2>{{ scanning ? scanStage : receipt || unresolvedReceipt ? notice : help }}</h2>
+          <p
+            v-if="
+              starting || scanning || (!receipt && !unresolvedReceipt && enabled && help !== notice)
+            "
+          >
             {{ notice }}
           </p>
           <p v-else-if="!enabled && !starting && !error">

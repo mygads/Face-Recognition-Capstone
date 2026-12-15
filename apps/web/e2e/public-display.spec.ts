@@ -787,6 +787,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     status: 'active',
     opened_at: new Date().toISOString(),
     present_count: 0,
+    waiting_count: 10,
     late_count: 0,
     total_roster: 10,
     students: [],
@@ -872,6 +873,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     }),
   )
   let leases = 0
+  let lostRequest = ''
+  let checks = 0
   let attempts = 0
   await page.route('**/api/v1/browser-capture/kiosk/leases', async (route) => {
     expect(route.request().headers()['authorization']).toBe(
@@ -901,13 +904,27 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.route(
     '**/api/v1/browser-capture/kiosk/leases/lease-test/attempts/*',
     async (route) => {
-      attempts++
-      expect(route.request().method()).toBe('POST')
-      const body = route.request().postDataBuffer()
-      expect(body && body.readUInt32BE(0)).toBe(3)
-      if (attempts === 1) {
-        await route.fulfill({ json: { attempt_id: 'synthetic-retry', outcome: 'retry' } })
-        return
+      if (route.request().method() === 'GET') {
+        expect(route.request().url()).toBe(lostRequest)
+        checks++
+        await expect(
+          page.getByRole('heading', { name: 'Memeriksa catatan presensi' }),
+        ).toBeVisible()
+      } else {
+        attempts++
+        expect(route.request().method()).toBe('POST')
+        const body = route.request().postDataBuffer()
+        expect(body && body.readUInt32BE(0)).toBe(3)
+        if (attempts === 1) {
+          await route.fulfill({ json: { attempt_id: 'synthetic-retry', outcome: 'retry' } })
+          return
+        }
+        await expect(page.getByRole('heading', { name: 'Memverifikasi wajah' })).toBeVisible()
+        if (attempts === 2) {
+          lostRequest = route.request().url()
+          await route.abort('failed')
+          return
+        }
       }
       await route.fulfill({
         json: {
@@ -922,7 +939,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     },
   )
   // Synthetic visual signal and server response; never use student photos.
-  await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
+  await page.route(/\/faceLandmarker\.worker(?:-[\w-]+\.js|\.ts\?.*)$/, (route) =>
     route.fulfill({
       contentType: 'application/javascript',
       body: `self.addEventListener('message', ({data}) => {
@@ -951,6 +968,12 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByRole('heading', { name: 'Presensi berhasil' })).toBeVisible()
   expect(attempts).toBe(2)
+  const duration = await page.evaluate(
+    () => performance.getEntriesByName('presensi.capture-to-confirmation')[0]?.duration,
+  )
+  expect(duration).toBeGreaterThan(0)
+  expect(checks).toBe(1)
+  await expect(page.getByText(/Dikonfirmasi dalam/)).toBeVisible()
   expect(leases).toBe(1)
   await expect(page.getByRole('link', { name: 'Masuk sebagai petugas' })).toHaveCount(0)
   await page.reload()

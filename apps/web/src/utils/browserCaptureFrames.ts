@@ -72,6 +72,7 @@ export async function captureFrameBurst(
   count: number,
   signal: AbortSignal,
   eligible: () => boolean = () => true,
+  onFrame?: (completed: number, total: number) => void,
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
@@ -86,8 +87,10 @@ export async function captureFrameBurst(
       previous = await waitForFreshFrame(video, previous, signal)
       ensureCaptureEligible(signal, eligible)
       const scale = Math.min(1, 960 / Math.max(video.videoWidth, video.videoHeight))
-      canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
-      canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
+      const width = Math.max(1, Math.round(video.videoWidth * scale))
+      const height = Math.max(1, Math.round(video.videoHeight * scale))
+      if (canvas.width !== width) canvas.width = width
+      if (canvas.height !== height) canvas.height = height
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/jpeg', 0.8),
@@ -96,6 +99,8 @@ export async function captureFrameBurst(
       if (!blob || blob.size > MAX_JPEG_BYTES)
         throw new Error('Ukuran gambar kamera terlalu besar.')
       frames.push(await blob.arrayBuffer())
+      signal.throwIfAborted()
+      onFrame?.(frames.length, count)
     }
     ensureCaptureEligible(signal, eligible)
     return packCaptureFrames(frames)
