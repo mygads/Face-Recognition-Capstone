@@ -23,6 +23,28 @@ export function preferDomFaceMesh(
   return appleMobile || safari
 }
 
+// Fetch only static resources while the operator selects a lab. Camera access
+// and inference still start only in the mounted capture component.
+export async function warmWebCameraAssets() {
+  if (
+    document.hidden ||
+    (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData
+  )
+    return
+  const dom = preferDomFaceMesh(navigator.userAgent, navigator.platform, navigator.maxTouchPoints)
+  const warm = async (url: string) => {
+    const response = await fetch(url, { cache: 'force-cache' })
+    if (response.ok) await response.arrayBuffer()
+  }
+  const binary = dom
+    ? import('@mediapipe/tasks-vision/vision_wasm_internal.wasm?url')
+    : import('@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url')
+  await Promise.allSettled([
+    warm('/models/face_landmarker.task'),
+    binary.then((asset) => warm(asset.default)),
+  ])
+}
+
 type WorkerResponse =
   | { type: 'ready'; delegate: 'GPU' | 'CPU' }
   | {

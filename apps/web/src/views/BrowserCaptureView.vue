@@ -172,7 +172,9 @@ const help = computed(() =>
       : !enabled.value
         ? notice.value
         : landmarks.state.value !== 'ready'
-          ? 'Panduan wajah belum tersedia. Pindai secara manual.'
+          ? landmarks.state.value === 'unavailable'
+            ? 'Panduan wajah belum tersedia. Pindai secara manual.'
+            : 'Menyiapkan deteksi wajah…'
           : faceCount.value > 1
             ? 'Pastikan hanya satu peserta berada di depan kamera.'
             : waitingForNextParticipant.value
@@ -1231,12 +1233,26 @@ onBeforeUnmount(() => {
         </template>
         <template v-else>
           <h2>{{ scanning ? scanStage : receipt || unresolvedReceipt ? notice : help }}</h2>
+          <progress
+            v-if="enabled && !scanning && landmarks.state.value === 'loading'"
+            class="model-loading"
+            aria-label="Menyiapkan deteksi wajah"
+          ></progress>
+          <button
+            v-if="enabled && !scanning && landmarks.state.value === 'unavailable'"
+            type="button"
+            @click="landmarks.retry()"
+          >
+            Muat ulang panduan wajah
+          </button>
           <small v-if="!scanning && receipt && scanDuration"
             >Hasil diterima dalam {{ scanDuration }} detik sejak wajah terdeteksi</small
           >
           <p
             v-if="
-              starting || scanning || (!receipt && !unresolvedReceipt && enabled && help !== notice)
+              starting ||
+              scanning ||
+              (!kioskMode && !receipt && !unresolvedReceipt && enabled && help !== notice)
             "
           >
             {{ notice }}
@@ -1863,5 +1879,10 @@ video {
 }
 .capture-page--kiosk .capture-result.success {
   align-content: center;
+}
+.model-loading {
+  width: 100%;
+  height: 6px;
+  accent-color: #5adfb7;
 }
 </style>

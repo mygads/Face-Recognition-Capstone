@@ -10,7 +10,7 @@ import {
 } from 'vue'
 import { RouterLink } from 'vue-router'
 import CameraFrame from '../components/CameraFrame.vue'
-import { useFaceLandmarks } from '../composables/useFaceLandmarks'
+import { useFaceLandmarks, warmWebCameraAssets } from '../composables/useFaceLandmarks'
 import { UiBadge, UiButton, UiInput } from '../components/ui'
 import { shortDisplayName } from '../utils/displayName'
 import {
@@ -1702,6 +1702,7 @@ watch(deviceId, () => {
 })
 
 onMounted(() => {
+  if (props.browserMode && !restoredSession) void warmWebCameraAssets().catch(() => {})
   void initializeDisplay()
   document.addEventListener('fullscreenchange', syncFullscreenState)
   document.addEventListener('visibilitychange', hideLocalCamera)

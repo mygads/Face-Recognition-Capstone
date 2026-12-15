@@ -952,7 +952,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     route.fulfill({
       contentType: 'application/javascript',
       body: `self.addEventListener('message', ({data}) => {
-      if(data.type === 'initialize') self.postMessage({type:'ready',delegate:'CPU'});
+      if(data.type === 'initialize') setTimeout(()=>self.postMessage({type:'ready',delegate:'CPU'}),850);
       if(data.type === 'frame') {
         self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true,landmarks:Array.from({length:478},(_,i)=>[.4+(i%13)/100,.4+(i%17)/100])}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
@@ -964,6 +964,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.getByTestId('display-pin-input').fill('1234')
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  await expect(page.getByRole('progressbar', { name: 'Menyiapkan deteksi wajah' })).toBeVisible()
+  await expect(page.getByText(/Pindai secara manual/)).toHaveCount(0)
   await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Coba lagi', exact: true })).toHaveCount(0)
   await expect(page.locator('.live-hint')).toBeVisible()
