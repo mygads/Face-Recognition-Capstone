@@ -926,6 +926,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
           return
         }
         await expect(page.getByRole('heading', { name: 'Memverifikasi wajah' })).toBeVisible()
+        await expect(page.getByRole('progressbar', { name: 'Menunggu hasil' })).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Pindai peserta' })).toHaveCount(0)
         if (attempts === 2) {
           lostRequest = route.request().url()
           await route.abort('failed')

@@ -1096,6 +1096,7 @@ test.describe('enrollment from a phone-sized browser', () => {
     baseURL,
   }) => {
     if (!baseURL) throw new Error('Missing local test app URL')
+    await page.setViewportSize({ width: 390, height: 844 })
     const origin = 'https://presensi-phone.test'
     // Serve exact app resources through Playwright under a secure,
     // non-loopback URL. This deliberately does not certify deployment TLS.
@@ -1126,7 +1127,7 @@ test.describe('enrollment from a phone-sized browser', () => {
           }
           const canvas = document.createElement('canvas')
           canvas.width = 320
-          canvas.height = 240
+          canvas.height = 480
           const context = canvas.getContext('2d')!
           const stream = canvas.captureStream(8)
           let tick = 0
@@ -1194,6 +1195,11 @@ test.describe('enrollment from a phone-sized browser', () => {
     const video = page.getByTestId('enrollment-camera')
     await expect(video).toBeVisible()
     await expect(video).toHaveJSProperty('videoWidth', 320)
+    await expect(video).toHaveCSS('object-fit', 'contain')
+    const bounds = await video.boundingBox()
+    expect(bounds!.height / bounds!.width).toBeCloseTo(1.5, 1)
+    const guidance = await page.getByTestId('enrollment-device-guidance').boundingBox()
+    expect(guidance!.y).toBeGreaterThanOrEqual(bounds!.y + bounds!.height - 1)
     await page.getByTestId('enrollment-identity-confirmation').check()
     await page.getByTestId('start-enrollment-capture').click()
     await expect(page.getByTestId('enrollment-review')).toBeVisible({ timeout: 12_000 })

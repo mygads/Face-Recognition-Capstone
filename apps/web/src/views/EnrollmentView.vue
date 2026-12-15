@@ -151,6 +151,7 @@ const devicePreviewRetry = ref<symbol | null>(null)
 const deviceCameraGuidance = ref<HTMLElement | null>(null)
 const isOpeningDevicePreview = ref(false)
 const deviceFrameReady = ref(false)
+const deviceAspect = ref<number | null>(null)
 const deviceTrackMuted = ref(false)
 const secureDeviceOrigin = window.isSecureContext
 const previewHost = isLocalAIEdgeHost ? window.location.hostname : null
@@ -475,6 +476,9 @@ function hasDeviceFrame(): boolean {
 }
 
 function refreshDeviceFrame(): void {
+  const video = videoElement.value
+  if (video?.videoWidth && video.videoHeight)
+    deviceAspect.value = video.videoWidth / video.videoHeight
   deviceFrameReady.value = hasDeviceFrame()
 }
 
@@ -483,6 +487,7 @@ function resetDeviceFrame(): void {
 }
 
 function stopCamera(): void {
+  deviceAspect.value = null
   resumeAfterDevicePermission = false
   const current = stream.value
   stream.value = null
@@ -1884,110 +1889,126 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
         <div
           v-if="showCaptureCamera"
           :key="selectedStudentId"
-          class="enrollment-view__camera-frame"
+          class="enrollment-view__preview-stack"
         >
-          <video
-            v-if="cameraSource === 'device'"
-            ref="videoElement"
-            class="enrollment-view__camera enrollment-view__camera--mirror"
-            autoplay
-            muted
-            playsinline
-            aria-label="Preview kamera siswa"
-            data-testid="enrollment-camera"
-            @loadeddata="refreshDeviceFrame"
-            @playing="refreshDeviceFrame"
-            @canplay="refreshDeviceFrame"
-            @resize="refreshDeviceFrame"
-            @pause="resetDeviceFrame"
-            @waiting="resetDeviceFrame"
-            @stalled="resetDeviceFrame"
-            @emptied="resetDeviceFrame"
-          />
-          <FaceOverlay
-            v-if="
-              cameraSource === 'device' && !deviceTrackMuted && deviceFaceMesh.faces.value.length
-            "
-            :faces="deviceFaceMesh.faces.value"
-            :image-width="deviceFaceMesh.frameSize.value.width"
-            :image-height="deviceFaceMesh.frameSize.value.height"
-            fit="cover"
-            mirrored
-            label="Wajah yang dipindai"
-            class="enrollment-view__face-overlay"
-            data-testid="enrollment-device-mesh"
-          />
-          <img
-            v-else-if="
-              cameraSource === 'lab' && labStreamSrc && !labStreamFailed && !localPreviewError
-            "
-            :key="labStreamKey"
-            ref="labImageElement"
-            :src="labStreamSrc"
-            crossorigin="anonymous"
-            class="enrollment-view__camera enrollment-view__camera--mirror"
-            alt="Stream kamera lab dari agent"
-            data-testid="enrollment-lab-stream"
-            @error="handleLabStreamError"
-            @load="handleLabStreamLoad"
-          />
-          <FaceOverlay
-            v-if="cameraSource === 'lab' && labFaceMesh.faces.value.length"
-            :faces="labFaceOverlays"
-            :image-width="labFaceMesh.frameSize.value.width"
-            :image-height="labFaceMesh.frameSize.value.height"
-            fit="cover"
-            mirrored
-            label="Wajah yang dipindai"
-            class="enrollment-view__face-overlay"
-            data-testid="enrollment-lab-mesh"
-          />
           <div
-            v-if="
-              (cameraSource === 'device' && (!deviceFrameReady || devicePreviewRetry)) ||
-              (cameraSource === 'lab' && (!labStreamSrc || labStreamFailed || localPreviewError))
+            class="enrollment-view__camera-frame"
+            :class="{ 'is-device': cameraSource === 'device' }"
+            :style="
+              cameraSource === 'device' && deviceAspect
+                ? { aspectRatio: String(deviceAspect) }
+                : undefined
             "
-            class="enrollment-view__camera-placeholder"
           >
-            <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
-              <rect x="5" y="11" width="28" height="26" rx="4" />
-              <path d="m33 19 10-6v22l-10-6" />
-              <circle cx="19" cy="24" r="6" />
-            </svg>
-            <span v-if="cameraSource === 'device' && devicePreviewError">{{
-              devicePreviewError
-            }}</span>
-            <span v-else-if="cameraSource === 'device' && deviceTrackMuted">
-              Kamera belum mengirim gambar. Tunggu hingga preview kembali bergerak.
-            </span>
-            <span v-else-if="cameraSource === 'device'">Membuka preview kamera…</span>
-            <span v-else-if="localPreviewError">{{ localPreviewError }}</span>
-            <span v-else-if="isOpeningLocalPreview">Menghubungkan ke kamera AI_EDGE…</span>
-            <span v-else-if="streamRetryTimer" data-testid="enrollment-lab-retry-status">
-              Koneksi stream terputus; sistem mencoba ulang otomatis.
-            </span>
-            <span v-else>Stream kamera lab belum tersedia.</span>
-            <UiButton
-              v-if="cameraSource === 'lab'"
-              variant="secondary"
-              size="sm"
-              type="button"
-              :disabled="isOpeningLocalPreview"
-              data-testid="retry-lab-stream"
-              @click="retryLabStream"
+            <video
+              v-if="cameraSource === 'device'"
+              ref="videoElement"
+              class="enrollment-view__camera enrollment-view__camera--mirror"
+              autoplay
+              muted
+              playsinline
+              aria-label="Preview kamera siswa"
+              data-testid="enrollment-camera"
+              @loadeddata="refreshDeviceFrame"
+              @playing="refreshDeviceFrame"
+              @canplay="refreshDeviceFrame"
+              @resize="refreshDeviceFrame"
+              @pause="resetDeviceFrame"
+              @waiting="resetDeviceFrame"
+              @stalled="resetDeviceFrame"
+              @emptied="resetDeviceFrame"
+            />
+            <FaceOverlay
+              v-if="
+                cameraSource === 'device' && !deviceTrackMuted && deviceFaceMesh.faces.value.length
+              "
+              :faces="deviceFaceMesh.faces.value"
+              :image-width="deviceFaceMesh.frameSize.value.width"
+              :image-height="deviceFaceMesh.frameSize.value.height"
+              fit="contain"
+              mirrored
+              label="Wajah yang dipindai"
+              class="enrollment-view__face-overlay"
+              data-testid="enrollment-device-mesh"
+            />
+            <img
+              v-else-if="
+                cameraSource === 'lab' && labStreamSrc && !labStreamFailed && !localPreviewError
+              "
+              :key="labStreamKey"
+              ref="labImageElement"
+              :src="labStreamSrc"
+              crossorigin="anonymous"
+              class="enrollment-view__camera enrollment-view__camera--mirror"
+              alt="Stream kamera lab dari agent"
+              data-testid="enrollment-lab-stream"
+              @error="handleLabStreamError"
+              @load="handleLabStreamLoad"
+            />
+            <FaceOverlay
+              v-if="cameraSource === 'lab' && labFaceMesh.faces.value.length"
+              :faces="labFaceOverlays"
+              :image-width="labFaceMesh.frameSize.value.width"
+              :image-height="labFaceMesh.frameSize.value.height"
+              fit="cover"
+              mirrored
+              label="Wajah yang dipindai"
+              class="enrollment-view__face-overlay"
+              data-testid="enrollment-lab-mesh"
+            />
+            <div
+              v-if="
+                (cameraSource === 'device' && (!deviceFrameReady || devicePreviewRetry)) ||
+                (cameraSource === 'lab' && (!labStreamSrc || labStreamFailed || localPreviewError))
+              "
+              class="enrollment-view__camera-placeholder"
             >
-              Coba lagi
-            </UiButton>
-            <UiButton
-              v-else-if="(devicePreviewError || devicePreviewRetry) && secureDeviceOrigin"
-              variant="secondary"
-              size="sm"
-              type="button"
-              :aria-disabled="devicePreviewRetry ? 'true' : undefined"
-              @click="retryDevicePreview"
+              <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                <rect x="5" y="11" width="28" height="26" rx="4" />
+                <path d="m33 19 10-6v22l-10-6" />
+                <circle cx="19" cy="24" r="6" />
+              </svg>
+              <span v-if="cameraSource === 'device' && devicePreviewError">{{
+                devicePreviewError
+              }}</span>
+              <span v-else-if="cameraSource === 'device' && deviceTrackMuted">
+                Kamera belum mengirim gambar. Tunggu hingga preview kembali bergerak.
+              </span>
+              <span v-else-if="cameraSource === 'device'">Membuka preview kamera…</span>
+              <span v-else-if="localPreviewError">{{ localPreviewError }}</span>
+              <span v-else-if="isOpeningLocalPreview">Menghubungkan ke kamera AI_EDGE…</span>
+              <span v-else-if="streamRetryTimer" data-testid="enrollment-lab-retry-status">
+                Koneksi stream terputus; sistem mencoba ulang otomatis.
+              </span>
+              <span v-else>Stream kamera lab belum tersedia.</span>
+              <UiButton
+                v-if="cameraSource === 'lab'"
+                variant="secondary"
+                size="sm"
+                type="button"
+                :disabled="isOpeningLocalPreview"
+                data-testid="retry-lab-stream"
+                @click="retryLabStream"
+              >
+                Coba lagi
+              </UiButton>
+              <UiButton
+                v-else-if="(devicePreviewError || devicePreviewRetry) && secureDeviceOrigin"
+                variant="secondary"
+                size="sm"
+                type="button"
+                :aria-disabled="devicePreviewRetry ? 'true' : undefined"
+                @click="retryDevicePreview"
+              >
+                {{ devicePreviewRetry ? 'Memuat ulang preview…' : 'Muat ulang preview' }}
+              </UiButton>
+            </div>
+            <span
+              v-if="capturePhase === 'countdown'"
+              class="enrollment-view__countdown"
+              aria-live="polite"
+              >{{ countdownValue }}</span
             >
-              {{ devicePreviewRetry ? 'Memuat ulang preview…' : 'Muat ulang preview' }}
-            </UiButton>
           </div>
           <div
             v-if="cameraSource === 'lab'"
@@ -2020,12 +2041,6 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               <small>{{ deviceCameraGuidanceMessage }}</small>
             </span>
           </div>
-          <span
-            v-if="capturePhase === 'countdown'"
-            class="enrollment-view__countdown"
-            aria-live="polite"
-            >{{ countdownValue }}</span
-          >
         </div>
         <UiButton
           v-if="showCaptureCamera && canRetryFaceMesh"
@@ -2498,6 +2513,33 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
   margin-top: var(--space-4);
 }
 
+.enrollment-view__countdown {
+  z-index: 3;
+}
+.enrollment-view__preview-stack {
+  grid-template-columns: minmax(0, 1fr);
+  align-self: start;
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+}
+.enrollment-view__camera-frame {
+  width: 100%;
+  min-width: 0;
+  justify-self: center;
+  align-self: start;
+}
+.enrollment-view__camera-frame.is-device {
+  max-height: 65dvh;
+}
+.enrollment-view__camera-frame.is-device video {
+  position: absolute;
+  inset: 0;
+  object-fit: contain;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
 .enrollment-view__camera {
   transform: none;
 }
@@ -2511,11 +2553,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
 }
 
 .enrollment-view__face-guidance {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  left: 12px;
-  z-index: 2;
+  position: static;
   display: flex;
   align-items: center;
   gap: 10px;

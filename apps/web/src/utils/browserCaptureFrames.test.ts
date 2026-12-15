@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  captureFrameBurst,
   captureScale,
   delay,
   ensureCaptureEligible,
@@ -11,6 +12,39 @@ function jpeg(value: number): ArrayBuffer {
 }
 
 describe('browser capture binary framing', () => {
+  it('counts JPEG encoding time towards the interval between fresh frames', async () => {
+    vi.useFakeTimers()
+    try {
+      const times: number[] = []
+      const video = {
+        readyState: 4,
+        videoWidth: 480,
+        videoHeight: 640,
+        get currentTime() {
+          return performance.now() / 1000
+        },
+      } as HTMLVideoElement
+      const canvas = {
+        getContext: () => ({ drawImage: () => times.push(performance.now()) }),
+        toBlob: (resolve: (blob: unknown) => void) =>
+          setTimeout(() => resolve({ size: 5, arrayBuffer: () => jpeg(1) }), 60),
+      }
+      vi.stubGlobal('document', { createElement: () => canvas })
+      const progress = vi.fn()
+      const burst = captureFrameBurst(video, 3, new AbortController().signal, undefined, progress)
+      await vi.advanceTimersByTimeAsync(500)
+      await burst
+      expect(times).toEqual([0, 140, 280])
+      expect(progress.mock.calls).toEqual([
+        [1, 3],
+        [2, 3],
+        [3, 3],
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
   it('uses big endian count and lengths and preserves JPEG data', () => {
     const bytes = packCaptureFrames([jpeg(1), jpeg(2), jpeg(3)])
     const view = new DataView(bytes)

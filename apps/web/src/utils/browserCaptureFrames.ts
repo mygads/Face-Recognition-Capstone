@@ -97,9 +97,12 @@ export async function captureFrameBurst(
   const frames: ArrayBuffer[] = []
   const scale = captureScale(video.videoWidth, video.videoHeight, blurryRetryFace)
   let previous = -1
+  let nextCaptureAt = 0
   try {
     for (let index = 0; index < count; index++) {
-      if (index) await delay(140, signal)
+      // JPEG encoding already consumes part of the interval between samples.
+      const remaining = nextCaptureAt - performance.now()
+      if (remaining > 0) await delay(Math.ceil(remaining), signal)
       ensureCaptureEligible(signal, eligible)
       previous = await waitForFreshFrame(video, previous, signal)
       ensureCaptureEligible(signal, eligible)
@@ -108,6 +111,7 @@ export async function captureFrameBurst(
       const height = Math.max(1, Math.round(video.videoHeight * scale))
       if (canvas.width !== width) canvas.width = width
       if (canvas.height !== height) canvas.height = height
+      nextCaptureAt = performance.now() + 140
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/jpeg', blurryRetryFace ? 0.9 : 0.8),

@@ -50,6 +50,7 @@ const capabilityLoading = ref(false)
 const canPreviewIdentity = computed(() =>
   Boolean(
     props.previewOnly &&
+    !props.publicPreview &&
     auth.account &&
     auth.hasActiveSession() &&
     (auth.account.roles.includes('ADMIN') ||
@@ -82,6 +83,15 @@ const starting = ref(false)
 let awaitingCameraPermission = false
 const scanning = ref(false)
 const scanStage = ref('')
+const capturePercent = ref<number | null>(null)
+const cameraRatio = ref(4 / 3)
+function updateCameraRatio() {
+  const el = video.value
+  if (el?.videoWidth && el.videoHeight) cameraRatio.value = el.videoWidth / el.videoHeight
+}
+function updateProgress(done: number, total: number) {
+  capturePercent.value = Math.round((100 * done) / total)
+}
 const confirmationSeconds = ref('')
 const available = ref(false)
 const cameras = ref<MediaDeviceInfo[]>([])
@@ -205,10 +215,15 @@ async function scanIdentityPreview() {
   scanning.value = true
   previewArmed = false
   previewReceipt.value = null
-  previewMessage.value = 'Memeriksa identitas...'
+  capturePercent.value = 0
+  previewMessage.value = 'Tahan posisi sebentar.'
   try {
-    const bytes = await captureFrameBurst(video.value, 5, signal, eligible)
+    const bytes = await captureFrameBurst(video.value, 5, signal, eligible, (done, total) => {
+      if (epoch === previewEpoch) updateProgress(done, total)
+    })
     ensureCaptureEligible(signal, eligible)
+    capturePercent.value = null
+    previewMessage.value = 'Memverifikasi wajah...'
     const result = await verifyPreviewIdentity(bytes, signal)
     if (!eligible() || signal.aborted) return
     previewReceipt.value = result
@@ -228,9 +243,6 @@ async function scanIdentityPreview() {
       previewController = null
     }
   }
-}
-function toggleIdentityPreview() {
-  previewAgreed.value = !previewAgreed.value
 }
 function retryIdentityPreview() {
   previewArmed = true
@@ -472,7 +484,8 @@ async function scan() {
       async () => {
         const attempt = crypto.randomUUID()
         if (!video.value) throw new Error('Kamera tidak tersedia.')
-        scanStage.value = 'Mengambil gambar'
+        capturePercent.value = 0
+        scanStage.value = 'Memindai wajah'
         notice.value = 'Tatap kamera dan tahan posisi sebentar.'
         const bytes = await captureFrameBurst(
           video.value,
@@ -480,11 +493,12 @@ async function scan() {
           signal,
           eligible,
           (done, total) => {
-            if (active === generation) scanStage.value = `Mengambil gambar ${done} dari ${total}`
+            if (active === generation) updateProgress(done, total)
           },
           retryFace,
         )
         ensureCaptureEligible(signal, eligible)
+        capturePercent.value = null
         scanStage.value = 'Memverifikasi wajah'
         notice.value = 'Tunggu konfirmasi presensi.'
         let result: CaptureReceipt
@@ -515,6 +529,7 @@ async function scan() {
         landmarks.state.value === 'ready' &&
         faceCount.value === 1,
       () => {
+        capturePercent.value = null
         scanStage.value = 'Menunggu giliran'
         notice.value = 'Server sibuk. Menunggu sebentar untuk mencoba ulang.'
       },
@@ -785,7 +800,7 @@ onBeforeUnmount(() => {
       data-testid="browser-fullscreen-close"
       @click="fullscreen"
     >
-      <span aria-hidden="true">?</span>
+      <span aria-hidden="true">✕</span>
     </button>
     <header v-if="!kioskMode && !fullscreenActive" class="capture-header">
       <div>
@@ -827,14 +842,10 @@ onBeforeUnmount(() => {
       "
       class="capture-controls"
     >
-      <div v-if="canPreviewIdentity && identityPreviewReady">
-        <button type="button" data-testid="identity-preview-toggle" @click="toggleIdentityPreview">
-          {{ previewAgreed ? 'Hentikan preview identitas' : 'Mulai preview identitas' }}
-        </button>
-        <p v-if="!previewAgreed">
-          Mulai hanya jika peserta telah menyetujui pemeriksaan dan petugas mengawasi.
-        </p>
-      </div>
+      <label v-if="canPreviewIdentity && identityPreviewReady" class="preview-permission">
+        <input v-model="previewAgreed" type="checkbox" data-testid="identity-preview-toggle" />
+        Peserta setuju diperiksa dan saya mengawasi
+      </label>
       <label v-if="!diagnosticOnly && !kioskMode"
         ><input v-model="agreed" type="checkbox" /> Saya memastikan pemindaian diawasi dan
         penggunaan biometrik telah disetujui.</label
@@ -923,8 +934,16 @@ onBeforeUnmount(() => {
     </Teleport>
     <p v-if="error" class="capture-error" role="alert">{{ error }}</p>
     <div class="capture-workspace">
-      <div class="capture-video">
-        <video ref="video" autoplay muted playsinline aria-label="Tampilan kamera langsung"></video>
+      <div class="capture-video" :style="{ '--camera-ratio': String(cameraRatio) }">
+        <video
+          ref="video"
+          autoplay
+          muted
+          playsinline
+          aria-label="Tampilan kamera langsung"
+          @resize="updateCameraRatio"
+          @loadedmetadata="updateCameraRatio"
+        ></video>
         <FaceOverlay
           v-if="enabled"
           class="capture-overlay"
@@ -947,6 +966,16 @@ onBeforeUnmount(() => {
         <p class="eyebrow">
           {{ enabled ? 'KAMERA AKTIF' : starting ? 'MENYIAPKAN KAMERA' : 'KAMERA NONAKTIF' }}
         </p>
+        <div v-if="scanning" class="scan-meter">
+          <span v-if="capturePercent !== null">Pengambilan gambar {{ capturePercent }}%</span>
+          <progress
+            v-if="capturePercent !== null"
+            :value="capturePercent"
+            max="100"
+            aria-label="Pengambilan gambar"
+          ></progress>
+          <progress v-else aria-label="Menunggu hasil"></progress>
+        </div>
         <template v-if="diagnosticMode && enabled">
           <h2>
             {{
@@ -998,7 +1027,7 @@ onBeforeUnmount(() => {
               Pengenalan identitas belum diaktifkan. Kamera tetap dapat diuji.
             </p>
             <p v-else-if="identityPreviewReady && !previewAgreed">
-              Tekan Mulai preview identitas untuk pemeriksaan yang disetujui peserta.
+              Identitas diperiksa otomatis setelah persetujuan.
             </p>
             <template v-else-if="previewMessage">
               <p>{{ previewMessage }}</p>
@@ -1066,7 +1095,13 @@ onBeforeUnmount(() => {
           </p>
         </template>
         <button
-          v-if="enabled && !diagnosticMode && !needsManualRetry && !unresolvedReceipt"
+          v-if="
+            enabled &&
+            !diagnosticMode &&
+            !needsManualRetry &&
+            !unresolvedReceipt &&
+            (!kioskMode || landmarks.state.value === 'unavailable')
+          "
           type="button"
           :disabled="scanning || !armed || (landmarks.state.value === 'ready' && faceCount !== 1)"
           @click="scan"
@@ -1188,7 +1223,9 @@ select {
   background: #111d2e;
   border-radius: 12px;
   overflow: hidden;
-  aspect-ratio: 4/3;
+  aspect-ratio: var(--camera-ratio, 4 / 3);
+  align-self: start;
+  max-height: 64dvh;
 }
 video {
   position: absolute;
@@ -1211,6 +1248,27 @@ video {
   display: grid;
   place-items: center;
   color: #c2d1e6;
+}
+.preview-permission {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  cursor: pointer;
+}
+.scan-meter {
+  display: grid;
+  width: 100%;
+  gap: 0.4rem;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+.scan-meter progress {
+  width: 100%;
+  height: 0.65rem;
+  accent-color: #00846e;
+}
+.capture-page--kiosk .scan-meter progress {
+  accent-color: #54e2bb;
 }
 .capture-result {
   min-width: 0;
@@ -1269,6 +1327,7 @@ video {
 .capture-page:fullscreen .capture-video,
 .capture-page--kiosk .capture-video {
   aspect-ratio: auto;
+  max-height: none;
   min-height: 0;
   height: 100%;
 }
@@ -1327,7 +1386,9 @@ video {
   }
   .capture-page:fullscreen .capture-video,
   .capture-page--kiosk .capture-video {
-    aspect-ratio: 4/3;
+    aspect-ratio: var(--camera-ratio, 4 / 3);
+    align-self: start;
+    max-height: 64dvh;
     height: auto;
   }
 }
