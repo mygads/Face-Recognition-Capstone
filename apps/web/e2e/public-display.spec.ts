@@ -876,6 +876,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   let leases = 0
   let lostRequest = ''
   let checks = 0
+  const videoHeight = () => page.locator('.capture-video').evaluate((el) => el.clientHeight)
+  let initialHeight = 0
   let attempts = 0
   await page.route('**/api/v1/browser-capture/kiosk/leases', async (route) => {
     expect(route.request().headers()['authorization']).toBe(
@@ -913,6 +915,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
         ).toBeVisible()
       } else {
         attempts++
+        expect(await videoHeight()).toBe(initialHeight)
         expect(route.request().method()).toBe('POST')
         const body = route.request().postDataBuffer()
         expect(body && body.readUInt32BE(0)).toBe(3)
@@ -965,13 +968,17 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.getByRole('button', { name: 'Mulai Layar Presensi' }).click()
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
   await expect(page.getByRole('progressbar', { name: 'Menyiapkan deteksi wajah' })).toBeVisible()
+  initialHeight = await videoHeight()
+  expect(initialHeight).toBeGreaterThan(0)
   await expect(page.getByText(/Pindai secara manual/)).toHaveCount(0)
   await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Coba lagi', exact: true })).toHaveCount(0)
   await expect(page.locator('.live-hint')).toBeVisible()
+  expect(await videoHeight()).toBe(initialHeight)
   expect(attempts).toBe(1)
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByRole('heading', { name: 'Presensi berhasil' })).toBeVisible()
+  expect(await videoHeight()).toBe(initialHeight)
   expect(attempts).toBe(2)
   const duration = await page.evaluate(
     () => performance.getEntriesByName('presensi.capture-to-confirmation')[0]?.duration,

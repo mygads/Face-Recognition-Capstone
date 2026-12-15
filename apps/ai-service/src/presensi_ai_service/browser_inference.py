@@ -26,7 +26,7 @@ from presensi_ai_service.image_decode import ImageDecodeError, decode_image_byte
 from presensi_ai_service.inference import RecognitionRunner, build_model_runner
 from recognition_core.browser_protocol import (
     MAX_FRAME_BYTES,
-    capture_feedback,
+    burst_feedback,
     unpack_internal,
 )
 from recognition_core.domain import FaceEmbedding, FrameObservation, GalleryEntry
@@ -454,7 +454,7 @@ class BrowserPool:
                 "confidence": result.confidence if accepted else None,
                 "margin": result.margin if accepted else None,
                 "liveness_score": result.liveness_score if accepted else None,
-                "reason": None if accepted else capture_feedback(result.reason_code),
+                "reason": None if accepted else burst_feedback(frame_reasons),
             }
         except HTTPException as exc:
             if isinstance(exc.detail, str):

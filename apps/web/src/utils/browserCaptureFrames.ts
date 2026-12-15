@@ -111,7 +111,8 @@ export async function captureFrameBurst(
       const height = Math.max(1, Math.round(video.videoHeight * scale))
       if (canvas.width !== width) canvas.width = width
       if (canvas.height !== height) canvas.height = height
-      nextCaptureAt = performance.now() + 140
+      // Match the 100 ms observation interval used by browser inference.
+      nextCaptureAt = performance.now() + 100
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/jpeg', blurryRetryFace ? 0.9 : 0.8),

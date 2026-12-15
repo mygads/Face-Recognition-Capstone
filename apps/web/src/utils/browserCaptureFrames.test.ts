@@ -34,7 +34,7 @@ describe('browser capture binary framing', () => {
       const burst = captureFrameBurst(video, 3, new AbortController().signal, undefined, progress)
       await vi.advanceTimersByTimeAsync(500)
       await burst
-      expect(times).toEqual([0, 140, 280])
+      expect(times).toEqual([0, 100, 200])
       expect(progress.mock.calls).toEqual([
         [1, 3],
         [2, 3],

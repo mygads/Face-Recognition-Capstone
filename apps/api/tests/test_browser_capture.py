@@ -589,6 +589,8 @@ def test_camera_feedback_safe_on_retry_and_replay(
     monkeypatch.setattr(browser_capture, "request_inference", reject)
     for reason, expected in (
         ("frame_blurry", "frame_blurry"),
+        ("no_roster_match", "no_roster_match"),
+        ("top1_below_threshold", "face_not_verified"),
         ("liveness_below_threshold", "face_not_verified"),
         ("inference_busy", "face_not_verified"),
     ):

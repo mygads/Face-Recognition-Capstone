@@ -20,7 +20,7 @@ from presensi_ai_service.browser_inference import BrowserPool
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.inference import RecognitionRunner
 from presensi_ai_service.main import create_app
-from recognition_core.browser_protocol import pack_internal
+from recognition_core.browser_protocol import burst_feedback, pack_internal
 from recognition_core.domain import (
     BoundingBox,
     FaceDetection,
@@ -287,6 +287,14 @@ def test_bounded_admission_timeout_releases_ticket(tmp_path: Path) -> None:
     pool._release(worker)
 
 
+def test_roster_hint_requires_consistent_evidence() -> None:
+    low = "top1_below_threshold"
+    assert burst_feedback([low] * 3) == "no_roster_match"
+    assert burst_feedback([low] * 2) == "face_not_verified"
+    for other in ("spoof", "matched", "no_face", "frame_blurry", "awaiting_consensus"):
+        assert burst_feedback([low, other, low, low, low]) == "face_not_verified"
+
+
 @pytest.mark.parametrize("case", ["unknown", "ambiguous", "second"])
 def test_browser_gallery_identity_boundaries(tmp_path: Path, case: str) -> None:
     pool = _pool(tmp_path)
@@ -304,7 +312,9 @@ def test_browser_gallery_identity_boundaries(tmp_path: Path, case: str) -> None:
         assert result["student_id"] == str(SECOND)
     else:
         assert result["accepted"] is False
-        assert result["reason"] == "face_not_verified"
+        assert result["reason"] == (
+            "no_roster_match" if case == "unknown" else "face_not_verified"
+        )
         for field in ("student_id", "confidence", "margin", "liveness_score"):
             assert result[field] is None
 

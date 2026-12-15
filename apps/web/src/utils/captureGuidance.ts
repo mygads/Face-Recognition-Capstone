@@ -8,7 +8,7 @@ export function captureGuidance() {
   function reset() {
     anchor = undefined
   }
-  function update(faces: NormalizedBox[], now: number) {
+  function update(faces: NormalizedBox[], now: number, aspect = 4 / 3) {
     if (faces.length !== 1) {
       reset()
       return faces.length ? 'Pastikan hanya satu wajah terlihat.' : 'Arahkan wajah ke kamera.'
@@ -36,16 +36,24 @@ export function captureGuidance() {
       since = now
     }
     last = now
+    // Suggest distance during settling, without blocking valid higher-resolution captures.
+    const span = Math.min(width * Math.max(1, aspect), height * Math.max(1, 1 / aspect))
+    if (now - since < 950) {
+      if (span < 0.2) return 'Mendekat sedikit ke kamera.'
+      if (span > 0.8) return 'Mundur sedikit dari kamera.'
+    }
     return now - since >= 240 ? '' : 'Tahan posisi sebentar.'
   }
   return { update, reset }
 }
 
 export function retryGuidance(reason?: string | null, automatic = false) {
+  if (reason === 'no_roster_match')
+    return 'Wajah belum cocok dengan daftar sesi ini. Minta petugas memeriksa kelas dan acuan wajah.'
   if (automatic) {
     switch (reason) {
       case 'frame_blurry':
-        return 'Gambar buram. Tahan posisi untuk pemindaian ulang otomatis.'
+        return 'Gambar buram saat dipotret. Tahan posisi agar kamera fokus. Pemindaian ulang otomatis.'
       case 'face_too_small':
         return 'Mendekat sedikit. Kamera akan memindai ulang.'
       case 'multiple_faces':
@@ -73,5 +81,20 @@ export function retryGuidance(reason?: string | null, automatic = false) {
       return 'Wajah belum terverifikasi. Tatap lensa dari depan dengan wajah terang merata. Jika tetap gagal, minta bantuan petugas.'
     default:
       return 'Wajah belum terverifikasi. Atur posisi dan coba lagi.'
+  }
+}
+
+export function cameraCue(reason?: string | null) {
+  switch (reason) {
+    case 'no_roster_match':
+      return 'Belum cocok dengan daftar sesi'
+    case 'frame_blurry':
+      return 'Tahan posisi agar kamera fokus'
+    case 'face_too_small':
+      return 'Mendekat sedikit'
+    case 'lighting_out_of_range':
+      return 'Hadapkan wajah ke arah cahaya'
+    default:
+      return 'Tatap lensa · Memindai ulang otomatis'
   }
 }

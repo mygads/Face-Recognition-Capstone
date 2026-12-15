@@ -18,7 +18,7 @@ import {
   type CaptureReceipt,
 } from '../api/browserCapture'
 import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
-import { captureGuidance, retryGuidance } from '../utils/captureGuidance'
+import { cameraCue, captureGuidance, retryGuidance } from '../utils/captureGuidance'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
 const props = defineProps<{
@@ -102,6 +102,7 @@ let previewRetries = 0
 const previewGuidance = captureGuidance()
 const autoRetryReasons = new Set([
   'frame_blurry',
+  'no_roster_match',
   'face_not_verified',
   'no_face',
   'face_too_small',
@@ -607,7 +608,9 @@ async function scan() {
       autoRetryReasons.has(result.reason ?? '') &&
       landmarks.state.value === 'ready'
     ) {
-      retryAt.value = performance.now() + retryDelay(retryCount++)
+      retryAt.value =
+        performance.now() +
+        Math.max(result.reason === 'no_roster_match' ? 2500 : 0, retryDelay(retryCount++))
     } else {
       retryAt.value = 0
       retryCount = 0
@@ -698,12 +701,8 @@ watch(landmarks.faces, () => {
         previewRetryAt = 0
         previewGuidance.reset()
       }
-      if (
-        previewArmed &&
-        previewAgreed.value &&
-        !previewGuidance.update(landmarks.faces.value, now)
-      )
-        void scanIdentityPreview()
+      positionHint.value = previewGuidance.update(landmarks.faces.value, now, cameraRatio.value)
+      if (previewArmed && previewAgreed.value && !positionHint.value) void scanIdentityPreview()
     }
     return
   }
@@ -741,7 +740,7 @@ watch(landmarks.faces, () => {
       retryCapture()
     }
     if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
-    positionHint.value = guidance.update(landmarks.faces.value, now)
+    positionHint.value = guidance.update(landmarks.faces.value, now, cameraRatio.value)
     if ((autoScan.value || retryPending) && armed.value && !positionHint.value) void scan()
   }
 })
@@ -1104,7 +1103,11 @@ onBeforeUnmount(() => {
           >
           <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
           <template v-else-if="retryAt">{{
-            faceCount > 1 ? 'Satu orang saja' : 'Tatap lensa · Memindai ulang otomatis'
+            faceCount > 1
+              ? 'Satu orang saja'
+              : faceCount === 0
+                ? 'Arahkan wajah ke kamera'
+                : cameraCue(receipt?.reason)
           }}</template>
           <template v-else>{{ help }}</template>
         </div>
@@ -1156,7 +1159,7 @@ onBeforeUnmount(() => {
             {{
               landmarks.state.value === 'ready'
                 ? faceCount === 1
-                  ? 'Wajah terdeteksi.'
+                  ? positionHint || 'Wajah terdeteksi.'
                   : faceCount > 1
                     ? 'Satu orang di depan kamera.'
                     : 'Posisikan wajah di tengah.'
@@ -1764,12 +1767,15 @@ video {
   .capture-page--preview .capture-workspace,
   .capture-page--kiosk .capture-workspace {
     gap: 6px;
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) clamp(184px, 26dvh, 216px);
     grid-template-columns: minmax(0, 1fr);
   }
   .capture-page--preview .capture-result,
   .capture-page--kiosk .capture-result {
-    padding: 9px 12px;
+    min-height: 0;
+    overflow-y: auto;
+    justify-content: safe center;
+    padding: 8px 12px;
     gap: 3px;
     font-size: 13px;
     line-height: 1.35;

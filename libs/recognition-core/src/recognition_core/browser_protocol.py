@@ -71,9 +71,17 @@ def unpack_internal(body: bytes) -> tuple[dict[str, Any], tuple[bytes, ...]]:
     return metadata, unpack_frames(body[4 + length :])
 
 
+def burst_feedback(reasons: Sequence[str]) -> str:
+    """A consistent non-match only describes this burst and the current roster."""
+    if len(reasons) >= MIN_FRAMES and all(r == "top1_below_threshold" for r in reasons):
+        return "no_roster_match"
+    return capture_feedback(reasons[-1] if reasons else None)
+
+
 def capture_feedback(reason: str | None) -> str:
-    """Expose only actionable camera cues. Never disclose match or PAD details."""
+    """Allow safe cues only. Do not disclose candidates, scores or PAD details."""
     if reason in (
+        "no_roster_match",
         "no_face",
         "multiple_faces",
         "face_too_small",
