@@ -113,7 +113,16 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 ## Aliran data dan batas
 
 - Capture mengirim lima JPEG berbeda dalam framing biner, sisi panjang
-  maksimum 960 px. Landmark browser hanya panduan posisi, bukan keputusan AI.
+  maksimum 960 px. Jeda target 100 ms antar-frame. Persentase menunjukkan
+  pengambilan gambar saja. Sesudahnya browser menunggu keputusan server.
+  Untuk wajah besar, browser mengecilkan seluruh gambar dengan sisi panjang
+  hingga 640 px atau 512 px saat mengulang setelah buram. Wajah kecil
+  mempertahankan lebih banyak resolusi. Video pratinjau tetap utuh.
+- Wajah depan yang jelas lebih besar dan terpisah dari orang di belakang
+  dapat dipindai. Untuk dua wajah yang memenuhi ukuran minimum, AI memakai
+  rasio sisi pendek minimal 1,8 dan menolak tumpang tindih setengah area
+  wajah kecil atau lebih. Jika ragu, bergantian. Pendaftaran tetap satu wajah.
+  Landmark browser hanya panduan posisi, bukan keputusan AI.
 - Core memvalidasi sesi, scope, lease dan revisi roster. Lease lima menit,
   renew setiap 30 detik; tab tersembunyi, stop atau perubahan sesi mencabut
   akses. Kiosk menggunakan grant khusus lab.

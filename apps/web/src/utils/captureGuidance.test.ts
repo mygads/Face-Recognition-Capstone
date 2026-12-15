@@ -1,5 +1,5 @@
 import { it, expect } from 'vitest'
-import { cameraCue, captureGuidance, retryGuidance } from './captureGuidance'
+import { foreground, cameraCue, captureGuidance, retryGuidance } from './captureGuidance'
 const box = { x: 0.35, y: 0.3, width: 0.3, height: 0.4 }
 it('waits for a stable face and resets after motion, a second person or a gap', () => {
   const g = captureGuidance()
@@ -37,4 +37,13 @@ it('does not claim that a student is unregistered', () => {
   expect(retryGuidance('no_roster_match', true)).toContain('daftar sesi')
   expect(cameraCue('no_roster_match')).toContain('daftar sesi')
   expect(cameraCue('face_not_verified')).not.toContain('daftar sesi')
+})
+
+it('only guides the clearly separated foreground regardless of detection order', () => {
+  const far = { x: 0.1, y: 0.1, width: 0.1, height: 0.12 }
+  const picked = foreground([far, box], 4 / 3)
+  expect(picked.targets).toEqual([box])
+  expect(picked.overlay.map((f) => f.role)).toEqual(['background', 'primary'])
+  expect(foreground([box, { ...far, x: 0.4, y: 0.4 }], 4 / 3).targets).toHaveLength(2)
+  expect(foreground([box, { ...box, x: 0.02 }], 9 / 16).targets).toHaveLength(2)
 })

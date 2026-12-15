@@ -18,7 +18,7 @@ import {
   type CaptureReceipt,
 } from '../api/browserCapture'
 import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
-import { cameraCue, captureGuidance, retryGuidance } from '../utils/captureGuidance'
+import { foreground, cameraCue, captureGuidance, retryGuidance } from '../utils/captureGuidance'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
 const props = defineProps<{
@@ -92,6 +92,29 @@ function updateCameraRatio() {
 function updateProgress(done: number, total: number) {
   capturePercent.value = Math.round((100 * done) / total)
 }
+// Interpolate only completed capture work. Upload and inference have no known percentage.
+const displayPercent = ref(0)
+watch(
+  capturePercent,
+  (value, _, onCleanup) => {
+    if (value === 0) {
+      displayPercent.value = 0
+      return
+    }
+    const target = value ?? 100
+    const from = displayPercent.value
+    const start = performance.now()
+    let frame: number
+    function tick(now: number) {
+      const fraction = Math.max(0, Math.min(1, (now - start) / 100))
+      displayPercent.value = Math.round(from + (target - from) * fraction)
+      if (fraction < 1) frame = requestAnimationFrame(tick)
+    }
+    frame = requestAnimationFrame(tick)
+    onCleanup(() => cancelAnimationFrame(frame))
+  },
+  { flush: 'sync' },
+)
 const confirmationSeconds = ref('')
 let faceSeenAt: number | undefined
 let retryPending = false
@@ -164,7 +187,8 @@ const receiptTime = computed(() =>
       }).format(new Date(receipt.value.attendance_at))
     : '',
 )
-const faceCount = computed(() => landmarks.faces.value.length)
+const selection = computed(() => foreground(landmarks.faces.value, cameraRatio.value))
+const faceCount = computed(() => selection.value.targets.length)
 const help = computed(() =>
   scanning.value
     ? 'Sedang memverifikasi di server...'
@@ -243,9 +267,16 @@ async function scanIdentityPreview() {
   capturePercent.value = 0
   previewMessage.value = 'Tahan posisi sebentar.'
   try {
-    const bytes = await captureFrameBurst(video.value, 5, signal, eligible, (done, total) => {
-      if (epoch === previewEpoch) updateProgress(done, total)
-    })
+    const bytes = await captureFrameBurst(
+      video.value,
+      5,
+      signal,
+      eligible,
+      (done, total) => {
+        if (epoch === previewEpoch) updateProgress(done, total)
+      },
+      selection.value.targets[0],
+    )
     ensureCaptureEligible(signal, eligible)
     capturePercent.value = null
     previewMessage.value = 'Memverifikasi wajah...'
@@ -372,7 +403,7 @@ async function start(localTest = false) {
     const media = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
-        width: { ideal: 960 },
+        width: { ideal: 1280 },
         height: { ideal: 720 },
         frameRate: { ideal: 30, max: 30 },
         ...(selected ? { deviceId: { exact: selected } } : { facingMode: { ideal: 'user' } }),
@@ -494,10 +525,7 @@ async function scan() {
   const grant = leaseGrant
   let submitted = false
   let receiptUnresolved = false
-  const retryFace =
-    needsManualRetry.value && lastBlur && landmarks.state.value === 'ready'
-      ? landmarks.faces.value[0]
-      : undefined
+  const retryBlur = needsManualRetry.value && lastBlur
   lastBlur = false
   const scanStarted = performance.now()
   const detectedAt = faceSeenAt
@@ -536,7 +564,8 @@ async function scan() {
           (done, total) => {
             if (active === generation) updateProgress(done, total)
           },
-          retryFace,
+          landmarks.state.value === 'ready' ? selection.value.targets[0] : undefined,
+          retryBlur,
         )
         ensureCaptureEligible(signal, eligible)
         capturePercent.value = null
@@ -701,7 +730,7 @@ watch(landmarks.faces, () => {
         previewRetryAt = 0
         previewGuidance.reset()
       }
-      positionHint.value = previewGuidance.update(landmarks.faces.value, now, cameraRatio.value)
+      positionHint.value = previewGuidance.update(selection.value.targets, now, cameraRatio.value)
       if (previewArmed && previewAgreed.value && !positionHint.value) void scanIdentityPreview()
     }
     return
@@ -740,7 +769,7 @@ watch(landmarks.faces, () => {
       retryCapture()
     }
     if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
-    positionHint.value = guidance.update(landmarks.faces.value, now, cameraRatio.value)
+    positionHint.value = guidance.update(selection.value.targets, now, cameraRatio.value)
     if ((autoScan.value || retryPending) && armed.value && !positionHint.value) void scan()
   }
 })
@@ -1079,7 +1108,7 @@ onBeforeUnmount(() => {
         <FaceOverlay
           v-if="enabled"
           class="capture-overlay"
-          :faces="landmarks.faces.value"
+          :faces="selection.overlay"
           :image-width="video?.videoWidth"
           :image-height="video?.videoHeight"
           fit="contain"
@@ -1096,7 +1125,7 @@ onBeforeUnmount(() => {
           aria-hidden="true"
         >
           <template v-if="scanning">{{
-            capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + capturePercent + '%'
+            capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + displayPercent + '%'
           }}</template>
           <template v-else-if="receiptSuccess"
             >✓ Sudah absen · {{ receipt?.student_name }}</template
@@ -1122,14 +1151,18 @@ onBeforeUnmount(() => {
           {{ enabled ? 'KAMERA AKTIF' : starting ? 'MENYIAPKAN KAMERA' : 'KAMERA NONAKTIF' }}
         </p>
         <div v-if="scanning" class="scan-meter">
-          <span v-if="capturePercent !== null">Pengambilan gambar {{ capturePercent }}%</span>
+          <span v-if="capturePercent !== null || displayPercent < 100"
+            >Pengambilan gambar {{ displayPercent }}%</span
+          >
           <progress
-            v-if="capturePercent !== null"
-            :value="capturePercent"
+            v-if="capturePercent !== null || displayPercent < 100"
+            :value="displayPercent"
             max="100"
             aria-label="Pengambilan gambar"
           ></progress>
-          <progress v-else aria-label="Menunggu hasil"></progress>
+          <template v-else
+            ><span>Pengambilan gambar 100%</span><progress aria-label="Menunggu hasil"></progress
+          ></template>
         </div>
         <template v-if="diagnosticMode && enabled">
           <h2 v-if="!previewOnly">

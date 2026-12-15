@@ -61,12 +61,20 @@ def _settings(tmp_path: Path) -> AISettings:
 
 
 def _pool(
-    tmp_path: Path, *, two_faces: bool = False, spoof: bool = False
+    tmp_path: Path,
+    *,
+    two_faces: bool = False,
+    spoof: bool = False,
+    background: bool = False,
 ) -> BrowserPool:
     calls: list[str] = []
     face = FaceDetection(box=BoundingBox(10, 10, 60, 60), confidence=0.99)
     other = FaceDetection(box=BoundingBox(65, 65, 80, 80), confidence=0.95)
-    detector = FakeFaceDetector(calls, (face, other) if two_faces else (face,))
+    if background:
+        other = FaceDetection(box=BoundingBox(74, 5, 18, 18), confidence=0.96)
+    detector = FakeFaceDetector(
+        calls, (other, face) if two_faces or background else (face,)
+    )
     pipeline = RecognitionPipeline(
         preprocessor=FakePreprocessor(calls),
         detector=detector,
@@ -337,3 +345,13 @@ def test_trailing_blur_is_diagnosed_without_reusing_stale_match(
     assert stats["frame_counts"]["frame_blurry"] == 1
     assert stats["lost_consensus_bursts"] == 1
     assert str(FIRST) not in str(stats)
+
+
+@pytest.mark.parametrize("spoof", [False, True])
+def test_separate_background_keeps_foreground_liveness(
+    tmp_path: Path, spoof: bool
+) -> None:
+    pool = _pool(tmp_path, background=True, spoof=spoof)
+    result = pool.infer(pack_internal(*_input()))
+    assert result["accepted"] is not spoof
+    assert result["student_id"] == (None if spoof else str(FIRST))

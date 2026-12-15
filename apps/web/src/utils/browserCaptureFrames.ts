@@ -67,19 +67,26 @@ export function ensureCaptureEligible(signal: AbortSignal, eligible: () => boole
   if (!eligible()) throw new Error('Posisi wajah berubah. Ulangi pemindaian tanpa mengirim gambar.')
 }
 
-// Scale the whole image once per retry. Keep bystanders visible to the server.
+// Scale the whole image once per attempt. Keep bystanders visible to the server.
 export function captureScale(
   width: number,
   height: number,
-  blurryRetryFace?: { width: number; height: number },
+  targetFace?: { width: number; height: number },
+  retryBlur = false,
 ) {
   const normal = Math.min(1, 960 / Math.max(width, height))
-  if (!blurryRetryFace) return normal
-  const facePixels = Math.min(width * blurryRetryFace.width, height * blurryRetryFace.height)
+  if (!targetFace) return normal
+  const facePixels = Math.min(width * targetFace.width, height * targetFace.height)
   if (!Number.isFinite(facePixels) || facePixels <= 0) return normal
   // Approximate the face size of the pilot enrollment images, preserving detail
   // on small faces. This is a resize target, never an acceptance criterion.
-  return Math.min(normal, Math.max(640 / Math.max(width, height), 160 / facePixels))
+  return Math.min(
+    normal,
+    Math.max(
+      (retryBlur ? 512 : 640) / Math.max(width, height),
+      (retryBlur ? 120 : 160) / facePixels,
+    ),
+  )
 }
 
 export async function captureFrameBurst(
@@ -88,14 +95,15 @@ export async function captureFrameBurst(
   signal: AbortSignal,
   eligible: () => boolean = () => true,
   onFrame?: (completed: number, total: number) => void,
-  blurryRetryFace?: { width: number; height: number },
+  targetFace?: { width: number; height: number },
+  retryBlur = false,
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
   const context = canvas.getContext('2d', { alpha: false })
   if (!context) throw new Error('Browser tidak mendukung capture gambar.')
   const frames: ArrayBuffer[] = []
-  const scale = captureScale(video.videoWidth, video.videoHeight, blurryRetryFace)
+  const scale = captureScale(video.videoWidth, video.videoHeight, targetFace, retryBlur)
   let previous = -1
   let nextCaptureAt = 0
   try {
@@ -115,7 +123,7 @@ export async function captureFrameBurst(
       nextCaptureAt = performance.now() + 100
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, 'image/jpeg', blurryRetryFace ? 0.9 : 0.8),
+        canvas.toBlob(resolve, 'image/jpeg', targetFace ? 0.9 : 0.8),
       )
       signal.throwIfAborted()
       if (!blob || blob.size > MAX_JPEG_BYTES)

@@ -1,4 +1,4 @@
-import type { NormalizedBox } from './faceBoxFit'
+import type { NormalizedBox, OverlayFace } from './faceBoxFit'
 
 // Visual guidance only. Server-side identity and quality gates remain mandatory.
 export function captureGuidance() {
@@ -96,5 +96,26 @@ export function cameraCue(reason?: string | null) {
       return 'Hadapkan wajah ke arah cahaya'
     default:
       return 'Tatap lensa · Memindai ulang otomatis'
+  }
+}
+
+// Visual approximation of recognition-core. The server sees the whole frame.
+export function foreground(faces: OverlayFace[], aspect: number) {
+  if (faces.length < 2) return { overlay: faces, targets: faces }
+  const size = (f: OverlayFace) => Math.min(f.width * aspect, f.height)
+  const primary = faces.reduce((a, b) => (size(a) >= size(b) ? a : b))
+  const separate = faces.every((f) => {
+    if (f === primary) return true
+    const dx = Math.min(primary.x + primary.width, f.x + f.width) - Math.max(primary.x, f.x)
+    const dy = Math.min(primary.y + primary.height, f.y + f.height) - Math.max(primary.y, f.y)
+    const smaller = Math.min(primary.width * primary.height, f.width * f.height)
+    return size(primary) >= 1.8 * size(f) && Math.max(dx, 0) * Math.max(dy, 0) < smaller / 2
+  })
+  return {
+    overlay: faces.map((f) => ({
+      ...f,
+      role: !separate ? 'ambiguous' : f === primary ? 'primary' : 'background',
+    })),
+    targets: separate ? [primary] : faces,
   }
 }

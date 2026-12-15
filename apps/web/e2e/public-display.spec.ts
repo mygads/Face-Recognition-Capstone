@@ -922,7 +922,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
         const jpeg = body!.subarray(8, 8 + body!.readUInt32BE(4))
         const sof = jpeg.indexOf(Buffer.from([0xff, 0xc0]))
         expect(sof).toBeGreaterThan(0)
-        expect(jpeg.readUInt16BE(sof + 7)).toBe(attempts === 2 ? 640 : 960)
+        expect(jpeg.readUInt16BE(sof + 7)).toBe(attempts === 2 ? 512 : 640)
         if (attempts === 1) {
           await route.fulfill({
             json: { attempt_id: 'synthetic-retry', outcome: 'retry', reason: 'frame_blurry' },
@@ -957,7 +957,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
       body: `self.addEventListener('message', ({data}) => {
       if(data.type === 'initialize') setTimeout(()=>self.postMessage({type:'ready',delegate:'CPU'}),850);
       if(data.type === 'frame') {
-        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true,landmarks:Array.from({length:478},(_,i)=>[.4+(i%13)/100,.4+(i%17)/100])}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        self.postMessage({type:'result',faces:[{x:.03,y:.1,width:.11,height:.12},{x:.25,y:.25,width:.5,height:.5,acceptable:true,landmarks:Array.from({length:478},(_,i)=>[.4+(i%13)/100,.4+(i%17)/100])}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
       }
     });`,

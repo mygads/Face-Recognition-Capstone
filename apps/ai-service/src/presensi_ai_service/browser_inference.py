@@ -392,7 +392,9 @@ class BrowserPool:
                 raise HTTPException(422, "invalid_burst") from exc
             runner.pipeline.matcher = gallery.matcher
             runner.pipeline.max_candidates = 2
-            runner.pipeline.require_single_face = True
+            # Use recognition-core foreground selection and track continuity.
+            # Ambiguous or overlapping faces still fail before matching.
+            runner.pipeline.require_single_face = False
             track_id = f"{data.station_id}:{data.session_id}:{data.attempt_id}"
             captured = datetime.now(UTC)
             decision = None
