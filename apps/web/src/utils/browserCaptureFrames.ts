@@ -119,7 +119,7 @@ async function waitForFreshFrame(video: HTMLVideoElement, previous: number, sign
 
 export function ensureCaptureEligible(signal: AbortSignal, eligible: () => boolean): void {
   signal.throwIfAborted()
-  if (!eligible()) throw new Error('Posisi wajah berubah. Ulangi pemindaian tanpa mengirim gambar.')
+  if (!eligible()) throw new Error('Posisi wajah berubah. Pemindaian dibatalkan.')
 }
 
 // Scale the whole image once per attempt. Keep bystanders visible to the server.

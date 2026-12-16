@@ -779,6 +779,42 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 })
+  // Simulate a proxy that accepts HTTP/2 but requires Content-Length on POST.
+  // Only synthetic camera pixels are used in this test.
+  await page.addInitScript(() => {
+    const entries = performance.getEntriesByType.bind(performance)
+    performance.getEntriesByType = (type) =>
+      type === 'navigation'
+        ? ([{ nextHopProtocol: 'h2' }] as PerformanceNavigationTiming[])
+        : entries(type)
+    const original = window.fetch.bind(window)
+    let pending: { url: string; bytes: Uint8Array } | undefined
+    window.fetch = async (request, init) => {
+      if (
+        request instanceof Request &&
+        request.method === 'POST' &&
+        request.url.includes('/attempts/')
+      ) {
+        if (request.redirect === 'error') {
+          const bytes = new Uint8Array(await request.arrayBuffer())
+          pending = { url: request.url, bytes }
+          return new Response(null, { status: 411 })
+        }
+        if (pending) {
+          const bytes = new Uint8Array(await request.clone().arrayBuffer())
+          if (
+            request.url === pending.url &&
+            pending.bytes.length === bytes.length &&
+            bytes.every((b, i) => b === pending!.bytes[i])
+          ) {
+            performance.mark('test-identical-retry')
+          }
+          pending = undefined
+        }
+      }
+      return original(request, init)
+    }
+  })
   const snapshot = {
     laboratory_id: 'lab-browser',
     laboratory_name: 'Lab Browser',
@@ -972,6 +1008,9 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   expect(initialHeight).toBeGreaterThan(0)
   await expect(page.getByText(/Pindai secara manual/)).toHaveCount(0)
   await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible()
+  expect(
+    await page.evaluate(() => performance.getEntriesByName('test-identical-retry').length),
+  ).toBe(1)
   await expect(page.getByRole('button', { name: 'Coba lagi', exact: true })).toHaveCount(0)
   await expect(page.locator('.live-hint')).toBeVisible()
   expect(await videoHeight()).toBe(initialHeight)

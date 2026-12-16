@@ -26,6 +26,17 @@ export function captureGuidance() {
         points.some(([px, py]) => px <= 0 || px >= 1 || py <= 0 || py >= 1))
     ) {
       reset()
+      if (points && points.length >= 400) {
+        const top = points.some(([, py]) => py <= 0)
+        const bottom = points.some(([, py]) => py >= 1)
+        const left = points.some(([px]) => px <= 0)
+        const right = points.some(([px]) => px >= 1)
+        if (!(top && bottom) && !(left && right)) {
+          if (bottom) return 'Dagu terpotong. Naikkan posisi wajah sedikit.'
+          if (top) return 'Dahi terpotong. Turunkan posisi wajah sedikit.'
+          return 'Geser wajah ke tengah layar.'
+        }
+      }
       return 'Mundur sedikit agar seluruh wajah terlihat.'
     }
     if (

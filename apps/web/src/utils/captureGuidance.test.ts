@@ -55,5 +55,20 @@ it('distinguishes mesh padding from a clipped face and allows a stable off-cente
   for (const t of [300, 600, 900]) g.update([f], t)
   expect(g.update([f], 1100)).toBe('')
   f.landmarks[0] = [0, 0.4]
-  expect(g.update([f], 1150)).toContain('Mundur')
+  expect(g.update([f], 1150)).toContain('tengah')
+})
+
+it('distinguishes a clipped chin or forehead from a face that fills the frame', () => {
+  const g = captureGuidance()
+  const landmarks = Array.from({ length: 478 }, () => [0.5, 0.7])
+  const f = { ...box, y: 0.53, height: 0.47, landmarks }
+  landmarks.fill([0.5, 1], 0, 4)
+  expect(g.update([f], 0)).toContain('Dagu')
+  expect(g.update([f], 1200)).toContain('Naikkan')
+  landmarks[4] = [0.5, 0]
+  expect(g.update([{ ...f, y: 0, height: 1 }], 1300)).toContain('Mundur')
+  landmarks.fill([0.5, 0.3], 0, 4)
+  expect(g.update([{ ...f, y: 0 }], 1400)).toContain('Turunkan')
+  expect(g.update([box], 1500)).toContain('Tahan')
+  expect(g.update([box], 1800)).toBe('')
 })
