@@ -174,15 +174,24 @@ async def review_enrollment_captures(
     principal: EnrollmentOperator,
     session: DbSession,
     response: Response,
+    additional: Annotated[bool, Form()] = False,
     processor: EnrollmentProcessor = Depends(configured_enrollment_processor),
 ) -> EnrollmentCaptureReviewResponse:
     _authorize_enrollment(session, principal, student_id)
     uploaded_frames = await _read_enrollment_captures(captures)
     processed = _process_enrollment_captures(processor, uploaded_frames)
     keyring = require_face_template_keyring()
-    _check_no_active_enrollment(session, student_id, processed)
+    existing = _check_enrollment_mode(
+        session, student_id, processed, keyring, additional
+    )
     duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
-    facts = processed.review_facts(duplicate_count)
+    if existing and duplicate_count:
+        raise ApiProblem(
+            409,
+            "additional_conflict",
+            "Acuan mirip siswa lain. Periksa identitas bersama petugas.",
+        )
+    facts = processed.review_facts(duplicate_count, existing)
     token, expires_at = issue_review_token(
         principal.id, student_id, uploaded_frames, facts
     )
@@ -229,6 +238,7 @@ async def confirm_enrollment_captures(
         str | None, Form(max_length=MAX_REVIEW_TOKEN_LENGTH)
     ] = None,
     confirmed: Annotated[bool, Form()] = False,
+    additional: Annotated[bool, Form()] = False,
     processor: EnrollmentProcessor = Depends(configured_enrollment_processor),
 ) -> EnrollmentCaptureResultResponse:
     if not confirmed or not review_token:
@@ -253,10 +263,18 @@ async def confirm_enrollment_captures(
 
     processed = _process_enrollment_captures(processor, uploaded_frames)
     keyring = require_face_template_keyring()
-    _check_no_active_enrollment(session, student_id, processed)
+    existing = _check_enrollment_mode(
+        session, student_id, processed, keyring, additional
+    )
     _lock_enrollment_model(session, processed)
     duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
-    facts = processed.review_facts(duplicate_count)
+    if existing and duplicate_count:
+        raise ApiProblem(
+            409,
+            "additional_conflict",
+            "Acuan mirip siswa lain. Periksa identitas bersama petugas.",
+        )
+    facts = processed.review_facts(duplicate_count, existing)
     receipt.assert_matches(facts)
     _authorize_enrollment(session, principal, student_id)
     receipt.assert_fresh()
@@ -323,7 +341,7 @@ class _ProcessedCaptures:
     chosen: list[EnrollmentFrameResult]
     frame_issues: list[ErrorDetail]
 
-    def review_facts(self, duplicate_count: int) -> ReviewFacts:
+    def review_facts(self, duplicate_count: int, existing: str) -> ReviewFacts:
         return ReviewFacts(
             model_name=self.model_name,
             model_version=self.model_version,
@@ -331,6 +349,7 @@ class _ProcessedCaptures:
             rejected_frames=self.rejected_frames,
             template_count=len(self.chosen),
             has_duplicate_warning=bool(duplicate_count),
+            existing_batch=existing,
         )
 
 
@@ -453,27 +472,83 @@ def _process_enrollment_captures(
     )
 
 
-def _check_no_active_enrollment(
-    session: Session, student_id: UUID, processed: _ProcessedCaptures
-) -> None:
-    if (
-        session.scalar(
-            select(FaceTemplate.id)
-            .where(
-                FaceTemplate.student_id == student_id,
-                FaceTemplate.model_name == processed.model_name,
-                FaceTemplate.model_version == processed.model_version,
-                FaceTemplate.revoked_at.is_(None),
-            )
-            .limit(1)
+def _check_enrollment_mode(
+    session: Session,
+    student_id: UUID,
+    processed: _ProcessedCaptures,
+    keyring: FaceTemplateKeyring,
+    additional: bool,
+) -> str:
+    rows = session.scalars(
+        select(FaceTemplate).where(
+            FaceTemplate.student_id == student_id,
+            FaceTemplate.model_name == processed.model_name,
+            FaceTemplate.model_version == processed.model_version,
+            FaceTemplate.revoked_at.is_(None),
         )
-        is not None
-    ):
+    ).all()
+    if not additional:
+        if rows:
+            raise ApiProblem(
+                409,
+                "templates_already_enrolled",
+                "Template aktif sudah ada. Gunakan tambah acuan atau daftar ulang.",
+            )
+        return ""
+    batches = {row.enrollment_batch_id for row in rows}
+    if len(batches) != 1:
         raise ApiProblem(
             409,
-            "templates_already_enrolled",
-            "Template aktif sudah ada. Cabut enrollment saat ini sebelum re-enroll.",
+            "additional_batch_limit",
+            "Tambahan hanya tersedia jika ada tepat satu kelompok acuan aktif.",
         )
+    threshold = _duplicate_threshold()
+    if threshold <= 0:
+        raise ApiProblem(
+            409,
+            "additional_unavailable",
+            "Konfigurasi pemeriksaan identitas belum siap.",
+        )
+    candidates = [f.embedding for f in processed.chosen if f.embedding is not None]
+    if not candidates or len(candidates) != len(processed.chosen):
+        raise ApiProblem(
+            409, "additional_unavailable", "Acuan baru tidak dapat diperiksa."
+        )
+    matched: set[int] = set()
+    for row in rows:
+        if (
+            row.embedding_ciphertext is None
+            or row.embedding_dimension is None
+            or row.encryption_key_id is None
+        ):
+            raise ApiProblem(
+                409, "additional_unavailable", "Acuan lama tidak dapat diperiksa."
+            )
+        try:
+            old = keyring.decrypt(
+                row.embedding_ciphertext,
+                dimension=row.embedding_dimension,
+                key_id=row.encryption_key_id,
+                template_id=row.id,
+                student_id=student_id,
+                model_name=row.model_name,
+                model_version=row.model_version,
+            )
+            for i, candidate in enumerate(candidates):
+                score = cosine_similarity(candidate, old)
+                if math.isfinite(score) and score >= threshold:
+                    matched.add(i)
+        except (BiometricCryptographyError, ValueError) as exc:
+            raise ApiProblem(
+                503, "face_template_unavailable", "Acuan lama tidak dapat diperiksa."
+            ) from exc
+    if len(matched) != len(candidates):
+        raise ApiProblem(
+            409,
+            "additional_identity_mismatch",
+            "Wajah belum cocok dengan acuan lama. Periksa siswa dan kamera.",
+        )
+    return str(next(iter(batches)))
 
 
 def _lock_enrollment_model(session: Session, processed: _ProcessedCaptures) -> None:
@@ -822,20 +897,7 @@ def _count_duplicate_lookalikes(
     new_embeddings: tuple[tuple[float, ...], ...],
 ) -> int:
     """Keep the global comparison, but only return the capped audit count."""
-    raw_threshold = os.getenv("PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD", "0.85")
-    try:
-        threshold = float(raw_threshold)
-    except ValueError as exc:
-        raise ApiProblem(
-            503, "duplicate_threshold_invalid", "Duplicate review threshold is invalid."
-        ) from exc
-    if not math.isfinite(threshold) or not -1 <= threshold <= 1:
-        raise ApiProblem(
-            503, "duplicate_threshold_invalid", "Duplicate review threshold is invalid."
-        )
-
-    # Do not select candidate names or student numbers. Student IDs are only
-    # used internally for decryption and deduplicating matched templates.
+    threshold = _duplicate_threshold()
     templates = session.scalars(
         select(FaceTemplate)
         .join(Student, Student.id == FaceTemplate.student_id)
@@ -879,3 +941,19 @@ def _count_duplicate_lookalikes(
         if current is None or similarity > current:
             max_by_student[template.student_id] = similarity
     return min(5, sum(score >= threshold for score in max_by_student.values()))
+
+
+def _duplicate_threshold() -> float:
+    raw_threshold = os.getenv("PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD", "0.85")
+    try:
+        threshold = float(raw_threshold)
+    except ValueError as exc:
+        raise ApiProblem(
+            503, "duplicate_threshold_invalid", "Duplicate review threshold is invalid."
+        ) from exc
+    if not math.isfinite(threshold) or not -1 <= threshold <= 1:
+        raise ApiProblem(
+            503, "duplicate_threshold_invalid", "Duplicate review threshold is invalid."
+        )
+
+    return threshold

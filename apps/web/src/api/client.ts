@@ -1204,9 +1204,14 @@ export async function listClassEnrollmentStatus(
   }, signal)
 }
 
-function enrollmentCaptureForm(studentId: string, captures: readonly Blob[]): FormData {
+function enrollmentCaptureForm(
+  studentId: string,
+  captures: readonly Blob[],
+  additional = false,
+): FormData {
   const body = new FormData()
   body.append('student_id', studentId)
+  if (additional) body.append('additional', 'true')
   captures.forEach((capture, index) => {
     body.append('captures', capture, `capture-${index + 1}.jpg`)
   })
@@ -1217,12 +1222,14 @@ export async function reviewEnrollmentCaptures(
   studentId: string,
   captures: readonly Blob[],
   signal: AbortSignal,
+  additional = false,
 ): Promise<EnrollmentCaptureReview> {
   return withJsonResponseDeadline(async (requestSignal) => {
     const result = await apiClient.POST('/api/v1/enrollments/captures/review', {
       body: enrollmentCaptureForm(
         studentId,
         captures,
+        additional,
       ) as unknown as components['schemas']['Body_review_enrollment_captures_api_v1_enrollments_captures_review_post'],
       signal: requestSignal,
       cache: 'no-store',
@@ -1235,8 +1242,9 @@ export async function confirmEnrollmentCaptures(
   studentId: string,
   captures: readonly Blob[],
   reviewToken: string,
+  additional = false,
 ): Promise<EnrollmentCaptureResult> {
-  const body = enrollmentCaptureForm(studentId, captures)
+  const body = enrollmentCaptureForm(studentId, captures, additional)
   body.append('review_token', reviewToken)
   body.append('confirmed', 'true')
   return withJsonResponseDeadline(async (signal) => {
@@ -1605,14 +1613,16 @@ export async function listPublicKioskScreens(laboratoryId: string): Promise<Publ
 export async function browserCaptureRequest<T>(
   path: string,
   method = 'GET',
-  body?: ArrayBuffer | Record<string, unknown>,
+  body?: ArrayBuffer | ReadableStream<Uint8Array> | Record<string, unknown>,
   signal?: AbortSignal,
   kioskGrant?: string,
 ): Promise<T> {
   const headers = new Headers()
   const token = kioskGrant ?? authHandlers.getAccessToken()
   if (token) headers.set('Authorization', 'Bearer ' + token)
-  if (body instanceof ArrayBuffer) headers.set('Content-Type', 'application/octet-stream')
+  const streaming = typeof ReadableStream !== 'undefined' && body instanceof ReadableStream
+  if (streaming || body instanceof ArrayBuffer)
+    headers.set('Content-Type', 'application/octet-stream')
   else if (body !== undefined) headers.set('Content-Type', 'application/json')
   const request = new Request(
     new URL(
@@ -1623,7 +1633,12 @@ export async function browserCaptureRequest<T>(
       method,
       headers,
       body:
-        body instanceof ArrayBuffer ? body : body === undefined ? undefined : JSON.stringify(body),
+        streaming || body instanceof ArrayBuffer
+          ? body
+          : body === undefined
+            ? undefined
+            : JSON.stringify(body),
+      ...(streaming ? { duplex: 'half', redirect: 'error' as const } : {}),
       signal,
       cache: 'no-store',
     },

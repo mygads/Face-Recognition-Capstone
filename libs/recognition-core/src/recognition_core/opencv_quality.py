@@ -46,8 +46,22 @@ class OpenCVFaceQualityAssessor:
         brightness = float(self._numpy.mean(gray))
         sharpness = float(self._cv2.Laplacian(gray, self._cv2.CV_64F).var())
         face_size = min(right - left, bottom - top)
+        # Equalize sampling density across cameras for diagnostics only.
+        # Never upscale small crops or silently reuse a native-pixel threshold.
+        normalized = gray
+        if face_size > 96 and math.isfinite(sharpness):
+            scale = 96 / face_size
+            normalized = self._cv2.resize(
+                gray, None, fx=scale, fy=scale, interpolation=self._cv2.INTER_AREA
+            )
+        normalized_sharpness = (
+            sharpness
+            if normalized is gray
+            else float(self._cv2.Laplacian(normalized, self._cv2.CV_64F).var())
+        )
         if not (
-            math.isfinite(brightness)
+            math.isfinite(normalized_sharpness)
+            and math.isfinite(brightness)
             and math.isfinite(sharpness)
             and math.isfinite(float(face_size))
         ):
@@ -82,6 +96,7 @@ class OpenCVFaceQualityAssessor:
             signals=(
                 ("face_size_px", float(face_size)),
                 ("sharpness", sharpness),
+                ("normalized_sharpness_96", normalized_sharpness),
                 ("brightness", brightness),
             ),
             reason_codes=tuple(reasons),

@@ -143,6 +143,29 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 - Core memeriksa kembali otorisasi dan roster sebelum commit idempoten.
   Receipt memenuhi kebijakan retensi yang berlaku.
 
+## Kamera kedua dan pemilihan frame
+
+Untuk siswa yang sudah terdaftar, petugas dapat memilih **Tambah acuan dari
+kamera lain** di Pendaftaran Wajah. Gunakan kamera kedua, periksa nama dan
+konfirmasi hasilnya. Maksimal dua batch aktif untuk model dan versi yang sama.
+Semua sampel terpilih harus cocok dengan acuan lama menggunakan ambang
+`PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD`. Jika ada kemiripan
+dengan siswa lain atau acuan lama berubah, proses ditolak. Acuan lama tetap
+tersedia. Uji ambang ini dengan pasangan lintas kamera sebelum operasional.
+
+Kiosk membandingkan detail wajah dan cahaya secara lokal untuk memilih
+frame utuh dalam setiap jendela pengambilan kecuali frame terakhir. Jika
+browser dan jalur HTTP/2 atau HTTP/3 mendukung, pengiriman dimulai saat
+frame pertama siap. Frame terakhir menunggu pemeriksaan posisi. Server
+memproses paket lengkap. Jika transport streaming gagal dengan status
+0, 411 atau 501 dan posisi masih memenuhi syarat, browser dapat mengirim
+ulang paket lengkap satu kali dengan ID percobaan yang sama.
+
+Ketajaman pada sisi pendek hingga 96 piksel di server adalah metrik
+diagnostik. Ambang lapangan tetap berlaku pada resolusi asli potongan wajah.
+Uji wajah asli dan serangan layar secara terpisah pada setiap jenis kamera.
+Jangan menurunkan ambang liveness hanya agar satu wajah lolos.
+
 ## Troubleshooting dan monitoring
 
 | Gejala | Tindakan |

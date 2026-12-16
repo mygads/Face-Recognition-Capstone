@@ -49,6 +49,7 @@ class ReviewFacts:
     rejected_frames: int
     template_count: int
     has_duplicate_warning: bool
+    existing_batch: str = ""
 
     def proof(self, key: bytes, batch_id: UUID) -> bytes:
         payload = json.dumps(
@@ -59,6 +60,7 @@ class ReviewFacts:
                 self.rejected_frames,
                 self.template_count,
                 self.has_duplicate_warning,
+                self.existing_batch,
             ),
             separators=(",", ":"),
             ensure_ascii=True,

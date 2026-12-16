@@ -1379,6 +1379,7 @@ describe('enrollment capture progress', () => {
         pendingStudent.id,
         api.reviewEnrollmentCaptures.mock.calls[0]?.[1],
         reviewResult.review_token,
+        false,
       )
       expect(wrapper.find('[data-testid="cancel-enrollment-review"]').exists()).toBe(false)
       expect(wrapper.get('[data-testid="enrollment-processing-status"]').text()).toContain(
@@ -2395,6 +2396,7 @@ describe('enrollment capture progress', () => {
         pendingStudent.id,
         [blob, blob, blob, blob],
         expect.any(AbortSignal),
+        false,
       )
     } finally {
       wrapper.unmount()

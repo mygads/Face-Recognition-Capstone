@@ -8,7 +8,7 @@ export function captureGuidance() {
   function reset() {
     anchor = undefined
   }
-  function update(faces: NormalizedBox[], now: number, aspect = 4 / 3) {
+  function update(faces: OverlayFace[], now: number, aspect = 4 / 3) {
     if (faces.length !== 1) {
       reset()
       return faces.length ? 'Pastikan hanya satu wajah terlihat.' : 'Arahkan wajah ke kamera.'
@@ -16,13 +16,17 @@ export function captureGuidance() {
     const { x, y, width, height } = faces[0]!
     const cx = x + width / 2
     const cy = y + height / 2
-    if (x <= 0 || y <= 0 || x + width >= 1 || y + height >= 1) {
+    // Mesh boxes include padding. Only reject a genuinely clipped contour.
+    const edge = x <= 0 || y <= 0 || x + width >= 1 || y + height >= 1
+    const points = faces[0]!.landmarks
+    if (
+      edge &&
+      (!points ||
+        points.length < 400 ||
+        points.some(([px, py]) => px <= 0 || px >= 1 || py <= 0 || py >= 1))
+    ) {
       reset()
       return 'Mundur sedikit agar seluruh wajah terlihat.'
-    }
-    if (Math.abs(cx - 0.5) > 0.23 || Math.abs(cy - 0.5) > 0.25) {
-      reset()
-      return 'Geser wajah ke tengah layar.'
     }
     if (
       !anchor ||
@@ -39,6 +43,8 @@ export function captureGuidance() {
     // Suggest distance during settling, without blocking valid higher-resolution captures.
     const span = Math.min(width * Math.max(1, aspect), height * Math.max(1, 1 / aspect))
     if (now - since < 950) {
+      if (Math.abs(cx - 0.5) > 0.23 || Math.abs(cy - 0.5) > 0.25)
+        return 'Geser wajah ke tengah layar.'
       if (span < 0.2) return 'Mendekat sedikit ke kamera.'
       if (span > 0.8) return 'Mundur sedikit dari kamera.'
     }

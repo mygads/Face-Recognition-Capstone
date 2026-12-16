@@ -2567,6 +2567,11 @@ export interface components {
              * @default false
              */
             confirmed: boolean;
+            /**
+             * Additional
+             * @default false
+             */
+            additional: boolean;
         };
         /** Body_confirm_enrollment_captures_api_v1_enrollments_captures_post */
         Body_confirm_enrollment_captures_api_v1_enrollments_captures_post: {
@@ -2584,6 +2589,11 @@ export interface components {
              * @default false
              */
             confirmed: boolean;
+            /**
+             * Additional
+             * @default false
+             */
+            additional: boolean;
         };
         /** Body_login_api_v1_auth_login_post */
         Body_login_api_v1_auth_login_post: {
@@ -2632,6 +2642,11 @@ export interface components {
             student_id: string;
             /** Captures */
             captures: string[];
+            /**
+             * Additional
+             * @default false
+             */
+            additional: boolean;
         };
         /** BrowserCaptureCapabilities */
         BrowserCaptureCapabilities: {

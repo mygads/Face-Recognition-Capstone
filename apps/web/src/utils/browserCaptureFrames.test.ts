@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
+  burstStream,
+  frameHint,
+  measureDetail,
   captureFrameBurst,
   captureScale,
   delay,
@@ -113,4 +116,29 @@ it('keeps full framing and scales down large faces, including portrait cameras',
   expect(captureScale(1280, 720, { width: 0.2, height: 0.4 })).toBeCloseTo(160 / 256)
   expect(captureScale(640, 480, { width: 0.5, height: 0.5 })).toBe(1)
   expect(captureScale(1920, 1080, { width: NaN, height: 0 })).toBe(0.5)
+})
+
+it('ranks a detailed crop above a flat field and gives exposure cues', () => {
+  const flat = new Uint8ClampedArray(96 * 96 * 4).fill(100)
+  const texture = flat.map((_, i) => (Math.floor(i / 4) % 2 ? 190 : 40))
+  expect(measureDetail(texture, 96).detail).toBeGreaterThan(measureDetail(flat, 96).detail)
+  expect(frameHint(measureDetail(flat, 96))).toContain('fokus')
+  expect(frameHint(measureDetail(flat.fill(20), 96))).toContain('redup')
+  expect(frameHint(measureDetail(flat.fill(250), 96))).toContain('terang')
+})
+
+it('streams the same binary packet, withholding the final image until validation', async () => {
+  const frames = [jpeg(1), jpeg(2), jpeg(3)]
+  const packed = packCaptureFrames(frames)
+  const stream = burstStream(3)
+  const reader = stream.body.getReader()
+  stream.push(frames[0])
+  stream.push(frames[1])
+  const chunks: number[] = []
+  for (let i = 0; i < 3; i++) chunks.push(...(await reader.read()).value!)
+  expect(chunks.length).toBeLessThan(packed.byteLength)
+  stream.finish(packed)
+  chunks.push(...(await reader.read()).value!)
+  expect((await reader.read()).done).toBe(true)
+  expect(chunks).toEqual([...new Uint8Array(packed)])
 })

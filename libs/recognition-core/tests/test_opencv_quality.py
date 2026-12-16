@@ -60,3 +60,20 @@ def test_quality_assessor_fails_closed_on_non_finite_sharpness() -> None:
     assert quality.score == 0.0
     assert quality.acceptable is False
     assert quality.reason_codes == ("quality_unavailable",)
+
+
+def test_normalized_detail_is_scale_stable_without_bypassing_quality() -> None:
+    image = numpy.random.default_rng(2).integers(0, 256, (96, 96, 3), dtype=numpy.uint8)
+
+    def measure(frame: numpy.ndarray) -> float:
+        size = frame.shape[0]
+        result = _assessor().assess(
+            frame,
+            FaceDetection(
+                box=BoundingBox(x=0, y=0, width=size, height=size), confidence=0.99
+            ),
+        )
+        return dict(result.signals)["normalized_sharpness_96"]
+
+    assert measure(image) == measure(image.repeat(2, 0).repeat(2, 1))
+    assert measure(numpy.zeros_like(image)) == 0

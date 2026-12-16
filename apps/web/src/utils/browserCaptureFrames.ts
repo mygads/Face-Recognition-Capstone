@@ -1,3 +1,58 @@
+import type { NormalizedBox } from './faceBoxFit'
+
+export function measureDetail(pixels: Uint8ClampedArray, width: number) {
+  const gray = new Float32Array(pixels.length / 4)
+  let sum = 0,
+    detail = 0
+  for (let i = 0; i < gray.length; i++) {
+    const value = pixels[i * 4] * 0.299 + pixels[i * 4 + 1] * 0.587 + pixels[i * 4 + 2] * 0.114
+    gray[i] = value
+    sum += value
+  }
+  for (let i = width + 1; i < gray.length - width - 1; i++) {
+    if (i % width === 0 || i % width === width - 1) continue
+    const lap = 4 * gray[i] - gray[i - 1] - gray[i + 1] - gray[i - width] - gray[i + width]
+    detail += lap * lap
+  }
+  return { brightness: sum / gray.length, detail: detail / gray.length }
+}
+
+export function cameraMeter() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 96
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  return (video: HTMLVideoElement, face: NormalizedBox) => {
+    if (!ctx || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return
+    const { x, y, width, height } = face
+    try {
+      ctx.drawImage(
+        video,
+        x * video.videoWidth,
+        y * video.videoHeight,
+        width * video.videoWidth,
+        height * video.videoHeight,
+        0,
+        0,
+        96,
+        96,
+      )
+      return measureDetail(ctx.getImageData(0, 0, 96, 96).data, 96)
+    } catch {
+      return
+    } finally {
+      ctx.clearRect(0, 0, 96, 96)
+    }
+  }
+}
+
+export function frameHint(sample?: ReturnType<typeof measureDetail>) {
+  if (!sample) return ''
+  if (sample.brightness < 55) return 'Wajah redup. Hadap ke arah cahaya.'
+  if (sample.brightness > 215) return 'Wajah terlalu terang. Hindari sorotan langsung.'
+  if (sample.detail < 20) return 'Tahan posisi agar kamera fokus.'
+  return ''
+}
+
 const MAX_JPEG_BYTES = 512 * 1024
 
 export function packCaptureFrames(frames: ArrayBuffer[]): ArrayBuffer {
@@ -97,12 +152,14 @@ export async function captureFrameBurst(
   onFrame?: (completed: number, total: number) => void,
   targetFace?: { width: number; height: number },
   retryBlur = false,
+  onChunk?: (frame: ArrayBuffer) => void,
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
   const context = canvas.getContext('2d', { alpha: false })
   if (!context) throw new Error('Browser tidak mendukung capture gambar.')
   const frames: ArrayBuffer[] = []
+  const meter = targetFace && 'x' in targetFace && 'y' in targetFace ? cameraMeter() : undefined
   const scale = captureScale(video.videoWidth, video.videoHeight, targetFace, retryBlur)
   let repeats = 0
   let previous = -1
@@ -123,6 +180,25 @@ export async function captureFrameBurst(
       // Match the 100 ms observation interval used by browser inference.
       nextCaptureAt = performance.now() + 100
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      // Keep one full frame per window. Compare only local face detail, never identity.
+      if (meter && targetFace && frames.length < count - 1) {
+        const first = meter(video, targetFace as NormalizedBox)
+        if (first) {
+          await delay(48, signal)
+          ensureCaptureEligible(signal, eligible)
+          if (video.currentTime > previous) {
+            const next = meter(video, targetFace as NormalizedBox)
+            if (
+              next &&
+              next.detail > first.detail &&
+              Math.abs(next.brightness - 128) <= Math.abs(first.brightness - 128) + 12
+            ) {
+              previous = video.currentTime
+              context.drawImage(video, 0, 0, canvas.width, canvas.height)
+            }
+          }
+        }
+      }
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, 'image/jpeg', targetFace ? 0.9 : 0.8),
       )
@@ -144,6 +220,7 @@ export async function captureFrameBurst(
       }
       frames.push(encoded)
       signal.throwIfAborted()
+      if (frames.length < count) onChunk?.(encoded)
       onFrame?.(frames.length, count)
     }
     ensureCaptureEligible(signal, eligible)
@@ -152,5 +229,68 @@ export async function captureFrameBurst(
     canvas.width = 0
     canvas.height = 0
     frames.length = 0
+  }
+}
+
+// HTTP/1 and browsers that serialize streams as text keep the ordinary binary POST.
+export function canStreamCapture() {
+  if (typeof ReadableStream === 'undefined' || typeof Request === 'undefined') return false
+  const connection = performance.getEntriesByType('navigation')[0] as
+    PerformanceNavigationTiming | undefined
+  if (!['h2', 'h3'].includes(connection?.nextHopProtocol ?? '')) return false
+  try {
+    let read = false
+    const init = {
+      method: 'POST',
+      body: new ReadableStream({
+        start(c) {
+          c.close()
+        },
+      }),
+      get duplex() {
+        read = true
+        return 'half'
+      },
+    }
+    const req = new Request(location.href, init)
+    return read && !req.headers.has('Content-Type')
+  } catch {
+    return false
+  }
+}
+
+export function burstStream(count: number) {
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  let offset = 4
+  let cancelled = false
+  const body = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c
+      const header = new Uint8Array(4)
+      new DataView(header.buffer).setUint32(0, count)
+      c.enqueue(header)
+    },
+    cancel() {
+      cancelled = true
+    },
+  })
+  return {
+    body,
+    push(frame: ArrayBuffer) {
+      if (cancelled) return
+      const chunk = new Uint8Array(frame.byteLength + 4)
+      new DataView(chunk.buffer).setUint32(0, frame.byteLength)
+      chunk.set(new Uint8Array(frame), 4)
+      offset += chunk.length
+      controller.enqueue(chunk)
+    },
+    finish(bytes: ArrayBuffer) {
+      if (cancelled) return
+      controller.enqueue(new Uint8Array(bytes, offset))
+      controller.close()
+    },
+    abort() {
+      if (!cancelled) controller.error(new Error('Capture cancelled'))
+    },
   }
 }

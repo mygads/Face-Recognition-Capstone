@@ -47,3 +47,13 @@ it('only guides the clearly separated foreground regardless of detection order',
   expect(foreground([box, { ...far, x: 0.4, y: 0.4 }], 4 / 3).targets).toHaveLength(2)
   expect(foreground([box, { ...box, x: 0.02 }], 9 / 16).targets).toHaveLength(2)
 })
+
+it('distinguishes mesh padding from a clipped face and allows a stable off-center face', () => {
+  const g = captureGuidance()
+  const f = { ...box, x: 0, landmarks: Array.from({ length: 478 }, () => [0.1, 0.4]) }
+  expect(g.update([f], 0)).toContain('tengah')
+  for (const t of [300, 600, 900]) g.update([f], t)
+  expect(g.update([f], 1100)).toBe('')
+  f.landmarks[0] = [0, 0.4]
+  expect(g.update([f], 1150)).toContain('Mundur')
+})

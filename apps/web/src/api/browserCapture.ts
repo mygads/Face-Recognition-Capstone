@@ -38,7 +38,7 @@ export const closeCaptureLease = (leaseId: string, kioskGrant?: string) =>
 export const sendCaptureAttempt = (
   leaseId: string,
   attemptId: string,
-  bytes: ArrayBuffer,
+  bytes: ArrayBuffer | ReadableStream<Uint8Array>,
   signal?: AbortSignal,
   kioskGrant?: string,
 ) =>

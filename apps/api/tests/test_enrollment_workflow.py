@@ -1065,3 +1065,56 @@ def test_revoke_reason_is_validated_and_saved_only_in_audit(
         )
         assert audit is not None and audit.entity_id == batch
         assert audit.after_state is not None and audit.after_state["reason"] == reason
+
+
+def test_additional_batch_requires_review_of_same_student_and_preserves_original(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+) -> None:
+    factory, _ = enrollment_runtime
+    files = _captures()
+    token = _review(files).json()["review_token"]
+    assert _confirm(token, files).status_code == 201
+    assert _review(files).status_code == 409
+    data = {"student_id": str(TARGET_STUDENT_ID), "additional": "true"}
+    review = _request("POST", CAPTURE_PATH + "/review", data=data, files=files)
+    assert review.status_code == 200
+    data.update(review_token=review.json()["review_token"], confirmed="true")
+    for _ in range(2):
+        assert (
+            _request(
+                "POST", CAPTURE_PATH + "/confirm", data=data, files=files
+            ).status_code
+            == 201
+        )
+    with factory() as session:
+        rows = session.scalars(
+            select(FaceTemplate).where(FaceTemplate.revoked_at.is_(None))
+        ).all()
+        assert len(rows) == 8
+        assert len({r.enrollment_batch_id for r in rows}) == 2
+    assert (
+        _request("POST", CAPTURE_PATH + "/review", data=data, files=files).status_code
+        == 409
+    )
+
+
+def test_additional_rejects_foreign_face_and_mode_switch(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, _ = enrollment_runtime
+    files = _captures()
+    token = _review(files).json()["review_token"]
+    assert _confirm(token, files).status_code == 201
+    data = {"student_id": str(TARGET_STUDENT_ID), "additional": "true"}
+    token = _request("POST", CAPTURE_PATH + "/review", data=data, files=files).json()[
+        "review_token"
+    ]
+    assert _confirm(token, files).status_code == 409
+    monkeypatch.setattr(enrollment_templates, "cosine_similarity", lambda *_args: 0.0)
+    data.update(review_token=token, confirmed="true")
+    result = _request("POST", CAPTURE_PATH + "/confirm", data=data, files=files)
+    assert result.status_code == 409
+    assert result.json()["error"]["code"] == "additional_identity_mismatch"
+    with factory() as session:
+        assert len(session.scalars(select(FaceTemplate)).all()) == 4

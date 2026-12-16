@@ -17,7 +17,15 @@ import {
   type CaptureLease,
   type CaptureReceipt,
 } from '../api/browserCapture'
-import { captureFrameBurst, delay, ensureCaptureEligible } from '../utils/browserCaptureFrames'
+import {
+  cameraMeter,
+  frameHint,
+  burstStream,
+  canStreamCapture,
+  captureFrameBurst,
+  delay,
+  ensureCaptureEligible,
+} from '../utils/browserCaptureFrames'
 import { foreground, cameraCue, captureGuidance, retryGuidance } from '../utils/captureGuidance'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
@@ -164,6 +172,10 @@ const armed = ref(true)
 let lastBlur = false
 const guidance = captureGuidance()
 const positionHint = ref('')
+const detailMeter = cameraMeter()
+const qualityHint = ref('')
+let measuredAt = 0
+let allowStreaming = true
 const absent = ref(0)
 // The worker already bounds its rate and keeps a single frame in flight.
 // Use the shared visual budget rather than forcing four landmark updates per second.
@@ -556,18 +568,42 @@ async function scan() {
         capturePercent.value = 0
         scanStage.value = 'Memindai wajah'
         notice.value = 'Tatap kamera dan tahan posisi sebentar.'
-        const bytes = await captureFrameBurst(
-          video.value,
-          current.frames_per_attempt ?? 5,
-          signal,
-          eligible,
-          (done, total) => {
-            if (active === generation) updateProgress(done, total)
-          },
-          landmarks.state.value === 'ready' ? selection.value.targets[0] : undefined,
-          retryBlur,
-        )
-        ensureCaptureEligible(signal, eligible)
+        const count = current.frames_per_attempt ?? 5
+        const upload = allowStreaming && canStreamCapture() ? burstStream(count) : null
+        let pending: Promise<{ value: CaptureReceipt } | { error: unknown }> | undefined
+        let bytes: ArrayBuffer
+        try {
+          bytes = await captureFrameBurst(
+            video.value,
+            current.frames_per_attempt ?? 5,
+            signal,
+            eligible,
+            (done, total) => {
+              if (active === generation) updateProgress(done, total)
+            },
+            landmarks.state.value === 'ready' ? selection.value.targets[0] : undefined,
+            retryBlur,
+            upload
+              ? (frame) => {
+                  upload.push(frame)
+                  pending ??= sendCaptureAttempt(
+                    current.id,
+                    attempt,
+                    upload.body,
+                    signal,
+                    grant,
+                  ).then(
+                    (value) => ({ value }),
+                    (error) => ({ error }),
+                  )
+                }
+              : undefined,
+          )
+          ensureCaptureEligible(signal, eligible)
+        } catch (err) {
+          upload?.abort()
+          throw err
+        }
         capturePercent.value = null
         scanStage.value = 'Memverifikasi wajah'
         notice.value = 'Tunggu konfirmasi presensi.'
@@ -575,7 +611,23 @@ async function scan() {
         try {
           submitted = true
           receiptUnresolved = true
-          result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
+          if (upload && pending) {
+            upload.finish(bytes)
+            const response = await pending
+            if ('error' in response) {
+              allowStreaming = false
+              // Some HTTP/2 proxies reject streaming POST. Retry the identical
+              // packet once under the same idempotency key while still eligible.
+              const failure = response.error
+              if (
+                !(failure instanceof ApiError) ||
+                ![0, 411, 501].includes(failure.status) ||
+                !eligible()
+              )
+                throw failure
+              result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
+            } else result = response.value
+          } else result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
         } catch (err) {
           signal.throwIfAborted()
           if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
@@ -714,6 +766,12 @@ function prepareNextParticipant() {
 }
 
 watch(landmarks.faces, () => {
+  const face = selection.value.targets[0]
+  if (!enabled.value || faceCount.value !== 1 || !video.value || !face) qualityHint.value = ''
+  else if (!scanning.value && performance.now() - measuredAt > 180) {
+    measuredAt = performance.now()
+    qualityHint.value = frameHint(detailMeter(video.value, face))
+  }
   if (props.previewOnly && enabled.value) {
     if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
       if (previewController || previewReceipt.value) clearIdentityPreview(true)
@@ -1138,7 +1196,9 @@ onBeforeUnmount(() => {
                 ? 'Arahkan wajah ke kamera'
                 : cameraCue(receipt?.reason)
           }}</template>
-          <template v-else>{{ help }}</template>
+          <template v-else>{{
+            qualityHint && positionHint === 'Tahan posisi sebentar.' ? qualityHint : help
+          }}</template>
         </div>
       </div>
       <aside class="capture-result" aria-live="polite" :class="{ success: receiptSuccess }">
@@ -1147,6 +1207,11 @@ onBeforeUnmount(() => {
           <h2>{{ kioskContext || 'Presensi Praktikum' }}</h2>
           <p v-if="kioskStats">{{ kioskStats }}</p>
         </div>
+        <small
+          v-if="qualityHint && !receiptSuccess && !scanning && !needsManualRetry"
+          class="quality-cue"
+          >{{ qualityHint }}</small
+        >
         <p class="eyebrow">
           {{ enabled ? 'KAMERA AKTIF' : starting ? 'MENYIAPKAN KAMERA' : 'KAMERA NONAKTIF' }}
         </p>

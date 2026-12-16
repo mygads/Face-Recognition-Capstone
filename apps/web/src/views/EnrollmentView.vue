@@ -198,6 +198,27 @@ const pendingRevokeRefresh = ref<{
 const showRevokeConfirm = ref(false)
 const revokeReason = ref('')
 const identityConfirmed = ref(false)
+const additionalFor = ref('')
+const addingReference = computed(
+  () =>
+    !!selectedStudentId.value &&
+    selectedStudentId.value === additionalFor.value &&
+    selectedStudent.value?.template_status === 'enrolled',
+)
+const canAddReference = computed(
+  () => new Set(activeTemplates.value.map((item) => item.enrollment_batch_id)).size === 1,
+)
+watch(
+  selectedStudentId,
+  () => {
+    additionalFor.value = ''
+  },
+  { flush: 'sync' },
+)
+function toggleAdditional() {
+  additionalFor.value = addingReference.value ? '' : selectedStudentId.value
+  resetCapture()
+}
 const pageError = ref<string | null>(null)
 const pageMessage = ref<string | null>(null)
 const isLoadingClasses = ref(false)
@@ -222,7 +243,9 @@ const selectedStudent = computed(
 )
 const showCaptureCamera = computed(
   () =>
-    (cameraSource.value === 'lab' || selectedStudent.value?.template_status !== 'enrolled') &&
+    (addingReference.value ||
+      cameraSource.value === 'lab' ||
+      selectedStudent.value?.template_status !== 'enrolled') &&
     (capturePhase.value === 'ready' ||
       capturePhase.value === 'countdown' ||
       capturePhase.value === 'capturing'),
@@ -1145,7 +1168,7 @@ async function startEnrollment(): Promise<void> {
   const student = selectedStudent.value
   if (
     !student ||
-    student.template_status === 'enrolled' ||
+    (student.template_status === 'enrolled' && !addingReference.value) ||
     isLoading.value ||
     isSelectionLocked.value ||
     capturePhase.value !== 'ready' ||
@@ -1219,7 +1242,12 @@ async function startEnrollment(): Promise<void> {
     stopLocalPreview()
     const abort = new AbortController()
     reviewAbort = abort
-    const review = await reviewEnrollmentCaptures(student.id, captures, abort.signal)
+    const review = await reviewEnrollmentCaptures(
+      student.id,
+      captures,
+      abort.signal,
+      addingReference.value,
+    )
     if (currentFlow !== flowVersion) return
     if (
       review.student_id !== student.id ||
@@ -1374,7 +1402,14 @@ async function verifyEnrollmentStatus(): Promise<void> {
       return
     }
     students.value = roster
-    enrollmentVerification.value = student.template_status === 'enrolled' ? 'active' : 'not_active'
+    if (addingReference.value) {
+      const active = await listFaceTemplates(student.id, controller.signal)
+      if (!isCurrent()) return
+      enrollmentVerification.value =
+        new Set(active.map((item) => item.enrollment_batch_id)).size > 1 ? 'active' : 'not_active'
+    } else
+      enrollmentVerification.value =
+        student.template_status === 'enrolled' ? 'active' : 'not_active'
   } catch (error) {
     if (!isCurrent()) return
     captureError.value =
@@ -1417,7 +1452,12 @@ async function confirmReviewedEnrollment(): Promise<void> {
   const currentFlow = ++flowVersion
   const previousOutcomeUnknown = confirmationUncertain.value
   try {
-    const result = await confirmEnrollmentCaptures(review.student_id, captures, review.review_token)
+    const result = await confirmEnrollmentCaptures(
+      review.student_id,
+      captures,
+      review.review_token,
+      addingReference.value,
+    )
     if (currentFlow !== flowVersion) return
     if (
       result.student_id !== review.student_id ||
@@ -1428,6 +1468,7 @@ async function confirmReviewedEnrollment(): Promise<void> {
       throw new EnrollmentCaptureError('Hasil simpan tidak cocok dengan hasil pemeriksaan.')
     }
     clearReview()
+    additionalFor.value = ''
     captureResult.value = result
     students.value = students.value.map((item) =>
       item.id === review.student_id ? { ...item, template_status: result.template_status } : item,
@@ -2097,7 +2138,10 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             >
           </section>
           <p
-            v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
+            v-if="
+              capturePhase === 'ready' &&
+              (addingReference || selectedStudent.template_status !== 'enrolled')
+            "
             id="enrollment-save-notice"
             class="st-alert"
             data-testid="enrollment-save-notice"
@@ -2107,7 +2151,10 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             jika sekolah sudah mengizinkan pendaftaran siswa ini.
           </p>
           <label
-            v-if="capturePhase === 'ready' && selectedStudent.template_status !== 'enrolled'"
+            v-if="
+              capturePhase === 'ready' &&
+              (addingReference || selectedStudent.template_status !== 'enrolled')
+            "
             class="enrollment-view__confirm"
             data-testid="enrollment-identity-check"
           >
@@ -2398,6 +2445,21 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               Muat ulang status pencabutan
             </UiButton>
             <UiButton
+              v-if="capturePhase === 'ready' && canAddReference"
+              type="button"
+              variant="secondary"
+              :disabled="isLoadingTemplates || isRevoking || !!pendingRevokeRefresh"
+              data-testid="add-reference"
+              @click="toggleAdditional"
+            >
+              {{ addingReference ? 'Batalkan tambahan' : 'Tambah acuan dari kamera lain' }}
+            </UiButton>
+            <p v-if="addingReference">
+              Acuan lama tetap aktif. Gunakan kamera kedua dan pastikan siswa yang sama berada di
+              depan kamera.
+            </p>
+            <UiButton
+              v-if="!addingReference"
               variant="secondary"
               type="button"
               data-testid="revoke-enrollment-template"
@@ -2478,7 +2540,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
             v-if="
               capturePhase === 'ready' &&
               selectedStudent &&
-              selectedStudent.template_status !== 'enrolled'
+              (addingReference || selectedStudent.template_status !== 'enrolled')
             "
             variant="primary"
             type="button"
