@@ -1210,7 +1210,7 @@ onBeforeUnmount(() => {
             capturePercent === null ? scanStage + '…' : 'Tahan posisi · ' + displayPercent + '%'
           }}</template>
           <template v-else-if="receiptSuccess"
-            >✓ Sudah absen · {{ receipt?.student_name }}</template
+            >✓ Sudah tercatat · {{ receipt?.student_name }}</template
           >
           <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
           <template v-else-if="retryAt">{{

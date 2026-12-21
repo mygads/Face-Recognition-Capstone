@@ -750,9 +750,9 @@ describe('session roster overview', () => {
     await wrapper.get('[data-testid^="show-status-"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Absen (1)')
+    expect(wrapper.text()).toContain('Alpha (1)')
     expect(wrapper.text()).toContain('Belum tercatat (0)')
-    expect(wrapper.text()).toContain('Absen')
+    expect(wrapper.text()).toContain('Alpha')
   })
 
   it.each([
@@ -1178,7 +1178,7 @@ describe('session close confirmation', () => {
     expect(closeButton.text()).toBe('Tutup sesi')
     await closeButton.trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('1 siswa yang belum tercatat akan dihitung absen dalam rekap')
+    expect(wrapper.text()).toContain('1 siswa yang belum tercatat akan berstatus Alpha dalam rekap')
     const closeDialog = wrapper.get('[role="dialog"]').text().replace(/\s+/g, ' ')
     expect(closeDialog).toContain('Koreksi Sesi Tertutup')
     expect(closeDialog).toContain('Alasan wajib diisi')

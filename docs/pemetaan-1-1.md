@@ -14,7 +14,7 @@ fakultas: 21 halaman/26 path guarded, 18 permission, 18 router, 24 migrasi,
 24 tabel, 92 path OpenAPI, gate 491 pytest + 103 vitest).
 
 Sebelumnya 2026-11-10 (sesi 7: G1+G2 beres terverifikasi live — modal konfirmasi
-buka sesi (admin: buka→tutup→Riwayat, unmarked 10→absen) + gating aksi sesi/jadwal per izin
+buka sesi (admin: buka→tutup→Riwayat, unmarked 10→Alpha) + gating aksi sesi/jadwal per izin
 (budi operate: Buka/Tutup ada, Manual/Koreksi disembunyikan + catatan izin; cabut operate:
 mode pantau, tanpa Buka + catatan izin; jadwal: tanpa +Tambah/Ubah + note baca-saja);
 grant operate dicabut/dikembalikan atomik; data UAT dihapus via DB (sesi+jadwal HAPUS,
@@ -156,8 +156,8 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
    manual memakai `opened_at`. Menit tampil = sejak awal efektif; detail
    memuat selisih terhadap toleransi. Angka detik untuk perbandingan,
    pembulatan konsisten di layar + ekspor. Tutup manual 2-langkah
-   ("N belum tercatat akan menjadi absen") / otomatis di akhir jadwal;
-   record final unik per sesi+siswa. Sesi berjalan: "Belum Tercatat" ≠ absen.
+   ("N belum tercatat akan menjadi Alpha") / otomatis di akhir jadwal;
+   record final unik per sesi+siswa. Sesi berjalan: "Belum Tercatat" ≠ Alpha.
 2. **Manual-mark**: sesi aktif + anggota roster + belum ada record + izin
    `attendance_manual`; `occurred_at` opsional (tidak default ke waktu klik;
    tanpa jam = tampil tanpa durasi). Setelah tutup → guru/aslab berwenang
@@ -166,7 +166,7 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
    guru/aslab berwenang memperbarui catatan sesi kewenangannya langsung dari
    roster/laporan tanpa antrean admin; setiap perubahan tercatat di audit
    sebelum/sesudah, termasuk waktu datang yang diketahui, terpisah dari
-   waktu catatan disimpan. Tanpa record = absen turunan hanya untuk sesi tertutup
+   waktu catatan disimpan. Tanpa record = Alpha turunan hanya untuk sesi tertutup
    (sesi aktif memakai tandai manual).
 
 4. **Kiosk**: admin pairing device+lab + PIN sekali tampil → layar `/presensi`
@@ -181,7 +181,7 @@ publik, bukti `/tmp/uat/nw-*.png`): semua halaman di atas memakai shell
    fetch (query `?token=` hanya fallback EventSource lawas); snapshot default
    ringan (`students: []`). Preview lintas-host butuh tahap lanjutan
    (proxy/relay + token pendek per-device); loopback hanya host sama.
-5. **EWS**: watchlist absen/terlambat per ambang policy → detail sesi pemicu
+5. **EWS**: watchlist Alpha/terlambat per ambang policy → detail sesi pemicu
    → catatan tindak lanjut (`Terbuka/Selesai`, penulis, waktu); koreksi
    disetujui mengubah agregat; catatan lama tetap terbaca walau siswa keluar
    watchlist. Agregat laboran hanya menghitung pertemuan dalam cakupannya

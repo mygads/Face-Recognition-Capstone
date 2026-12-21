@@ -2280,7 +2280,7 @@ onBeforeUnmount(() => {
           >
             {{
               spotlight?.already_recorded
-                ? 'Terdeteksi kembali. Sudah absen.'
+                ? 'Terdeteksi kembali. Sudah tercatat.'
                 : spotlight
                   ? `Presensi dikonfirmasi. Status: ${spotlight.status === 'late' ? 'terlambat' : 'hadir'}.`
                   : kioskResultTitle
@@ -2331,7 +2331,7 @@ onBeforeUnmount(() => {
             <UiBadge :tone="spotlight.status === 'late' ? 'late' : 'present'">
               {{
                 spotlight.already_recorded
-                  ? 'SUDAH ABSEN'
+                  ? 'SUDAH TERCATAT'
                   : spotlight.status === 'late'
                     ? 'TERLAMBAT'
                     : 'HADIR'

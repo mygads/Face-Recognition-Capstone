@@ -1027,7 +1027,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     () => performance.getEntriesByName('presensi.face-to-confirmation')[0]?.duration,
   )
   expect(endToEnd! - duration!).toBeGreaterThanOrEqual(240)
-  await expect(page.locator('.live-hint.confirmed')).toContainText('Sudah absen')
+  await expect(page.locator('.live-hint.confirmed')).toContainText('Sudah tercatat')
   await expect
     .poll(() =>
       page

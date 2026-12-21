@@ -5,7 +5,7 @@ describe('attendanceStatus', () => {
   it('menerjemahkan status kehadiran', () => {
     expect(attendanceStatusLabel('present')).toBe('Hadir')
     expect(attendanceStatusLabel('late')).toBe('Terlambat')
-    expect(attendanceStatusLabel('absent')).toBe('Absen')
+    expect(attendanceStatusLabel('absent')).toBe('Alpha')
     expect(attendanceStatusLabel('excused')).toBe('Izin')
     expect(attendanceStatusLabel('not_recorded')).toBe('Belum tercatat')
     expect(attendanceStatusLabel(null)).toBe('Belum tercatat')

@@ -175,7 +175,7 @@ onBeforeUnmount(() => {
         v-if="atRisk && !loadErrors.ews"
         label="Ambang EWS"
         :value="`${atRisk.absence_pct_threshold}% / ${atRisk.late_count_threshold}×`"
-        caption="Persentase absen / jumlah terlambat"
+        caption="Persentase Alpha / jumlah keterlambatan"
         tone="warning"
       />
     </div>
@@ -300,7 +300,7 @@ onBeforeUnmount(() => {
               />
             </label>
             <label class="st-field"
-              ><span>Ambang absen (%)</span>
+              ><span>Ambang Alpha (%)</span>
               <UiInput
                 v-model.number="ewsForm.absence_pct_threshold"
                 type="number"

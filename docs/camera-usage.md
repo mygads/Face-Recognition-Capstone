@@ -31,7 +31,7 @@ bisa memilih kamera browsernya sendiri saat enrollment.
   observasi agent memenuhi syarat.
   Nama singkat pada pemindaian ulang hanya tampil sebentar setelah Core
   mengonfirmasi presensi wajah yang sudah tercatat pada sesi dan kamera yang
-  sama. Status **Sudah absen** tidak menambah catatan atau mengubah jam hadir.
+  sama. Status **Sudah tercatat** tidak menambah catatan atau mengubah jam hadir.
 - **Pendaftaran wajah / Preview kamera staf:** bisa menampilkan mesh sebagai
   panduan visual di browser. Mesh tidak menentukan hasil pendaftaran atau
   presensi. Jika video berjalan tetapi mesh tidak tersedia, cek status model

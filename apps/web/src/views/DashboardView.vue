@@ -158,7 +158,7 @@ function labDeviceCount(labName: string): number {
 function atRiskReason(row: AtRiskStudentRow): string {
   if (row.reasons.includes('sering_terlambat'))
     return `Terlambat ${row.late_count}x dari ${row.total_sessions} sesi`
-  return `Absen ${row.absent_count}x dari ${row.total_sessions} sesi`
+  return `Alpha ${row.absent_count} kali dari ${row.total_sessions} sesi`
 }
 
 function jakartaDateInputValue(): string {
@@ -496,7 +496,7 @@ onMounted(load)
               </p>
             </div>
             <div>
-              <p class="st-kpi__label">Absen</p>
+              <p class="st-kpi__label">Alpha</p>
               <p class="st-kpi__value" data-testid="report-absent">
                 {{ attendanceSummary.absent_count }}
               </p>
@@ -583,7 +583,7 @@ onMounted(load)
                   <p class="st-listrow__title">Perbarui kehadiran langsung</p>
                   <p class="st-listrow__desc">
                     Guru dan laboran yang berizin dapat mengubah status hadir, terlambat, izin, atau
-                    absen langsung dari detail sesi.
+                    Alpha langsung dari detail sesi.
                   </p>
                 </div>
                 <UiButton variant="text" @click="go('/app/sessions')">Ke Sesi</UiButton>
@@ -609,7 +609,9 @@ onMounted(load)
               <div class="st-listrow">
                 <div>
                   <p class="st-listrow__title">EWS: {{ atRisk.length }} siswa melewati ambang</p>
-                  <p class="st-listrow__desc">Pantau keterlambatan dan absen berulang.</p>
+                  <p class="st-listrow__desc">
+                    Pantau siswa yang sering terlambat atau berstatus Alpha.
+                  </p>
                 </div>
                 <UiButton variant="text" @click="go('/app/ews')">Lihat EWS</UiButton>
               </div>

@@ -51,7 +51,7 @@ export const PERMISSION_META: Record<
   ews_read: {
     group: 'Laporan dan EWS',
     label: 'Lihat EWS',
-    hint: 'Watchlist absen/terlambat sesuai cakupan.',
+    hint: 'Pantau siswa berstatus Alpha atau terlambat sesuai penugasan.',
   },
   ews_follow_up: {
     group: 'Laporan dan EWS',

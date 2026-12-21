@@ -3,7 +3,7 @@
 export function attendanceStatusLabel(status: string | null | undefined): string {
   if (status === 'present') return 'Hadir'
   if (status === 'late') return 'Terlambat'
-  if (status === 'absent') return 'Absen'
+  if (status === 'absent') return 'Alpha'
   if (status === 'excused') return 'Izin'
   return 'Belum tercatat'
 }

@@ -1854,7 +1854,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
       </div>
       <template v-else-if="closeRoster">
         <div class="st-alert st-alert--error" role="alert">
-          {{ closeUnmarked }} siswa yang belum tercatat akan dihitung absen dalam rekap.
+          {{ closeUnmarked }} siswa yang belum tercatat akan berstatus Alpha dalam rekap.
         </div>
         <h3 class="st-section">Perkiraan rekap akhir · {{ closeRoster.length }} siswa</h3>
         <div class="st-grid3">
@@ -1864,7 +1864,7 @@ async function submitManualMark(entry: SessionRosterEntry): Promise<void> {
           <UiCard title="Terlambat"
             ><p class="st-kpi">{{ closeLate }}<small> Siswa</small></p></UiCard
           >
-          <UiCard title="Absen"
+          <UiCard :title="attendanceStatusLabel('absent')"
             ><p class="st-kpi">{{ closeAbsent }}<small> Siswa</small></p></UiCard
           >
           <UiCard title="Izin"

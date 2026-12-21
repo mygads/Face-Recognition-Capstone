@@ -34,7 +34,7 @@ Data: lab LAB-RPL1 + LAB-FIS; kelas XII-RPL-1 (10 siswa NIS 20260101–10) +
 XII-TKJ-1 (8 siswa NIS 20260201–08); jadwal mengikuti jam jalan (mulai-30 mnt s/d +2 jam, maks 23:59);
 device `edge-pc-rpl-01` + `stb-fis-01`; sesi RPL AKTIF (5 event face-recognition
 + 1 ambiguous + manual present/late/excused/absent + 1 belum tercatat) dan sesi
-TKJ DITUTUP (4 present + 1 late + 1 excused + 2 absen otomatis); PIN layar `1234`
+TKJ DITUTUP (4 present + 1 late + 1 excused + 2 Alpha otomatis); PIN layar `1234`
 di kedua lab; Budi ditugaskan ke 2 lab + 4 grant (`schedule_read`,
 `session_view`, `session_operate`, `reports_read`); Dewi mode otomatis, Agus manual;
 1 EWS follow-up; 1 koreksi approved (contoh).
@@ -146,7 +146,7 @@ Bukti di `/tmp/uat/` (prefix `adm-`, `dewi-`, `agus-`, `budi-`, `nolab-`, `pub-`
   prefill `student_number=20260207`) → enrollment → camera-preview
   (pemilih Lab→Device) → attendance-policy → audit (kolom Detail expand
   Sebelum/Sesudah JSON, `adm-audit-expand.png`) → tutup sesi 2-langkah
-  ("1 belum tercatat akan menjadi absen", `adm-close-confirm.png`;
+  ("1 belum tercatat akan menjadi Alpha", `adm-close-confirm.png`;
   dibatalkan agar sesi tetap aktif) → detail sesi RPL (badge tunggal
   "Terlambat · 10 menit", tanpa ganda).
 - DEWI (RPL, otomatis): dashboard → my-classes (hanya RPL) → sesi RPL OK →

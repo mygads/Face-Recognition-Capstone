@@ -222,7 +222,7 @@ describe('EWS detail isolation', () => {
     expect(api.listAttendanceReportRows).not.toHaveBeenCalled()
     expect(detail.text()).toContain('Rincian sesi membutuhkan izin Lihat Laporan.')
     expect(detail.text()).toContain('Catatan Alfa')
-    expect(detail.text()).not.toContain('Tidak ada catatan absen atau terlambat')
+    expect(detail.text()).not.toContain('Tidak ada catatan Alpha atau terlambat')
     wrapper.unmount()
   })
 
@@ -268,7 +268,7 @@ describe('EWS detail isolation', () => {
     betaSessions.resolve({ items: [] })
     await flushPromises()
     expect(detail.text()).toContain('Riwayat tindak lanjut belum dapat dimuat.')
-    expect(detail.text()).toContain('Tidak ada catatan absen atau terlambat')
+    expect(detail.text()).toContain('Tidak ada catatan Alpha atau terlambat')
     expect(detail.text()).not.toContain('Belum ada catatan tindak lanjut.')
     wrapper.unmount()
   })

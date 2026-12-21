@@ -399,7 +399,7 @@ describe('report filter permissions', () => {
       })
       await flushPromises()
       expect(wrapper.text().includes('Perbarui di Sesi Presensi')).toBe(show)
-      expect(wrapper.get('[role="note"]').text()).toContain('1 catatan berstatus absen')
+      expect(wrapper.get('[role="note"]').text()).toContain('1 catatan berstatus Alpha')
       expect(wrapper.get('[role="note"]').text()).not.toContain('guru/aslab')
       wrapper.unmount()
     },

@@ -1513,9 +1513,9 @@ describe('DisplayView sinyal agent lokal', () => {
       es.emit('snapshot', update)
       await w.vm.$nextTick()
       expect(w.get('[data-testid="display-spotlight"]').text()).toContain('Siswa S.')
-      expect(w.get('[data-testid="display-spotlight"]').text()).toContain('SUDAH ABSEN')
+      expect(w.get('[data-testid="display-spotlight"]').text()).toContain('SUDAH TERCATAT')
       expect(w.get('[data-testid="display-live-status"]').text()).toBe(
-        'Terdeteksi kembali. Sudah absen.',
+        'Terdeteksi kembali. Sudah tercatat.',
       )
       await vi.advanceTimersByTimeAsync(3000)
       es.emit('snapshot', { ...update, server_time: new Date().toISOString() })

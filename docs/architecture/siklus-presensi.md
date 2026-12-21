@@ -96,7 +96,7 @@ tombol tandai manual per siswa yang belum tercatat.
 
 `POST /api/v1/attendance/corrections` (`ATTENDANCE_CORRECT`; guru/laboran
 sesuai scope+grant): kasus (a) record ada → `attendance_record_id` +
-`corrected_status`; kasus (b) pasangan sesi+siswa tanpa record (absen turunan,
+`corrected_status`; kasus (b) pasangan sesi+siswa tanpa record (Alpha turunan,
 hanya sesi tutup — sesi aktif → 409 `session_still_active`, pakai tandai
 manual). `previous_status` otomatis, `reason` wajib, awal `pending` + audit;
 salah-identitas memakai `incident_ref` bersama (2 keputusan atomik). Satu
@@ -120,7 +120,7 @@ Setujui/Tolak + validasi client).
 Semantik baris dari `session_students` (snapshot; nama/NIS + kelas/lab dari
 jadwal sesi; sesi cancelled dikecualikan). Baris ber-record memakai status
 record; tanpa record = `not_recorded` saat sesi aktif, `absent` setelah sesi
-ditutup (siswa in-progress tidak dilaporkan absen dini). `total_rows`
+ditutup (siswa in-progress tidak dilaporkan Alpha dini). `total_rows`
 menghitung student×sesi.
 
 Akses: ADMIN semua jadwal; TEACHER (`REPORTS_READ`) dibatasi jadwal miliknya
@@ -136,19 +136,19 @@ laporan; record recognition tidak punya note).
 `GET /api/v1/reports/attendance/at-risk` mengagregasi roster
 `session_students` + `attendance_records` dalam jendela hari (batas lokal
 `timezone_name`, default `Asia/Jakarta`) menjadi daftar pantauan per siswa:
-`total_sesi` (sesi status `cancelled` dikecualikan), `absen` (status `absent`
+`total_sesi` (sesi status `cancelled` dikecualikan), `Alpha` (status `absent`
 pada sesi closed, atau tanpa record pada sesi closed), `terlambat`,
 `absence_pct`, `last_absent_at`, dan `reasons` (`tingkat_absen` bila
 `absence_pct >=` ambang, `sering_terlambat` bila `late_count >=` ambang).
-Sesi masih open (`not_recorded`) tidak dihitung absen agar sesi berjalan tidak
-memflag siswanya; `excused` tidak dihitung absen. Ambang efektif = parameter
+Sesi masih open (`not_recorded`) tidak dihitung Alpha agar sesi berjalan tidak
+memflag siswanya; `excused` tidak dihitung Alpha. Ambang efektif = parameter
 query bila dikirim, bila tidak = kebijakan tersimpan; respons selalu
 menggemakan ambang + revisi policy agar dasar flagging transparan.
-Waktu `generated_at` juga menjadi batas penutupan untuk penghitungan absen
-dan bukti absen di panel detail; sesi yang baru ditutup setelah batas itu
+Waktu `generated_at` juga menjadi batas penutupan untuk penghitungan Alpha
+dan bukti Alpha di panel detail; sesi yang baru ditutup setelah batas itu
 tidak ikut. Sesi tertutup lama tanpa `closed_at` memakai waktu buka sebagai
-cadangan. `last_absent_at` memakai waktu penutupan sesi absen terakhir,
-termasuk absen yang dikoreksi manual, bukan waktu koreksi disimpan.
+cadangan. `last_absent_at` memakai waktu penutupan sesi Alpha terakhir,
+termasuk Alpha yang dikoreksi manual, bukan waktu koreksi disimpan.
 Batas waktu ini tidak memulihkan versi lama catatan presensi yang
 kemudian dikoreksi. Nama, nomor siswa, dan kelas diambil bersama dari
 snapshot roster sesi terbaru yang masuk filter dan cakupan pembaca; riwayat

@@ -4,7 +4,7 @@ Idempoten: aman dijalankan ulang (get-or-create + lewati event/mark yang
 sudah tercatat). Alur: bootstrap admin -> ganti sandi -> akun guru/laboran
 -> lab/kelas/siswa -> jadwal demo (window ikut jam jalan) -> device +
 kredensial -> sesi RPL AKTIF (campuran present/manual/late/excused/absent +
-1 unrecorded) -> sesi TKJ DITUTUP (ada absen otomatis) -> heartbeat Online.
+1 unrecorded) -> sesi TKJ DITUTUP (ada Alpha otomatis) -> heartbeat Online.
 
 Jalankan dengan stack dev menyala:
   python3 scripts/seed-demo.py
@@ -474,11 +474,11 @@ for sid, status, note in [
 check("manual-mark + catatan (sisanya sudah ada)", True)
 # sis_rpl[9] Sinta Maharani = belum tercatat (demo tombol manual guru)
 
-# 8. sesi TKJ: 4 event + 1 late + 1 excused, lalu TUTUP -> 2 absen otomatis
+# 8. sesi TKJ: 4 event + 1 late + 1 excused, lalu TUTUP -> 2 Alpha otomatis
 sess_b = sesi_untuk_sched(sched_tkj["id"], ("closed",))
 if sess_b:
     print("INFO sesi TKJ sudah ditutup:", sess_b["id"])
-    check("sesi TKJ ditutup (2 absen otomatis)", True)
+    check("sesi TKJ ditutup (2 Alpha otomatis)", True)
 else:
     sess_b = buka_sesi(T_AGUS, sched_tkj["id"])
     check("sesi TKJ aktif", sess_b.get("status") in ("active", "manual_override"))
@@ -501,7 +501,7 @@ else:
         ).status_code in (200, 201)
     r = c.post(f"/api/v1/sessions/{sess_b['id']}/close", headers=T_AGUS)
     assert r.status_code in (200, 201), r.text[:200]
-    check("sesi TKJ ditutup (2 absen otomatis)", True)
+    check("sesi TKJ ditutup (2 Alpha otomatis)", True)
 
 
 # 9. Fitur baru: display PIN, penugasan laboran, hak opsional, mode guru, EWS, koreksi

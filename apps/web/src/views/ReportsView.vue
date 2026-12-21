@@ -593,7 +593,7 @@ onMounted(async () => {
         :progress="(summary.late_count / Math.max(1, summary.total_rows)) * 100"
       />
       <UiStat
-        label="Absen"
+        :label="attendanceStatusLabel('absent')"
         :value="summary.absent_count"
         :caption="`${pct(summary.absent_count, summary.total_rows)} dari total`"
         tone="danger"
@@ -605,9 +605,9 @@ onMounted(async () => {
     <div v-if="summary && summary.absent_count > 0" class="st-notice st-notice--info" role="note">
       <span class="st-material-icon st-notice__icon" aria-hidden="true">info</span>
       <div class="st-notice__text">
-        <strong>Catatan kehadiran berstatus absen</strong>
+        <strong>Alpha (tidak hadir tanpa keterangan)</strong>
         <p>
-          {{ summary.absent_count }} catatan berstatus absen. Petugas yang memiliki izin dapat
+          {{ summary.absent_count }} catatan berstatus Alpha. Petugas yang memiliki izin dapat
           memperbaruinya melalui Sesi Presensi.
         </p>
       </div>

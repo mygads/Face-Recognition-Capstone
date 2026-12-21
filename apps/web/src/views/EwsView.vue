@@ -15,6 +15,7 @@ import {
   type EwsFollowUp,
 } from '../api/client'
 import { useAuthStore } from '../stores/auth'
+import { attendanceStatusLabel } from '../utils/attendanceStatus'
 import { formatDateTime } from '../utils/dateFormat'
 import UiAvatar from '../components/ui/UiAvatar.vue'
 import UiBadge from '../components/ui/UiBadge.vue'
@@ -403,7 +404,7 @@ onBeforeUnmount(() => {
       </template>
     </UiPageHeader>
     <p v-if="page" class="st-table__muted" data-testid="ews-thresholds">
-      Periode pantau: {{ page.effective_window_days }} hari · ambang absen
+      Periode pantau: {{ page.effective_window_days }} hari · ambang Alpha
       {{ page.effective_absence_pct_threshold }}% · ambang terlambat
       {{ page.effective_late_count_threshold }} kali
     </p>
@@ -423,9 +424,9 @@ onBeforeUnmount(() => {
         tone="warning"
       />
       <UiStat
-        label="Ambang ketidakhadiran (absen)"
+        label="Ambang Alpha (tanpa keterangan)"
         :value="`≥ ${page.effective_absence_pct_threshold}%`"
-        caption="Persentase absen dalam jendela pantau"
+        caption="Persentase Alpha selama periode pantau"
         tone="danger"
       />
       <UiStat
@@ -491,13 +492,13 @@ onBeforeUnmount(() => {
               >
                 {{
                   page && st.absence_pct >= page.effective_absence_pct_threshold
-                    ? 'Akumulasi Absen'
+                    ? 'Akumulasi Alpha'
                     : 'Akumulasi Terlambat'
                 }}
               </UiBadge>
             </td>
             <td class="st-table__mono">
-              {{ st.absence_pct }}% absen · {{ st.late_count }} kali terlambat
+              {{ st.absence_pct }}% Alpha · {{ st.late_count }} kali terlambat
             </td>
             <td>
               <UiBadge
@@ -569,7 +570,7 @@ onBeforeUnmount(() => {
             <UiBadge :tone="riskTone">{{ riskLabel }}</UiBadge>
           </div>
           <p v-if="selectedRow" class="st-table__muted">
-            {{ selectedRow.absent_count }} kali absen · {{ selectedRow.late_count }} kali terlambat
+            {{ selectedRow.absent_count }} kali Alpha · {{ selectedRow.late_count }} kali terlambat
             dari {{ selectedRow.total_sessions }} sesi terpantau.
           </p>
         </div>
@@ -618,12 +619,12 @@ onBeforeUnmount(() => {
                 </p>
               </div>
               <UiBadge :tone="row.status === 'absent' ? 'absent' : 'late'">{{
-                row.status === 'absent' ? 'Absen' : 'Terlambat'
+                attendanceStatusLabel(row.status)
               }}</UiBadge>
             </li>
           </ol>
           <p v-else class="st-table__muted">
-            Tidak ada catatan absen atau terlambat dalam periode pantau.
+            Tidak ada catatan Alpha atau terlambat dalam periode pantau.
           </p>
         </div>
         <div class="st-ewssec">
