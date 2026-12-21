@@ -84,6 +84,14 @@ _REPORT_ROW_ORDER = (
     SessionStudent.student_id,
 )
 
+_EXPORT_STATUS_LABELS: dict[ReportStatus, str] = {
+    "present": "Hadir",
+    "late": "Terlambat",
+    "absent": "Alpha",
+    "excused": "Izin",
+    "not_recorded": "Belum tercatat",
+}
+
 EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("session_opened_at", "Waktu sesi"),
     ("student_number", "NIS/NISN"),
@@ -620,6 +628,12 @@ def list_attendance_report_records(
     )
 
 
+def _export_values(row: AttendanceReportRow) -> dict[str, object]:
+    values = row.model_dump()
+    values["status"] = _EXPORT_STATUS_LABELS[row.status]
+    return values
+
+
 def _spreadsheet_value(value: object) -> str | int | float | None:
     if value is None:
         return None
@@ -671,7 +685,7 @@ def export_attendance_report(
         writer = csv.writer(stream)
         writer.writerow([label for _, label in EXPORT_COLUMNS])
         for row in rows:
-            values = row.model_dump()
+            values = _export_values(row)
             writer.writerow(
                 [_spreadsheet_value(values[key]) for key, _ in EXPORT_COLUMNS]
             )
@@ -685,7 +699,7 @@ def export_attendance_report(
     sheet = workbook.create_sheet("Presensi")
     sheet.append([label for _, label in EXPORT_COLUMNS])
     for row in rows:
-        values = row.model_dump()
+        values = _export_values(row)
         sheet.append([_xlsx_value(values[key]) for key, _ in EXPORT_COLUMNS])
     output = BytesIO()
     workbook.save(output)

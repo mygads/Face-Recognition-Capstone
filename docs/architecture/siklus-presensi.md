@@ -127,6 +127,9 @@ Akses: ADMIN semua jadwal; TEACHER (`REPORTS_READ`) dibatasi jadwal miliknya
 di summary, halaman, dan ekspor. Default 25 baris, maks 100; indeks B-tree
 `opened_at`. Ekspor `.../export?format=csv|xlsx` (maks 50.000 baris): CSV
 UTF-8 BOM, nilai berawalan penanda formula diberi apostrof anti-eksekusi.
+Kolom `Status` pada CSV dan XLSX mengikuti label di halaman laporan. Nilainya
+Hadir, Terlambat, Alpha, Izin, atau Belum tercatat. Filter dan respons JSON
+tetap memakai kode `present`, `late`, `absent`, `excused`, atau `not_recorded`.
 Ekspor hanya label presensi/jadwal — tanpa skor, embedding, image, kredensial.
 Kolom `Catatan` memuat `note` manual-mark guru (baris JSON + CSV/XLSX + UI
 laporan; record recognition tidak punya note).

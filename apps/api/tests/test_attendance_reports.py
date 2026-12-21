@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, time, timedelta
 from io import BytesIO, StringIO
@@ -393,6 +393,7 @@ def test_teacher_report_is_limited_to_owned_schedules(
     assert {row[session_column] for row in export_rows[1:]} == {str(SESSION_A_ID)}
 
 
+@pytest.mark.parametrize("report_database", ["sqlite", "postgresql"], indirect=True)
 def test_csv_and_xlsx_exports_use_report_fixture_safely(
     report_database: sessionmaker[Session],
 ) -> None:
@@ -412,6 +413,16 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
     assert len(csv_rows) == 5
     name_column = csv_rows[0].index("Nama siswa")
     assert any(row[name_column].startswith("'=") for row in csv_rows[1:])
+    expected_statuses = {
+        "S-001": "Hadir",
+        "S-002": "Belum tercatat",
+        "S-003": "Terlambat",
+        "S-004": "Alpha",
+    }
+    assert {
+        row[csv_rows[0].index("NIS/NISN")]: row[csv_rows[0].index("Status")]
+        for row in csv_rows[1:]
+    } == expected_statuses
 
     xlsx_response = request(
         f"/api/v1/reports/attendance/export?{common}&format=xlsx", admin
@@ -426,6 +437,51 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
     assert len(workbook_rows) == 5
     xlsx_name_column = workbook_rows[0].index("Nama siswa")
     assert any(str(row[xlsx_name_column]).startswith("'=") for row in workbook_rows[1:])
+    assert {
+        row[workbook_rows[0].index("NIS/NISN")]: row[workbook_rows[0].index("Status")]
+        for row in workbook_rows[1:]
+    } == expected_statuses
+
+
+@pytest.mark.parametrize("report_database", ["sqlite", "postgresql"], indirect=True)
+@pytest.mark.parametrize("export_format", ["csv", "xlsx"])
+@pytest.mark.parametrize(
+    ("status", "label"), [("absent", "Alpha"), ("excused", "Izin")]
+)
+def test_filtered_manual_status_uses_display_label_only_in_downloads(
+    report_database: sessionmaker[Session], export_format: str, status: str, label: str
+) -> None:
+    with report_database.begin() as db:
+        db.add(
+            AttendanceRecord(
+                session_id=SESSION_B_ID,
+                student_id=STUDENT_D_ID,
+                status=status,
+                source="manual",
+                recorded_at=datetime(2026, 9, 24, 2, 45, tzinfo=UTC),
+                note="absent",
+            )
+        )
+    teacher = principal(RoleCode.TEACHER, TEACHER_B_ID)
+    base = "/api/v1/reports/attendance"
+    filters = f"starts_on=2026-09-01&ends_on=2026-09-30&status={status}"
+    records = request(f"{base}/records?{filters}", teacher).json()["items"]
+    assert [record["status"] for record in records] == [status]
+    download = request(f"{base}/export?{filters}&format={export_format}", teacher)
+    assert download.status_code == 200
+    header: Sequence[object]
+    row: Sequence[object]
+    if export_format == "csv":
+        header, row = csv.reader(StringIO(download.text.lstrip("\ufeff")))
+    else:
+        workbook = load_workbook(BytesIO(download.content), read_only=True)
+        try:
+            sheet = workbook["Presensi"]
+            header, row = sheet.iter_rows(values_only=True)
+        finally:
+            workbook.close()
+    assert row[header.index("Status")] == label
+    assert row[header.index("Catatan")] == "absent"
 
 
 def test_xlsx_export_can_write_pasted_page_break_without_losing_rows(
