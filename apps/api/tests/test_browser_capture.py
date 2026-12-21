@@ -583,15 +583,57 @@ def test_identity_preview_can_run_with_no_attendance_session_open(
         assert session is not None
         session.status = "closed"
         session.closed_at = datetime.now(UTC)
-    monkeypatch.setattr(browser_capture, "request_inference", _fake)
+        db.execute(delete(SessionStudent))
+
+    def infer(**kwargs: Any) -> InternalDecision:
+        assert kwargs["session_id"] != SESSION_ID
+        assert len(kwargs["templates_loader"]()) == 2
+        return _fake(**kwargs)
+
+    monkeypatch.setattr(browser_capture, "request_inference", infer)
     result = client.post(
         ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
     )
     assert result.status_code == 200, result.text
     assert result.json()["outcome"] == "verified"
+    assert result.json()["student_number"] == "STUDENT-RUNTIME"
+    assert result.json()["student_name"]
+    assert result.json()["class_names"]
     with factory() as db:
+        assert db.query(BrowserCaptureLease).count() == 0
         assert db.query(AttendanceRecord).count() == 0
         assert db.query(RecognitionEvent).count() == 0
+
+
+def test_preview_retry_only_returns_safe_guidance(
+    preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _, _ = preview_admin
+
+    def reject(**kwargs: Any) -> InternalDecision:
+        return _fake(**kwargs).model_copy(
+            update={"accepted": False, "student_id": None, "reason": reason}
+        )
+
+    monkeypatch.setattr(browser_capture, "request_inference", reject)
+    for reason, cue in (
+        ("no_roster_match", "no_roster_match"),
+        ("frame_blurry", "frame_blurry"),
+        ("liveness_below_threshold", "face_not_verified"),
+        ("awaiting_consensus", "face_not_verified"),
+    ):
+        response = client.post(
+            ROOT + "/identity-preview?supervised=true", content=BODY, headers=BINARY
+        )
+        assert response.status_code == 200
+        assert response.json() == {
+            "outcome": "retry",
+            "reason": cue,
+            "student_name": None,
+            "student_number": None,
+            "class_names": [],
+        }
 
 
 def test_camera_feedback_safe_on_retry_and_replay(

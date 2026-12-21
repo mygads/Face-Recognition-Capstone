@@ -1,5 +1,11 @@
 import { it, expect } from 'vitest'
-import { foreground, cameraCue, captureGuidance, retryGuidance } from './captureGuidance'
+import {
+  foreground,
+  cameraCue,
+  captureGuidance,
+  previewGuidanceText,
+  retryGuidance,
+} from './captureGuidance'
 const box = { x: 0.35, y: 0.3, width: 0.3, height: 0.4 }
 it('waits for a stable face and resets after motion, a second person or a gap', () => {
   const g = captureGuidance()
@@ -34,6 +40,10 @@ it('suggests distance on portrait and landscape without locking out a steady sub
   }
 })
 it('does not claim that a student is unregistered', () => {
+  expect(previewGuidanceText('no_roster_match')).toContain('acuan')
+  expect(previewGuidanceText('no_roster_match')).not.toContain('sesi')
+  expect(previewGuidanceText('face_not_verified')).toContain('belum terverifikasi')
+  expect(previewGuidanceText('liveness_below_threshold')).toBe(previewGuidanceText(null))
   expect(retryGuidance('no_roster_match', true)).toContain('daftar sesi')
   expect(cameraCue('no_roster_match')).toContain('daftar sesi')
   expect(cameraCue('face_not_verified')).not.toContain('daftar sesi')

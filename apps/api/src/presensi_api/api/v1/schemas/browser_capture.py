@@ -48,6 +48,7 @@ class BrowserCaptureReceipt(ApiSchema):
 
 class BrowserIdentityPreviewResponse(ApiSchema):
     outcome: Literal["verified", "retry", "busy"]
+    reason: str | None = None
     student_name: str | None = None
     student_number: str | None = None
     class_names: list[str] = Field(default_factory=list)

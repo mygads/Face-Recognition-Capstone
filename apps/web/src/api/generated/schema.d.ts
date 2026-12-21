@@ -2749,6 +2749,8 @@ export interface components {
              * @enum {string}
              */
             outcome: "verified" | "retry" | "busy";
+            /** Reason */
+            reason?: string | null;
             /** Student Name */
             student_name?: string | null;
             /** Student Number */

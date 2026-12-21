@@ -524,7 +524,10 @@ test('authorized identity preview requests verification only with consent and ne
     expect(route.request().postDataBuffer()?.readUInt32BE(0)).toBe(5)
     requestTimes.push(Date.now())
     if (attempts === 1)
-      return route.fulfill({ headers: { 'X-Preview-Interval': '2' }, json: { outcome: 'retry' } })
+      return route.fulfill({
+        headers: { 'X-Preview-Interval': '2' },
+        json: { outcome: 'retry', reason: 'frame_blurry' },
+      })
     if (attempts === 2)
       return route.fulfill({
         status: 429,
@@ -545,8 +548,11 @@ test('authorized identity preview requests verification only with consent and ne
   expect(attempts).toBe(0)
   await page.getByTestId('identity-preview-toggle').check()
   await expect(page.getByTestId('identity-preview-wait')).toBeVisible({ timeout: 15000 })
+  await expect(page.getByTestId('identity-preview-result')).toContainText('Gambar buram')
+  await expect(page.getByText(/Tidak perlu membuka sesi/)).toBeVisible()
   await expect.poll(() => attempts, { timeout: 15000 }).toBe(2)
   await expect(page.getByTestId('identity-preview-wait')).toBeVisible()
+  await expect(page.getByTestId('identity-preview-result')).toContainText('dijeda sementara')
   await page.getByTestId('identity-preview-toggle').uncheck()
   await expect(page.getByTestId('identity-preview-wait')).toHaveCount(0)
   await page.getByTestId('identity-preview-toggle').check()

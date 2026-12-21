@@ -886,7 +886,9 @@ def identity_preview(
         if gallery.revision != revision:
             raise ApiProblem(409, "gallery_changed", "Galeri berubah. Coba lagi.")
         if not result.accepted or result.student_id is None:
-            return BrowserIdentityPreviewResponse(outcome="retry")
+            return BrowserIdentityPreviewResponse(
+                outcome="retry", reason=capture_feedback(result.reason)
+            )
         if not any(row.student_id == result.student_id for row in gallery.templates):
             raise ApiProblem(409, "preview_scope_changed", "Identitas di luar cakupan.")
         student = db.get(Student, result.student_id)

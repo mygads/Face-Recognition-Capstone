@@ -26,7 +26,13 @@ import {
   delay,
   ensureCaptureEligible,
 } from '../utils/browserCaptureFrames'
-import { foreground, cameraCue, captureGuidance, retryGuidance } from '../utils/captureGuidance'
+import {
+  foreground,
+  cameraCue,
+  captureGuidance,
+  previewGuidanceText,
+  retryGuidance,
+} from '../utils/captureGuidance'
 import { retryExplicitBusy } from '../utils/browserCaptureRetry'
 
 const props = defineProps<{
@@ -283,7 +289,9 @@ async function scanIdentityPreview() {
     faceCount.value === 1
   scanning.value = true
   previewArmed = false
+  const retryBlur = previewReceipt.value?.reason === 'frame_blurry'
   previewReceipt.value = null
+  previewWait.value = 0
   capturePercent.value = 0
   previewMessage.value = 'Tahan posisi sebentar.'
   try {
@@ -296,6 +304,7 @@ async function scanIdentityPreview() {
         if (epoch === previewEpoch) updateProgress(done, total)
       },
       selection.value.targets[0],
+      retryBlur,
     )
     ensureCaptureEligible(signal, eligible)
     capturePercent.value = null
@@ -312,14 +321,14 @@ async function scanIdentityPreview() {
         ? ''
         : result.outcome === 'busy'
           ? 'Menunggu giliran. Kamera tetap aktif.'
-          : 'Tatap lensa. Pemeriksaan diulang otomatis.'
+          : previewGuidanceText(result.reason)
   } catch (err) {
     if (epoch === previewEpoch && !signal.aborted) {
       if (err instanceof ApiError && err.status === 429) {
         pausePreview(err.retryAfterSeconds ?? 60)
         previewWait.value = Math.ceil((previewQuotaUntil - performance.now()) / 1000)
         previewRetryAt = previewQuotaUntil
-        previewMessage.value = ''
+        previewMessage.value = 'Pemeriksaan dijeda sementara.'
         previewGuidance.reset()
         return
       }
@@ -792,7 +801,8 @@ watch(landmarks.faces, () => {
   if (props.previewOnly && enabled.value) {
     if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
       previewWait.value = 0
-      if (previewController || previewReceipt.value) clearIdentityPreview(true)
+      if (previewController || previewReceipt.value || previewMessage.value)
+        clearIdentityPreview(true)
       previewGuidance.reset()
       if (faceCount.value === 0) {
         previewAbsent++
@@ -802,8 +812,8 @@ watch(landmarks.faces, () => {
       previewAbsent = 0
       const now = performance.now()
       previewWait.value =
-        previewAgreed.value && !scanning.value && previewReceipt.value?.outcome !== 'verified'
-          ? Math.max(0, Math.ceil((previewQuotaUntil - now) / 1000))
+        previewAgreed.value && !scanning.value && (previewArmed || previewRetryAt > 0)
+          ? Math.max(0, Math.ceil((Math.max(previewQuotaUntil, previewRetryAt) - now) / 1000))
           : 0
       if (previewRetryAt && now >= previewRetryAt && !scanning.value) {
         previewArmed = true
@@ -1277,7 +1287,7 @@ onBeforeUnmount(() => {
           >
             Pengenalan wajah belum siap. Hubungi petugas.
           </p>
-          <p v-if="previewReceipt?.outcome !== 'verified'">
+          <p v-if="previewReceipt?.outcome !== 'verified' && !previewMessage">
             {{
               landmarks.state.value === 'ready'
                 ? faceCount === 1
@@ -1301,21 +1311,28 @@ onBeforeUnmount(() => {
               <p class="student-name">{{ previewReceipt.student_name }}</p>
               <p>{{ previewReceipt.student_number }}</p>
               <p>{{ previewReceipt.class_names?.join(', ') }}</p>
-              <small>Hasil pemeriksaan terakhir. Tidak mencatat presensi.</small>
+              <small>Hasil pemeriksaan terakhir</small>
             </template>
             <p v-else-if="!identityPreviewReady && !capabilityLoading">
               Pengenalan identitas belum diaktifkan. Kamera tetap dapat diuji.
             </p>
             <p v-else-if="identityPreviewReady && !previewAgreed">
-              Identitas diperiksa otomatis setelah persetujuan.
+              Centang persetujuan untuk memeriksa identitas.
             </p>
-            <p v-else-if="previewWait" data-testid="identity-preview-wait">
-              Kamera aktif. Periksa otomatis dalam {{ previewWait }} detik.
-            </p>
-            <template v-else-if="previewMessage">
-              <p>{{ previewMessage }}</p>
+            <template v-else>
+              <p v-if="previewMessage">{{ previewMessage }}</p>
+              <p v-if="previewWait" class="st-table__muted" data-testid="identity-preview-wait">
+                Coba lagi otomatis dalam {{ previewWait }} detik.
+              </p>
               <button
-                v-if="!scanning && !previewReceipt && faceCount === 1 && previewAgreed"
+                v-else-if="
+                  previewMessage &&
+                  !scanning &&
+                  !previewReceipt &&
+                  faceCount === 1 &&
+                  previewAgreed &&
+                  !previewRetryAt
+                "
                 type="button"
                 @click="retryIdentityPreview"
               >
@@ -1441,9 +1458,11 @@ onBeforeUnmount(() => {
         </button>
         <p v-if="!kioskMode" class="capture-note">
           {{
-            diagnosticOnly || diagnosticMode
-              ? 'Tidak mencatat presensi.'
-              : 'Hasil presensi dikonfirmasi oleh server.'
+            canPreviewIdentity && identityPreviewReady
+              ? 'Tidak perlu membuka sesi. Tidak mencatat presensi.'
+              : diagnosticOnly || diagnosticMode
+                ? 'Tidak mencatat presensi.'
+                : 'Hasil presensi dikonfirmasi oleh server.'
           }}
         </p>
       </aside>

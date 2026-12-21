@@ -101,6 +101,26 @@ export function retryGuidance(reason?: string | null, automatic = false) {
   }
 }
 
+// Staff preview uses the operator's gallery independently of attendance sessions.
+export function previewGuidanceText(reason?: string | null) {
+  switch (reason) {
+    case 'no_roster_match':
+      return 'Belum cocok dengan acuan yang tersedia. Periksa kelas dan acuan siswa.'
+    case 'frame_blurry':
+      return 'Gambar buram. Tahan posisi sebentar agar kamera fokus.'
+    case 'face_too_small':
+      return 'Wajah terlalu jauh. Mendekat sedikit.'
+    case 'lighting_out_of_range':
+      return 'Atur cahaya agar wajah terlihat merata.'
+    case 'multiple_faces':
+      return 'Pastikan hanya satu wajah di depan kamera.'
+    case 'no_face':
+      return 'Wajah belum terlihat jelas. Geser ke tengah layar.'
+    default:
+      return 'Identitas belum terverifikasi. Tatap lensa dari depan dan tahan posisi.'
+  }
+}
+
 export function cameraCue(reason?: string | null) {
   switch (reason) {
     case 'no_roster_match':
