@@ -1035,7 +1035,8 @@ self.addEventListener('message', ({data}) => {
   const endToEnd = await page.evaluate(
     () => performance.getEntriesByName('presensi.face-to-confirmation')[0]?.duration,
   )
-  expect(endToEnd! - duration!).toBeGreaterThanOrEqual(240)
+  // The first scan and automatic retry delay must count towards the total.
+  expect(endToEnd! - duration!).toBeGreaterThanOrEqual(850 + 240)
   await expect(page.locator('.live-hint.confirmed')).toContainText('Sudah tercatat')
   await expect
     .poll(() =>

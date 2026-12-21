@@ -29,6 +29,7 @@ import {
 } from '../utils/browserCaptureFrames'
 import {
   blinkCue,
+  participantClock,
   foreground,
   cameraCue,
   captureGuidance,
@@ -144,7 +145,7 @@ watch(
   { flush: 'sync' },
 )
 const confirmationSeconds = ref('')
-let faceSeenAt: number | undefined
+const participant = participantClock()
 let retryPending = false
 const retryAt = ref(0)
 let retryCount = 0
@@ -203,7 +204,6 @@ const detailMeter = cameraMeter()
 const qualityHint = ref('')
 let measuredAt = 0
 let allowStreaming = true
-const absent = ref(0)
 // The worker already bounds its rate and keeps a single frame in flight.
 // Use the shared visual budget rather than forcing four landmark updates per second.
 const blink = blinkCapture()
@@ -463,14 +463,13 @@ async function stop(text = 'Kamera dihentikan.') {
   receipt.value = null
   armed.value = true
   guidance.reset()
-  faceSeenAt = undefined
+  participant.reset()
   retryPending = false
   scanDuration.value = ''
   positionHint.value = ''
   lastBlur = false
   retryAt.value = 0
   retryCount = 0
-  absent.value = 0
   notice.value = text
   if (previous) {
     try {
@@ -708,7 +707,7 @@ async function scan(initial: HTMLCanvasElement[]) {
   const retryBlur = needsManualRetry.value && lastBlur
   lastBlur = false
   const scanStarted = performance.now()
-  const detectedAt = faceSeenAt
+  const detectedAt = participant.start()
   retryPending = false
   scanDuration.value = ''
   continuousFace.value = landmarks.state.value === 'ready' && faceCount.value === 1
@@ -885,7 +884,7 @@ async function scan(initial: HTMLCanvasElement[]) {
   } finally {
     if (active === generation) {
       scanning.value = false
-      faceSeenAt = undefined
+      if (!retryAt.value) participant.reset()
       guidance.reset()
     }
   }
@@ -898,7 +897,6 @@ function retryCapture() {
   retryAt.value = 0
   guidance.reset()
   retryPending = true
-  faceSeenAt = undefined
   receipt.value = null
   error.value = ''
   notice.value = 'Tahan posisi sebentar.'
@@ -959,11 +957,15 @@ watch(landmarks.faces, () => {
   if (scanning.value && faceCount.value !== 1) retryInterrupted = true
   if (!enabled.value || diagnosticMode.value || scanning.value || landmarks.state.value !== 'ready')
     return
-  if (faceCount.value !== 1) faceSeenAt = undefined
+  const now = performance.now()
+  const cleared = participant.observe(
+    faceCount.value,
+    now,
+    (autoScan.value || retryPending) && armed.value,
+  )
   if (faceCount.value === 0) {
     guidance.reset()
-    absent.value++
-    if (absent.value >= 2 && !unresolvedReceipt.value) {
+    if (cleared && !unresolvedReceipt.value) {
       retryPending = false
       retryAt.value = 0
       retryCount = 0
@@ -977,8 +979,6 @@ watch(landmarks.faces, () => {
       needsManualRetry.value = false
     }
   } else {
-    absent.value = 0
-    const now = performance.now()
     if (
       retryAt.value &&
       now >= retryAt.value &&
@@ -987,8 +987,8 @@ watch(landmarks.faces, () => {
       !unresolvedReceipt.value
     ) {
       retryCapture()
+      participant.observe(faceCount.value, now, true)
     }
-    if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
     positionHint.value = guidance.update(selection.value.targets, now, cameraRatio.value)
     if (
       (autoScan.value || retryPending) &&
@@ -1563,7 +1563,8 @@ onBeforeUnmount(() => {
           <strong>{{ receipt.status === 'late' ? 'Terlambat' : 'Tepat waktu' }}</strong>
           <p>{{ receiptTime }} WIB</p>
           <small v-if="scanDuration"
-            >Dikonfirmasi dalam {{ scanDuration }} detik sejak wajah terdeteksi</small
+            >Dikonfirmasi dalam {{ scanDuration }} detik sejak wajah terdeteksi · Pemindaian
+            terakhir {{ confirmationSeconds }} detik</small
           >
           <small v-else>Dikonfirmasi dalam {{ confirmationSeconds }} detik sejak pemindaian</small>
         </template>

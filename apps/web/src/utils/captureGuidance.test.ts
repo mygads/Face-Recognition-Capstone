@@ -1,6 +1,7 @@
 import { it, expect } from 'vitest'
 import {
   blinkCue,
+  participantClock,
   foreground,
   cameraCue,
   captureGuidance,
@@ -8,6 +9,27 @@ import {
   retryGuidance,
 } from './captureGuidance'
 const box = { x: 0.35, y: 0.3, width: 0.3, height: 0.4 }
+it('times retries from initial detection and re-arms only after sustained absence', () => {
+  const timer = participantClock()
+  timer.observe(1, 20, true)
+  timer.observe(1, 900, false)
+  expect(timer.observe(0, 1000, false)).toBe(false)
+  expect(timer.observe(0, 1120, false)).toBe(false)
+  timer.observe(1, 1900, true)
+  expect(timer.start()).toBe(20)
+  timer.observe(0, 2100, false)
+  expect(timer.observe(0, 2600, false)).toBe(true)
+  expect(timer.start()).toBeUndefined()
+  timer.observe(1, 2800, true)
+  expect(timer.start()).toBe(2800)
+  timer.observe(2, 2900, false)
+  expect(timer.start()).toBeUndefined()
+  timer.observe(1, 3000, false)
+  expect(timer.start()).toBeUndefined()
+  timer.observe(1, 3100, true)
+  timer.reset()
+  expect(timer.start()).toBeUndefined()
+})
 it('only prompts for chin clearance near the edge without blocking a blink', () => {
   const landmarks = Array.from({ length: 478 }, () => [0.5, 0.5])
   const face = { ...box, y: 0.6, landmarks }

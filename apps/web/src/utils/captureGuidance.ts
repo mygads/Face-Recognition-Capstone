@@ -1,5 +1,28 @@
 import type { NormalizedBox, OverlayFace } from './faceBoxFit'
 
+// Keep timing across an automatic retry, never keep an image or identity.
+// Two dropped mesh frames at 15 fps are too short to signal a new student.
+export function participantClock() {
+  let first: number | undefined
+  let emptySince: number | undefined
+  function reset() {
+    first = emptySince = undefined
+  }
+  function observe(count: number, now: number, scanningEnabled: boolean) {
+    if (count === 0) {
+      emptySince ??= now
+      if (now - emptySince < 500) return false
+      first = undefined
+      return true
+    }
+    emptySince = undefined
+    if (count !== 1) first = undefined
+    else if (scanningEnabled) first ??= now
+    return false
+  }
+  return { reset, observe, start: () => first }
+}
+
 // Visual guidance only. Server-side identity and quality gates remain mandatory.
 export function captureGuidance() {
   let anchor: NormalizedBox | undefined
