@@ -1057,6 +1057,8 @@ export async function downloadAttendanceReport(
   Object.entries({ ...query, format }).forEach(([key, value]) => {
     if (value !== undefined && value !== null) search.set(key, String(value))
   })
+  // Indonesian Excel uses a decimal comma and a semicolon between columns.
+  if (format === 'csv') search.set('csv_delimiter', ';')
   const headers = new Headers()
   const token = authHandlers.getAccessToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)

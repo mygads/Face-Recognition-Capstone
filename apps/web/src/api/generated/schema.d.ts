@@ -23255,6 +23255,7 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 format: "csv" | "xlsx";
+                csv_delimiter?: "," | ";";
             };
             header?: never;
             path?: never;

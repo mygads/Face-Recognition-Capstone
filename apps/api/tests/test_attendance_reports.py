@@ -544,6 +544,31 @@ def test_export_source_and_leading_zero_in_student_number(
     assert sheet["A2"].data_type == "s"
 
 
+def test_teacher_csv_keeps_separators_and_newlines_inside_notes(
+    report_database: sessionmaker[Session],
+) -> None:
+    note = "Izin; bukti diterima, sudah dicek.\nBaris kedua."
+    with report_database.begin() as db:
+        record = db.scalar(
+            select(AttendanceRecord).where(AttendanceRecord.student_id == STUDENT_A_ID)
+        )
+        assert record is not None
+        record.note = note
+    teacher = principal(RoleCode.TEACHER, TEACHER_A_ID)
+    path = (
+        "/api/v1/reports/attendance/export?starts_on=2026-09-15"
+        "&ends_on=2026-09-15&format=csv&csv_delimiter="
+    )
+    response = request(path + "%3B", teacher)
+    assert response.status_code == 200
+    rows = list(csv.DictReader(StringIO(response.text.lstrip("\ufeff")), delimiter=";"))
+    assert len(rows) == 2
+    assert len(rows[0]) == 13
+    assert rows[0]["Catatan"] == note
+    assert rows[0]["Sumber presensi"] == "Dicatat petugas"
+    assert request(path + "invalid", teacher).status_code == 422
+
+
 def test_xlsx_export_can_write_pasted_page_break_without_losing_rows(
     report_database: sessionmaker[Session],
 ) -> None:

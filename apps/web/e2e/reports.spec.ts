@@ -180,9 +180,10 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   await page.route('**/api/v1/reports/attendance/export?*', async (route) => {
     const requested = new URL(route.request().url())
     expect(requested.searchParams.get('format')).toBe('csv')
+    expect(requested.searchParams.get('csv_delimiter')).toBe(';')
     await route.fulfill({
       status: 200,
-      body: '\ufeffNIS/NISN,Nama siswa,Kelas,Sesi dibuka (WIB),Status,Sumber presensi\r\nS-001,Synthetic Student,X A,15/09/2026 09:00:00,Hadir,Pengenalan wajah\r\n',
+      body: '\ufeffNIS/NISN;Nama siswa;Kelas;Sesi dibuka (WIB);Status;Sumber presensi\r\nS-001;Synthetic Student;X A;15/09/2026 09:00:00;Hadir;Pengenalan wajah\r\n',
       headers: {
         'content-type': 'text/csv; charset=utf-8',
         'content-disposition':
@@ -205,7 +206,8 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   await expect(studentRow.locator('[data-label="Waktu tercatat"]')).toContainText('09.10')
 
   const downloadPromise = page.waitForEvent('download')
-  await page.getByTestId('export-csv').click()
+  await expect(page.getByRole('button', { name: 'Unduh Excel' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Unduh CSV' }).click()
   const download = await downloadPromise
   expect(download.suggestedFilename()).toBe('rekap-presensi-2026-09-01-sampai-2026-09-30.csv')
   const stream = await download.createReadStream()

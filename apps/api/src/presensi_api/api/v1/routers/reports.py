@@ -622,7 +622,7 @@ def export_attendance_report(
     disposition = f"attachment; filename*=UTF-8''{quote(filename)}"
     if query.format == "csv":
         return Response(
-            content=attendance_csv(rows, zone),
+            content=attendance_csv(rows, zone, delimiter=query.csv_delimiter),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": disposition},
         )

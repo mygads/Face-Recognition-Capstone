@@ -95,6 +95,7 @@ class AttendanceReportResponse(ApiSchema):
 
 class AttendanceReportExportQuery(AttendanceReportQuery):
     format: ExportFormat
+    csv_delimiter: Literal[",", ";"] = ","
 
 
 class AtRiskPolicy(ApiSchema):

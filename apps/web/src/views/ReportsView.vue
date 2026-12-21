@@ -397,13 +397,13 @@ onMounted(async () => {
           :aria-describedby="
             canExport && (isLoading || hasUnappliedFilters) ? 'reports-export-scope' : undefined
           "
-          data-testid="export-csv"
-          @click="exportReport('csv')"
+          data-testid="export-xlsx"
+          @click="exportReport('xlsx')"
         >
-          {{ downloading === 'csv' ? 'Menyiapkan CSV…' : ''
-          }}<span v-if="downloading !== 'csv'" class="st-material-icon" aria-hidden="true"
+          <span v-if="downloading !== 'xlsx'" class="st-material-icon" aria-hidden="true"
             >download</span
-          ><span v-if="downloading !== 'csv'">Ekspor Rekap (CSV)</span>
+          >
+          {{ downloading === 'xlsx' ? 'Menyiapkan Excel…' : 'Unduh Excel' }}
         </UiButton>
         <UiButton
           variant="secondary"
@@ -412,10 +412,10 @@ onMounted(async () => {
           :aria-describedby="
             canExport && (isLoading || hasUnappliedFilters) ? 'reports-export-scope' : undefined
           "
-          data-testid="export-xlsx"
-          @click="exportReport('xlsx')"
+          data-testid="export-csv"
+          @click="exportReport('csv')"
         >
-          {{ downloading === 'xlsx' ? 'Menyiapkan XLSX…' : 'XLSX' }}
+          {{ downloading === 'csv' ? 'Menyiapkan CSV…' : 'Unduh CSV' }}
         </UiButton>
       </template>
     </UiPageHeader>

@@ -85,9 +85,11 @@ def _values(
     return result
 
 
-def attendance_csv(rows: list[AttendanceReportRow], zone: ZoneInfo) -> str:
+def attendance_csv(
+    rows: list[AttendanceReportRow], zone: ZoneInfo, *, delimiter: str = ","
+) -> str:
     stream = StringIO(newline="")
-    writer = csv.writer(stream)
+    writer = csv.writer(stream, delimiter=delimiter)
     writer.writerow(_headers(zone))
     for row in rows:
         writer.writerow(
