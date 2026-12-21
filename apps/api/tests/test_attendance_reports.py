@@ -11,6 +11,7 @@ from threading import Event
 from typing import cast
 from unittest.mock import patch
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -23,6 +24,8 @@ from sqlalchemy.schema import CreateSchema, DropSchema
 
 from presensi_api.api.security.dependencies import get_current_user
 from presensi_api.api.security.roles import AuthenticatedUser, Permission, RoleCode
+from presensi_api.api.v1.schemas.reports import AttendanceReportRow
+from presensi_api.attendance_export import attendance_csv, attendance_xlsx
 from presensi_api.db.base import Base
 from presensi_api.db.models import (
     AttendanceRecord,
@@ -389,8 +392,8 @@ def test_teacher_report_is_limited_to_owned_schedules(
     )
     assert export.status_code == 200
     export_rows = list(csv.reader(StringIO(export.text.lstrip("\ufeff"))))
-    session_column = export_rows[0].index("ID sesi")
-    assert {row[session_column] for row in export_rows[1:]} == {str(SESSION_A_ID)}
+    nis = export_rows[0].index("NIS/NISN")
+    assert [row[nis] for row in export_rows[1:]] == ["S-001", "S-002"]
 
 
 @pytest.mark.parametrize("report_database", ["sqlite", "postgresql"], indirect=True)
@@ -405,11 +408,26 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
     assert csv_response.status_code == 200, csv_response.text
     assert csv_response.headers["content-type"].startswith("text/csv")
     assert (
-        "filename*=UTF-8''attendance-2026-09-01-2026-09-30.csv"
+        "filename*=UTF-8''rekap-presensi-2026-09-01-sampai-2026-09-30.csv"
         in csv_response.headers["content-disposition"]
     )
     csv_rows = list(csv.reader(StringIO(csv_response.text.lstrip("\ufeff"))))
-    assert csv_rows[0][0] == "Waktu sesi"
+    assert csv_rows[0] == [
+        "NIS/NISN",
+        "Nama siswa",
+        "Kelas",
+        "Sesi dibuka (WIB)",
+        "Status",
+        "Sumber presensi",
+        "Waktu datang (WIB)",
+        "Terlambat (menit sejak sesi dibuka)",
+        "Praktikum",
+        "Laboratorium",
+        "Guru pengampu",
+        "Terakhir dicatat (WIB)",
+        "Catatan",
+    ]
+    assert str(SESSION_A_ID) not in csv_response.text
     assert len(csv_rows) == 5
     name_column = csv_rows[0].index("Nama siswa")
     assert any(row[name_column].startswith("'=") for row in csv_rows[1:])
@@ -423,6 +441,13 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
         row[csv_rows[0].index("NIS/NISN")]: row[csv_rows[0].index("Status")]
         for row in csv_rows[1:]
     } == expected_statuses
+    sources = {
+        "S-001": "Dicatat petugas",
+        "S-002": "Menunggu presensi",
+        "S-003": "Dicatat petugas",
+        "S-004": "Otomatis saat sesi ditutup",
+    }
+    assert {row[0]: row[5] for row in csv_rows[1:]} == sources
 
     xlsx_response = request(
         f"/api/v1/reports/attendance/export?{common}&format=xlsx", admin
@@ -431,9 +456,15 @@ def test_csv_and_xlsx_exports_use_report_fixture_safely(
     assert xlsx_response.headers["content-type"].startswith(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
-    sheet = load_workbook(BytesIO(xlsx_response.content), read_only=True).active
+    sheet = load_workbook(BytesIO(xlsx_response.content)).active
     assert sheet is not None
+    assert sheet.freeze_panes == "C2"
+    assert sheet.auto_filter.ref == "A1:M5"
+    assert sheet["D2"].number_format == "dd/mm/yyyy hh:mm:ss"
+    assert sheet["D2"].is_date
     workbook_rows = list(sheet.iter_rows(values_only=True))
+    assert list(workbook_rows[0]) == csv_rows[0]
+    assert {row[0]: row[5] for row in workbook_rows[1:]} == sources
     assert len(workbook_rows) == 5
     xlsx_name_column = workbook_rows[0].index("Nama siswa")
     assert any(str(row[xlsx_name_column]).startswith("'=") for row in workbook_rows[1:])
@@ -481,7 +512,36 @@ def test_filtered_manual_status_uses_display_label_only_in_downloads(
         finally:
             workbook.close()
     assert row[header.index("Status")] == label
+    assert row[header.index("Sumber presensi")] == "Dicatat petugas"
     assert row[header.index("Catatan")] == "absent"
+
+
+@pytest.mark.parametrize(
+    ("source", "label"),
+    [("face_recognition", "Pengenalan wajah"), ("system", "Otomatis oleh sistem")],
+)
+def test_export_source_and_leading_zero_in_student_number(
+    report_database: sessionmaker[Session], source: str, label: str
+) -> None:
+    admin = principal(RoleCode.ADMIN, ADMIN_ID)
+    data = request(
+        "/api/v1/reports/attendance/records?starts_on=2026-09-15&ends_on=2026-09-15",
+        admin,
+    ).json()["items"][0]
+    record = AttendanceReportRow.model_validate(
+        {**data, "source": source, "student_number": "0012345"}
+    )
+    zone = ZoneInfo("Asia/Jakarta")
+    csv_row = next(
+        csv.DictReader(StringIO(attendance_csv([record], zone).lstrip("\ufeff")))
+    )
+    assert csv_row["Sumber presensi"] == label
+    assert csv_row["NIS/NISN"] == "0012345"
+    workbook = load_workbook(BytesIO(attendance_xlsx([record], zone)))
+    sheet = workbook["Presensi"]
+    assert sheet["F2"].value == label
+    assert sheet["A2"].value == "0012345"
+    assert sheet["A2"].data_type == "s"
 
 
 def test_xlsx_export_can_write_pasted_page_break_without_losing_rows(
@@ -689,16 +749,33 @@ def test_export_distinguishes_arrival_and_write_time_and_uses_local_date(
             workbook.close()
         blank = None
     header, *rows = raw
-    by_id = {row[header.index("ID siswa")]: row for row in rows}
-    assert set(by_id) == {str(STUDENT_A_ID), str(STUDENT_B_ID)}
-    arrived = header.index("Waktu datang")
-    recorded = header.index("Waktu tercatat")
-    known = by_id[str(STUDENT_A_ID)]
-    missing = by_id[str(STUDENT_B_ID)]
-    assert known[header.index("Waktu sesi")] == first.isoformat()
-    assert known[arrived] == (first + timedelta(minutes=4)).isoformat()
-    assert known[recorded] == (first + timedelta(minutes=10)).isoformat()
+    by_nis = {row[header.index("NIS/NISN")]: row for row in rows}
+    assert set(by_nis) == {"S-001", "S-002"}
+    zone = {"Jakarta": "WIB", "Makassar": "WITA", "Jayapura": "WIT"}[region]
+    arrived = header.index(f"Waktu datang ({zone})")
+    recorded = header.index(f"Terakhir dicatat ({zone})")
+    known = by_nis["S-001"]
+    missing = by_nis["S-002"]
+    local = datetime(2026, 9, 15)
+    actual = [
+        known[header.index(f"Sesi dibuka ({zone})")],
+        known[arrived],
+        known[recorded],
+    ]
+    if export_format == "csv":
+        assert actual == [
+            "15/09/2026 00:00:00",
+            "15/09/2026 00:04:00",
+            "15/09/2026 00:10:00",
+        ]
+    else:
+        assert actual == [
+            local,
+            local + timedelta(minutes=4),
+            local + timedelta(minutes=10),
+        ]
     assert missing[arrived] == blank
+    assert missing[recorded] == blank
 
 
 def test_report_cutoff_filters_same_day_sessions_before_pagination(
@@ -838,7 +915,8 @@ def test_report_page_and_csv_share_order_for_tied_snapshot_numbers(
     exported = request(f"{base}/export?{filters}&offset=10&format=csv", admin)
     assert exported.status_code == 200, exported.text
     rows = list(csv.DictReader(StringIO(exported.text.lstrip("\ufeff"))))
-    assert [row["ID siswa"] for row in rows] == expected
+    assert [row["NIS/NISN"] for row in rows] == ["S-001", "S-001"]
+    assert [row["Status"] for row in rows] == ["Hadir", "Belum tercatat"]
 
 
 @pytest.mark.parametrize("report_database", ["postgresql"], indirect=True)
@@ -889,9 +967,10 @@ def test_late_duration_matches_roster_report_and_both_exports(
     csv_download = request(f"{base}/export?{filters}&format=csv", teacher)
     assert csv_download.status_code == 200, csv_download.text
     csv_rows = list(csv.DictReader(StringIO(csv_download.text.lstrip("\ufeff"))))
-    assert {row["ID siswa"]: row["Terlambat (menit)"] for row in csv_rows} == {
-        str(STUDENT_A_ID): "17",
-        str(STUDENT_B_ID): "",
+    duration = "Terlambat (menit sejak sesi dibuka)"
+    assert {row["NIS/NISN"]: row[duration] for row in csv_rows} == {
+        "S-001": "17",
+        "S-002": "",
     }
 
     xlsx_download = request(f"{base}/export?{filters}&format=xlsx", teacher)
@@ -903,8 +982,8 @@ def test_late_duration_matches_roster_report_and_both_exports(
         xlsx_rows = sheet.iter_rows(values_only=True)
         header = next(xlsx_rows)
         assert {
-            row[header.index("ID siswa")]: row[header.index("Terlambat (menit)")]
+            row[header.index("NIS/NISN")]: row[header.index(duration)]
             for row in sheet.iter_rows(min_row=2, max_col=len(header), values_only=True)
-        } == {str(STUDENT_A_ID): 17, str(STUDENT_B_ID): None}
+        } == {"S-001": 17, "S-002": None}
     finally:
         workbook.close()

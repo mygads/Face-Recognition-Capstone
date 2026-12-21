@@ -1,13 +1,10 @@
-import re
 from datetime import UTC, datetime, time, timedelta
-from io import BytesIO, StringIO
 from typing import Annotated, Any, Literal, cast
 from urllib.parse import quote
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Response
-from openpyxl import Workbook
 from sqlalchemy import and_, case, func, select, true
 from sqlalchemy.engine import Row
 from sqlalchemy.orm import Session
@@ -35,6 +32,7 @@ from presensi_api.api.v1.schemas.reports import (
     EwsFollowUpUpdateRequest,
     ReportStatus,
 )
+from presensi_api.attendance_export import attendance_csv, attendance_xlsx
 from presensi_api.db.models import (
     AttendanceRecord,
     AttendanceSession,
@@ -73,44 +71,12 @@ AtRiskPolicyManager = Annotated[
     AuthenticatedUser, Depends(require_permissions(Permission.MANAGE_SETTINGS))
 ]
 MAX_EXPORT_ROWS = 50_000
-_INVALID_XLSX_TEXT = re.compile(
-    r"[\x00-\x08\x0b-\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
-)
 
 _REPORT_ROW_ORDER = (
     AttendanceSession.opened_at.desc(),
     AttendanceSession.id.desc(),
     SessionStudent.student_number_snapshot,
     SessionStudent.student_id,
-)
-
-_EXPORT_STATUS_LABELS: dict[ReportStatus, str] = {
-    "present": "Hadir",
-    "late": "Terlambat",
-    "absent": "Alpha",
-    "excused": "Izin",
-    "not_recorded": "Belum tercatat",
-}
-
-EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
-    ("session_opened_at", "Waktu sesi"),
-    ("student_number", "NIS/NISN"),
-    ("student_name", "Nama siswa"),
-    ("class_code", "Kode kelas"),
-    ("class_name", "Kelas"),
-    ("laboratory_code", "Kode lab"),
-    ("laboratory_name", "Laboratorium"),
-    ("subject", "Mata praktikum"),
-    ("teacher_name", "Guru"),
-    ("status", "Status"),
-    ("source", "Sumber"),
-    ("recorded_at", "Waktu tercatat"),
-    ("session_id", "ID sesi"),
-    ("student_id", "ID siswa"),
-    ("attendance_record_id", "ID record presensi"),
-    ("note", "Catatan"),
-    ("occurred_at", "Waktu datang"),
-    ("minutes_late", "Terlambat (menit)"),
 )
 
 
@@ -628,31 +594,6 @@ def list_attendance_report_records(
     )
 
 
-def _export_values(row: AttendanceReportRow) -> dict[str, object]:
-    values = row.model_dump()
-    values["status"] = _EXPORT_STATUS_LABELS[row.status]
-    return values
-
-
-def _spreadsheet_value(value: object) -> str | int | float | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
-        return "'" + value
-    return str(value)
-
-
-def _xlsx_value(value: object) -> str | int | float | None:
-    cell = _spreadsheet_value(value)
-    # A note copied from a paginated document can contain a form feed.
-    # XML 1.0 cannot represent it. Keep the row and valid text intact.
-    return _INVALID_XLSX_TEXT.sub("\ufffd", cell) if isinstance(cell, str) else cell
-
-
 @router.get(
     "/attendance/export",
     response_class=Response,
@@ -676,35 +617,18 @@ def export_attendance_report(
     db: DbSession,
 ) -> Response:
     rows = _query_export_rows(db, query, principal, export_cap=MAX_EXPORT_ROWS)
-    filename = f"attendance-{query.starts_on}-{query.ends_on}.{query.format}"
+    zone = ZoneInfo(query.timezone_name)
+    filename = f"rekap-presensi-{query.starts_on}-sampai-{query.ends_on}.{query.format}"
     disposition = f"attachment; filename*=UTF-8''{quote(filename)}"
     if query.format == "csv":
-        stream = StringIO(newline="")
-        import csv
-
-        writer = csv.writer(stream)
-        writer.writerow([label for _, label in EXPORT_COLUMNS])
-        for row in rows:
-            values = _export_values(row)
-            writer.writerow(
-                [_spreadsheet_value(values[key]) for key, _ in EXPORT_COLUMNS]
-            )
         return Response(
-            content="\ufeff" + stream.getvalue(),
+            content=attendance_csv(rows, zone),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": disposition},
         )
 
-    workbook = Workbook(write_only=True)
-    sheet = workbook.create_sheet("Presensi")
-    sheet.append([label for _, label in EXPORT_COLUMNS])
-    for row in rows:
-        values = _export_values(row)
-        sheet.append([_xlsx_value(values[key]) for key, _ in EXPORT_COLUMNS])
-    output = BytesIO()
-    workbook.save(output)
     return Response(
-        content=output.getvalue(),
+        content=attendance_xlsx(rows, zone),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": disposition},
     )

@@ -130,7 +130,19 @@ UTF-8 BOM, nilai berawalan penanda formula diberi apostrof anti-eksekusi.
 Kolom `Status` pada CSV dan XLSX mengikuti label di halaman laporan. Nilainya
 Hadir, Terlambat, Alpha, Izin, atau Belum tercatat. Filter dan respons JSON
 tetap memakai kode `present`, `late`, `absent`, `excused`, atau `not_recorded`.
-Ekspor hanya label presensi/jadwal — tanpa skor, embedding, image, kredensial.
+Laporan guru memakai NIS/NISN, nama siswa, nama kelas, dan nama laboratorium.
+ID internal serta kode kelas dan lab tidak disertakan. Kolom `Sumber presensi`
+membedakan pengenalan wajah, pencatatan petugas, dan pencatatan otomatis.
+Tanpa catatan, sesi yang masih dibuka menampilkan “Menunggu presensi”.
+Setelah sesi ditutup, sumber Alpha menjadi “Otomatis saat sesi ditutup”.
+
+Waktu mengikuti zona laporan (WIB di halaman web). CSV menggunakan format
+`DD/MM/YYYY HH:MM:SS` dan XLSX menyimpan nilai tanggal dan jam. Kolom
+`Sesi dibuka` menunjukkan awal sesi. `Waktu datang` kosong jika tidak diketahui.
+`Terakhir dicatat` menunjukkan waktu pencatatan atau koreksi terakhir.
+Untuk status Terlambat, jumlah menit dihitung sejak sesi dibuka hingga siswa
+datang, tanpa mengurangi waktu toleransi. Jika waktu datang tidak diketahui,
+jumlah menit juga kosong.
 Kolom `Catatan` memuat `note` manual-mark guru (baris JSON + CSV/XLSX + UI
 laporan; record recognition tidak punya note).
 

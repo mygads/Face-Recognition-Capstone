@@ -182,10 +182,11 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
     expect(requested.searchParams.get('format')).toBe('csv')
     await route.fulfill({
       status: 200,
-      body: '\ufeffWaktu sesi,NIS/NISN,Nama siswa\r\n2026-09-15T02:00:00Z,S-001,Synthetic Student\r\n',
+      body: '\ufeffNIS/NISN,Nama siswa,Kelas,Sesi dibuka (WIB),Status,Sumber presensi\r\nS-001,Synthetic Student,X A,15/09/2026 09:00:00,Hadir,Pengenalan wajah\r\n',
       headers: {
         'content-type': 'text/csv; charset=utf-8',
-        'content-disposition': "attachment; filename*=UTF-8''attendance-2026-09-01-2026-09-30.csv",
+        'content-disposition':
+          "attachment; filename*=UTF-8''rekap-presensi-2026-09-01-sampai-2026-09-30.csv",
       },
     })
   })
@@ -206,7 +207,7 @@ test('teacher can filter attendance and download a CSV report', async ({ page })
   const downloadPromise = page.waitForEvent('download')
   await page.getByTestId('export-csv').click()
   const download = await downloadPromise
-  expect(download.suggestedFilename()).toBe('attendance-2026-09-01-2026-09-30.csv')
+  expect(download.suggestedFilename()).toBe('rekap-presensi-2026-09-01-sampai-2026-09-30.csv')
   const stream = await download.createReadStream()
   expect(stream).not.toBeNull()
   let downloadedText = ''

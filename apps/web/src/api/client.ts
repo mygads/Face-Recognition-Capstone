@@ -1098,7 +1098,7 @@ export async function downloadAttendanceReport(
     const encodedFilename = disposition.match(/filename\*=UTF-8''([^;]+)/i)?.[1]
     const filename = encodedFilename
       ? decodeURIComponent(encodedFilename)
-      : `attendance-${query.starts_on}-${query.ends_on}.${format}`
+      : `rekap-presensi-${query.starts_on}-sampai-${query.ends_on}.${format}`
     let blob: Blob
     try {
       blob = await response.blob()
