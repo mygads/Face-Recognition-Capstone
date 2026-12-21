@@ -515,10 +515,23 @@ async function start(localTest = false) {
       Number.isFinite(focusDistance) &&
       (canPreviewIdentity.value || !localTest) &&
       window.matchMedia('(pointer: fine)').matches
-    const preset =
+    // On return visits request the camera's native 4:3 mode from the start.
+    // Switching a running HD stream can leave the browser downscaling it.
+    if (
       useProfile &&
       framing.value === 'auto' &&
-      cameras.value.some((c) => c.deviceId === selected && c.label === focusLabel)
+      !cameras.value.length &&
+      navigator.mediaDevices.enumerateDevices
+    ) {
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => [])
+      if (active !== generation || signal.aborted) return
+      cameras.value = devices.filter((c) => c.kind === 'videoinput')
+    }
+    const preferred = selected
+      ? cameras.value.find((c) => c.deviceId === selected)
+      : cameras.value[0]
+    const preset = useProfile && framing.value === 'auto' && preferred?.label === focusLabel
+    const nativeSize = { resizeMode: { ideal: 'none' } }
     const media = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
@@ -526,6 +539,7 @@ async function start(localTest = false) {
           ? { width: { ideal: 640 }, height: { ideal: 480 }, aspectRatio: { ideal: 4 / 3 } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } }),
         frameRate: { ideal: 30, max: 30 },
+        ...(preset ? nativeSize : {}),
         ...(selected ? { deviceId: { exact: selected } } : { facingMode: { ideal: 'user' } }),
       },
     })
@@ -548,6 +562,7 @@ async function start(localTest = false) {
         if (range && range.min === 0 && range.max === 1023 && range.step === 1) {
           if (framing.value === 'auto' && !preset) {
             await track.applyConstraints({
+              ...nativeSize,
               width: { ideal: 640 },
               height: { ideal: 480 },
               aspectRatio: { ideal: 4 / 3 },

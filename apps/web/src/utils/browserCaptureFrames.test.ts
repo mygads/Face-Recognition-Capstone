@@ -184,6 +184,8 @@ it('keeps full framing and scales down large faces, including portrait cameras',
   expect(captureScale(960, 720, { width: 0.12, height: 0.22 })).toBe(1)
   expect(captureScale(1280, 720, { width: 0.2, height: 0.4 })).toBeCloseTo(160 / 256)
   expect(captureScale(640, 480, { width: 0.5, height: 0.5 })).toBe(1)
+  expect(captureScale(640, 480, { width: 0.5, height: 0.5 }, true)).toBe(1)
+  expect(captureScale(480, 640, { width: 0.45, height: 0.6 }, true)).toBe(1)
   expect(captureScale(1920, 1080, { width: NaN, height: 0 })).toBe(0.5)
 })
 

@@ -136,6 +136,8 @@ export function captureScale(
   retryBlur = false,
 ) {
   const normal = Math.min(1, 960 / Math.max(width, height))
+  // A VGA retry should never throw away detail from the source webcam.
+  if (Math.max(width, height) <= 640) return 1
   if (!targetFace) return normal
   const facePixels = Math.min(width * targetFace.width, height * targetFace.height)
   if (!Number.isFinite(facePixels) || facePixels <= 0) return normal
@@ -215,9 +217,13 @@ export async function captureFrameBurst(
           }
         }
       }
-      const blob = await new Promise<Blob | null>((resolve) =>
-        canvas.toBlob(resolve, 'image/jpeg', targetFace ? 0.9 : 0.8),
-      )
+      const encode = (quality: number) =>
+        new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
+      // Preserve the native samples on low-resolution retries, while keeping
+      // the same byte limit and the normal bandwidth on the first attempt.
+      const preserveDetail = retryBlur && Math.max(width, height) <= 640 && targetFace
+      let blob = await encode(preserveDetail ? 1 : targetFace ? 0.9 : 0.8)
+      if (preserveDetail && blob && blob.size > MAX_JPEG_BYTES) blob = await encode(0.9)
       signal.throwIfAborted()
       if (!blob || blob.size > MAX_JPEG_BYTES)
         throw new Error('Ukuran gambar kamera terlalu besar.')

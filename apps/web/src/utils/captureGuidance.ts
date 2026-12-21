@@ -116,6 +116,8 @@ export function previewGuidanceText(reason?: string | null) {
       return 'Pastikan hanya satu wajah di depan kamera.'
     case 'no_face':
       return 'Wajah belum terlihat jelas. Geser ke tengah layar.'
+    case 'face_not_verified':
+      return 'Identitas belum terverifikasi. Sisakan ruang di bawah dagu. Kedip perlahan saat diminta. Anda tetap bisa melihat layar.'
     default:
       return 'Identitas belum terverifikasi. Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
   }

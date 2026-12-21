@@ -52,6 +52,7 @@ it('does not claim that a student is unregistered', () => {
   expect(previewGuidanceText('no_roster_match')).toContain('acuan')
   expect(previewGuidanceText('no_roster_match')).not.toContain('sesi')
   expect(previewGuidanceText('face_not_verified')).toContain('belum terverifikasi')
+  expect(previewGuidanceText('face_not_verified')).toContain('melihat layar')
   expect(previewGuidanceText('liveness_below_threshold')).toBe(previewGuidanceText(null))
   expect(retryGuidance('no_roster_match', true)).toContain('daftar sesi')
   expect(cameraCue('no_roster_match')).toContain('daftar sesi')
