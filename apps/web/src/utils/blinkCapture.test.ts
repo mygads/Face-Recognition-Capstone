@@ -56,6 +56,18 @@ describe('local web guidance', () => {
       width: { ideal: 640 },
       advanced: [{ focusMode: 'manual', focusDistance: 300 }],
     })
+    const caps = track.getCapabilities()
+    track.getCapabilities = () => ({ ...caps, contrast: { min: 0, max: 20, step: 1 } })
+    await setFocus(track, 300, 16)
+    expect(applyConstraints).toHaveBeenLastCalledWith({
+      width: { ideal: 640 },
+      advanced: [{ focusMode: 'manual', focusDistance: 300 }, { contrast: 16 }],
+    })
+    await setFocus(track, 300, 21)
+    expect(applyConstraints).toHaveBeenLastCalledWith({
+      width: { ideal: 640 },
+      advanced: [{ focusMode: 'manual', focusDistance: 300 }],
+    })
     expect(await setFocus(track, null)).toBe(true)
   })
 })

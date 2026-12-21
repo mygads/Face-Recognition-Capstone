@@ -21,7 +21,11 @@ export function focusRange(track: MediaStreamTrack) {
   return range
 }
 
-export async function setFocus(track: MediaStreamTrack, distance: number | null) {
+export async function setFocus(
+  track: MediaStreamTrack,
+  distance: number | null,
+  contrast?: number,
+) {
   const range = focusRange(track)
   if (
     !range ||
@@ -33,9 +37,26 @@ export async function setFocus(track: MediaStreamTrack, distance: number | null)
     distance === null
       ? { focusMode: 'continuous' }
       : { focusMode: 'manual', focusDistance: distance }
+  const supported = track.getCapabilities?.() as
+    | (FocusCapabilities & {
+        contrast?: { min: number; max: number; step: number }
+      })
+    | undefined
+  const limits = supported?.contrast
+  const applyContrast =
+    limits &&
+    contrast !== undefined &&
+    Number.isFinite(contrast) &&
+    contrast >= limits.min &&
+    contrast <= limits.max &&
+    (contrast - limits.min) % limits.step === 0
   await track.applyConstraints({
     ...track.getConstraints?.(),
-    advanced: [target as MediaTrackConstraintSet],
+    // Keep focus independent when the driver ignores optional contrast.
+    advanced: [
+      target as MediaTrackConstraintSet,
+      ...(applyContrast ? [{ contrast } as MediaTrackConstraintSet] : []),
+    ],
   })
   const actual = track.getSettings() as MediaTrackSettings & {
     focusMode?: string

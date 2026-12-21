@@ -85,6 +85,7 @@ let previewArmed = true
 type Framing = 'auto' | 'wide' | 'standard'
 const focusLabel = import.meta.env.VITE_WEBCAM_FOCUS_LABEL?.trim()
 const focusDistance = Number(import.meta.env.VITE_WEBCAM_FOCUS_DISTANCE)
+const webcamContrast = Number(import.meta.env.VITE_WEBCAM_CONTRAST?.trim() || NaN)
 const focusAvailable = ref(false)
 const mirrorVideo = ref(true)
 const profileSize = { width: { ideal: 800 }, height: { ideal: 600 }, aspectRatio: { ideal: 4 / 3 } }
@@ -579,7 +580,11 @@ async function start(localTest = false) {
             })
           }
           if (active !== generation) return
-          const applied = await setFocus(track, useStableFocus.value ? focusDistance : null)
+          const applied = await setFocus(
+            track,
+            useStableFocus.value ? focusDistance : null,
+            webcamContrast,
+          )
           if (active !== generation) return
           focusAvailable.value = applied
           if (!applied) await setFocus(track, null)

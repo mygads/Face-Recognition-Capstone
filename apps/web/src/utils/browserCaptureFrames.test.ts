@@ -16,6 +16,36 @@ function jpeg(value: number): ArrayBuffer {
 }
 
 describe('browser capture binary framing', () => {
+  it('keeps detail on profiled cameras and recompresses oversized frames before sending', async () => {
+    const encodings: number[] = []
+    const canvas = {
+      getContext: () => ({ drawImage: vi.fn() }),
+      toBlob: (done: (b: unknown) => void, _: string, quality: number) => {
+        encodings.push(quality)
+        done({ size: quality === 1 ? 600000 : 5, arrayBuffer: () => jpeg(encodings.length) })
+      },
+    }
+    vi.stubGlobal('document', { createElement: () => canvas })
+    try {
+      const seed = canvas as unknown as HTMLCanvasElement
+      const result = await captureFrameBurst(
+        { videoWidth: 800, videoHeight: 600 } as HTMLVideoElement,
+        3,
+        new AbortController().signal,
+        undefined,
+        undefined,
+        { width: 0.4, height: 0.5 },
+        false,
+        undefined,
+        [seed, seed, seed],
+        true,
+      )
+      expect(encodings).toEqual([1, 0.9, 1, 0.9, 1, 0.9])
+      expect(result).toEqual(packCaptureFrames([jpeg(2), jpeg(4), jpeg(6)]))
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
   it('discards a duplicate blink sample before the final upload', async () => {
     const canvas = {
       getContext: () => ({ drawImage: vi.fn() }),

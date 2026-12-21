@@ -231,7 +231,10 @@ export async function captureFrameBurst(
         new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality))
       // Preserve the native samples on low-resolution retries, while keeping
       // the same byte limit and the normal bandwidth on the first attempt.
-      const preserveDetail = retryBlur && Math.max(width, height) <= 640 && targetFace
+      const preserveDetail =
+        targetFace &&
+        ((retryBlur && Math.max(width, height) <= 640) ||
+          (webcamProfile && width === 800 && height === 600))
       let blob = await encode(preserveDetail ? 1 : targetFace ? 0.9 : 0.8)
       if (preserveDetail && blob && blob.size > MAX_JPEG_BYTES) blob = await encode(0.9)
       signal.throwIfAborted()

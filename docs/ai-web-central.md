@@ -89,7 +89,9 @@ yang sesuai dengan rentang 0 sampai 1023 dan langkah 1. Pilihan Fokus
 otomatis di pratinjau mengembalikan pengaturan ke kamera. Perangkat lain
 mengikuti pengaturan browser. Jika kamera profil menghasilkan 800 × 600,
 seluruh rangkaian gambar dikirim pada ukuran itu, termasuk saat mencoba
-ulang. Tampilan video dan titik wajah mengikuti arah cermin untuk kamera
+ulang. Untuk webcam yang sama, `VITE_WEBCAM_CONTRAST` dapat diisi saat
+build setelah uji lokal. Jika kosong atau di luar rentang perangkat,
+kontras tetap mengikuti kamera. Tampilan video dan titik wajah mengikuti arah cermin untuk kamera
 depan. Gambar untuk pemeriksaan tetap mengikuti orientasi asli kamera.
 
 ### Batas resource pilot
