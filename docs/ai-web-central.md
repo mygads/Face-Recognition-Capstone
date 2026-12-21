@@ -22,7 +22,8 @@ grant capture khusus lab, bukan akses staf. Tanpa sesi aktif, kamera menunggu.
 Refresh tab memulihkan grant yang belum kedaluwarsa. Ganti layar jika perlu
 mengubah lab; rotasi PIN membatalkan grant lama.
 
-Jika verifikasi wajah gagal, tetap tatap kamera untuk pemindaian ulang otomatis.
+Jika verifikasi gagal, pastikan wajah terlihat utuh dan tahan posisi sebentar
+untuk pemindaian ulang otomatis. Arah pandangan mata tidak menjadi syarat.
 Setelah presensi berhasil atau sudah tercatat, kosongkan area kamera untuk
 peserta berikutnya. Catatan pertama tidak ditimpa. Jika hasil belum
 terkonfirmasi, periksa catatan sesi sebelum mencoba ulang. Presensi manual
@@ -164,8 +165,15 @@ kuota habis. Kamera tetap berjalan. Setelah jeda, foto baru diambil hanya
 jika petugas masih menyetujui pemeriksaan dan wajah siap. Pratinjau tidak
 mencatat presensi.
 
+Pada pratinjau petugas di desktop, format Otomatis dapat mencoba 4:3 pada
+kamera yang sama setelah dua hasil buram atau belum terverifikasi dalam
+mode lebar. Ini memberi ruang tambahan untuk dagu pada sebagian webcam.
+Format 4:3 meminta 640 × 480, sedangkan 16:9 meminta 1280 × 720. Hasil
+akhir bergantung pada kemampuan kamera dan browser. Pilih format secara
+manual jika diperlukan. Pindah format tidak mengubah ambang server.
+
 Kiosk membandingkan detail wajah dan cahaya secara lokal untuk memilih
-frame utuh dalam setiap jendela pengambilan kecuali frame terakhir. Jika
+frame utuh dalam setiap jendela pengambilan, termasuk frame terakhir. Jika
 browser dan jalur HTTP/2 atau HTTP/3 mendukung, pengiriman dimulai saat
 frame pertama siap. Frame terakhir menunggu pemeriksaan posisi. Server
 memproses paket lengkap. Jika transport streaming gagal dengan status

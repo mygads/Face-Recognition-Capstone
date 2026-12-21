@@ -80,7 +80,7 @@ export function retryGuidance(reason?: string | null, automatic = false) {
       case 'no_face':
         return 'Kembali ke tengah kamera untuk dipindai ulang.'
       default:
-        return 'Tatap lensa untuk dipindai ulang. Jika tetap gagal, minta bantuan petugas.'
+        return 'Pastikan seluruh wajah terlihat. Jika tetap gagal, minta bantuan petugas.'
     }
   }
   switch (reason) {
@@ -93,9 +93,9 @@ export function retryGuidance(reason?: string | null, automatic = false) {
     case 'multiple_faces':
       return 'Pastikan hanya satu orang terlihat di kamera.'
     case 'no_face':
-      return 'Wajah belum terlihat. Tatap kamera dan coba lagi.'
+      return 'Wajah belum terlihat. Geser ke tengah layar dan coba lagi.'
     case 'face_not_verified':
-      return 'Wajah belum terverifikasi. Tatap lensa dari depan dengan wajah terang merata. Jika tetap gagal, minta bantuan petugas.'
+      return 'Wajah belum terverifikasi. Pastikan wajah terlihat utuh dan terang merata. Jika tetap gagal, minta bantuan petugas.'
     default:
       return 'Wajah belum terverifikasi. Atur posisi dan coba lagi.'
   }
@@ -117,7 +117,7 @@ export function previewGuidanceText(reason?: string | null) {
     case 'no_face':
       return 'Wajah belum terlihat jelas. Geser ke tengah layar.'
     default:
-      return 'Identitas belum terverifikasi. Tatap lensa dari depan dan tahan posisi.'
+      return 'Identitas belum terverifikasi. Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
   }
 }
 
@@ -132,7 +132,7 @@ export function cameraCue(reason?: string | null) {
     case 'lighting_out_of_range':
       return 'Hadapkan wajah ke arah cahaya'
     default:
-      return 'Tatap lensa · Memindai ulang otomatis'
+      return 'Tahan posisi · Memindai ulang otomatis'
   }
 }
 

@@ -181,7 +181,8 @@ export async function captureFrameBurst(
       nextCaptureAt = performance.now() + 100
       context.drawImage(video, 0, 0, canvas.width, canvas.height)
       // Keep one full frame per window. Compare only local face detail, never identity.
-      if (meter && targetFace && frames.length < count - 1) {
+      // The last frame also contributes to the server's final decision.
+      if (meter && targetFace) {
         const first = meter(video, targetFace as NormalizedBox)
         if (first) {
           await delay(48, signal)

@@ -79,7 +79,11 @@ let previewController: AbortController | null = null
 let previewEpoch = 0
 let previewArmed = true
 
-let previewAbsent = 0
+type Framing = 'auto' | 'wide' | 'standard'
+const framing = ref<Framing>('auto')
+const autoStandard = ref(false)
+let framingRetries = 0
+const standardFrame = computed(() => framing.value === 'standard' || autoStandard.value)
 const video = ref<HTMLVideoElement | null>(null)
 const station = ref<HTMLElement | null>(null)
 const stream = shallowRef<MediaStream | null>(null)
@@ -251,7 +255,6 @@ function clearIdentityPreview(rearm = true) {
   previewController = null
   previewReceipt.value = null
   previewMessage.value = ''
-  previewAbsent = 0
   previewGuidance.reset()
   previewRetryAt = 0
   previewWait.value = 0
@@ -312,6 +315,26 @@ async function scanIdentityPreview() {
     const result = await verifyPreviewIdentity(bytes, signal, pausePreview)
     if (!eligible() || signal.aborted) return
     previewReceipt.value = result
+    // One fallback on the same physical camera. Do not change devices,
+    // identity rules, consent or the server's interval when reframing.
+    if (
+      result.outcome === 'retry' &&
+      (result.reason === 'face_not_verified' || result.reason === 'frame_blurry')
+    ) {
+      framingRetries++
+      if (
+        framingRetries >= 2 &&
+        framing.value === 'auto' &&
+        !standardFrame.value &&
+        cameraRatio.value > 1.5 &&
+        cameraId.value &&
+        window.matchMedia('(pointer: fine) and (min-width: 761px) and (min-height: 521px)').matches
+      ) {
+        autoStandard.value = true
+        await restartAutomaticCamera()
+        return
+      }
+    } else framingRetries = 0
     if (result.outcome === 'retry' || result.outcome === 'busy') {
       previewRetryAt = performance.now() + retryDelay(previewRetries++)
       previewGuidance.reset()
@@ -347,7 +370,10 @@ function retryIdentityPreview() {
   previewArmed = true
   void scanIdentityPreview()
 }
-watch(previewAgreed, () => clearIdentityPreview())
+watch(previewAgreed, () => {
+  framingRetries = 0
+  clearIdentityPreview()
+})
 watch(canPreviewIdentity, (allowed) => {
   if (!allowed) {
     previewAgreed.value = false
@@ -441,8 +467,9 @@ async function start(localTest = false) {
     const media = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
-        width: { ideal: 1280 },
-        height: { ideal: 720 },
+        ...(canPreviewIdentity.value && standardFrame.value
+          ? { width: { ideal: 640 }, height: { ideal: 480 }, aspectRatio: { ideal: 4 / 3 } }
+          : { width: { ideal: 1280 }, height: { ideal: 720 } }),
         frameRate: { ideal: 30, max: 30 },
         ...(selected ? { deviceId: { exact: selected } } : { facingMode: { ideal: 'user' } }),
       },
@@ -461,6 +488,7 @@ async function start(localTest = false) {
     if (!video.value) throw new Error('Elemen video belum siap.')
     video.value.srcObject = media
     await video.value.play()
+    updateCameraRatio()
     if (active !== generation) return
     if (document.hidden) {
       await stop('Kamera dihentikan untuk menjaga privasi.')
@@ -593,7 +621,7 @@ async function scan() {
         if (!video.value) throw new Error('Kamera tidak tersedia.')
         capturePercent.value = 0
         scanStage.value = 'Memindai wajah'
-        notice.value = 'Tatap kamera dan tahan posisi sebentar.'
+        notice.value = 'Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
         const count = current.frames_per_attempt ?? 5
         const upload = allowStreaming && canStreamCapture() ? burstStream(count) : null
         let pending: Promise<{ value: CaptureReceipt } | { error: unknown }> | undefined
@@ -777,7 +805,7 @@ function retryCapture() {
     faceSeenAt = undefined
     receipt.value = null
     error.value = ''
-    notice.value = 'Tatap kamera dan tahan posisi.'
+    notice.value = 'Tahan posisi sebentar.'
     positionHint.value = notice.value
     return
   }
@@ -804,12 +832,7 @@ watch(landmarks.faces, () => {
       if (previewController || previewReceipt.value || previewMessage.value)
         clearIdentityPreview(true)
       previewGuidance.reset()
-      if (faceCount.value === 0) {
-        previewAbsent++
-        if (previewAbsent >= 2) previewArmed = true
-      } else previewAbsent = 0
     } else {
-      previewAbsent = 0
       const now = performance.now()
       previewWait.value =
         previewAgreed.value && !scanning.value && (previewArmed || previewRetryAt > 0)
@@ -875,6 +898,8 @@ async function restartAutomaticCamera() {
   await start(!kioskAuthorized.value)
 }
 async function changeCamera() {
+  autoStandard.value = false
+  framingRetries = 0
   if (automaticCamera.value) await restartAutomaticCamera()
 }
 watch(agreed, (value) => {
@@ -1139,6 +1164,24 @@ onBeforeUnmount(() => {
           </svg>
           <span v-else>Layar penuh</span>
         </button>
+        <label
+          v-if="canPreviewIdentity && !fullscreenActive"
+          class="capture-camera-picker preview-framing"
+        >
+          Format
+          <select
+            v-model="framing"
+            :disabled="starting || scanning"
+            aria-label="Format kamera"
+            @change="changeCamera"
+          >
+            <option value="auto">
+              {{ autoStandard && cameraRatio < 1.5 ? 'Otomatis (4:3)' : 'Otomatis' }}
+            </option>
+            <option value="standard">4:3</option>
+            <option value="wide">16:9</option>
+          </select>
+        </label>
         <label v-if="!kioskMode && showCameraPicker" class="capture-camera-picker">
           Kamera
           <select
@@ -1242,7 +1285,7 @@ onBeforeUnmount(() => {
           <p v-if="kioskStats">{{ kioskStats }}</p>
         </div>
         <small
-          v-if="qualityHint && !receiptSuccess && !scanning && !needsManualRetry"
+          v-if="qualityHint && !receiptSuccess && !scanning && !needsManualRetry && !previewReceipt"
           class="quality-cue"
           >{{ qualityHint }}</small
         >
@@ -1320,7 +1363,16 @@ onBeforeUnmount(() => {
               Centang persetujuan untuk memeriksa identitas.
             </p>
             <template v-else>
-              <p v-if="previewMessage">{{ previewMessage }}</p>
+              <p v-if="previewMessage">
+                {{
+                  !scanning &&
+                  previewReceipt?.outcome === 'retry' &&
+                  positionHint &&
+                  positionHint !== 'Tahan posisi sebentar.'
+                    ? positionHint
+                    : previewMessage
+                }}
+              </p>
               <p v-if="previewWait" class="st-table__muted" data-testid="identity-preview-wait">
                 Coba lagi otomatis dalam {{ previewWait }} detik.
               </p>
@@ -1872,6 +1924,9 @@ video {
   padding: 6px 0;
 }
 @media (max-width: 760px), (max-height: 520px) {
+  .capture-page--preview .capture-buttons .preview-framing {
+    display: none;
+  }
   .capture-page--preview {
     height: calc(100dvh - 80px);
     gap: 6px;

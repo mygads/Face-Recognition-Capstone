@@ -15,6 +15,46 @@ function jpeg(value: number): ArrayBuffer {
 }
 
 describe('browser capture binary framing', () => {
+  it('selects the clearer image even in the final window before completing the burst', async () => {
+    vi.useFakeTimers()
+    try {
+      const video = {
+        readyState: 4,
+        videoWidth: 640,
+        videoHeight: 480,
+        get currentTime() {
+          return performance.now() / 1000
+        },
+      } as HTMLVideoElement
+      const flat = new Uint8ClampedArray(96 * 96 * 4).fill(128)
+      const texture = flat.map((_, i) => (Math.floor(i / 4) % 2 ? 176 : 80))
+      const ctx = {
+        drawImage: vi.fn(),
+        clearRect: vi.fn(),
+        getImageData: () => ({ data: performance.now() === 248 ? texture : flat }),
+      }
+      const canvas = {
+        getContext: () => ctx,
+        toBlob: (resolve: (blob: unknown) => void) =>
+          resolve({ size: 5, arrayBuffer: () => jpeg(performance.now()) }),
+      }
+      vi.stubGlobal('document', { createElement: () => canvas })
+      const burst = captureFrameBurst(
+        video,
+        3,
+        new AbortController().signal,
+        undefined,
+        undefined,
+        { x: 0.2, y: 0.2, width: 0.4, height: 0.5 } as import('./faceBoxFit').NormalizedBox,
+      )
+      await vi.advanceTimersByTimeAsync(300)
+      expect(await burst).toEqual(packCaptureFrames([jpeg(48), jpeg(148), jpeg(248)]))
+      expect(ctx.drawImage.mock.calls.filter((args) => args.length === 5)).toHaveLength(4)
+    } finally {
+      vi.unstubAllGlobals()
+      vi.useRealTimers()
+    }
+  })
   it('counts JPEG encoding time towards the interval between fresh frames', async () => {
     vi.useFakeTimers()
     try {

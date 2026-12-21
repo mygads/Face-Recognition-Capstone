@@ -20,6 +20,15 @@ it('waits for a stable face and resets after motion, a second person or a gap', 
   expect(g.update([{ ...box, x: 0.05 }], 2600)).toContain('tengah')
 })
 it('only displays safe capture guidance', () => {
+  for (const reason of ['face_not_verified', 'no_face', 'frame_blurry']) {
+    for (const hint of [
+      retryGuidance(reason),
+      retryGuidance(reason, true),
+      previewGuidanceText(reason),
+      cameraCue(reason),
+    ])
+      expect(hint).not.toMatch(/tatap|lensa dari depan/i)
+  }
   expect(retryGuidance('frame_blurry')).toContain('buram')
   expect(retryGuidance('multiple_faces')).toContain('satu orang')
   expect(retryGuidance('face_not_verified')).toContain('petugas')

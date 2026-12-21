@@ -52,19 +52,32 @@ async function prepare(
       return
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
-      value: async () => {
+      value: async (constraints: MediaStreamConstraints) => {
         if (shouldDeny) throw new DOMException('Synthetic camera denial', 'NotAllowedError')
         const canvas = document.createElement('canvas')
-        canvas.width = 640
-        canvas.height = 480
+        const wide = new URLSearchParams(location.search).has('wideTest')
+        const request = constraints?.video as MediaTrackConstraints
+        canvas.width = wide ? Number((request.width as ConstrainULongRange).ideal) : 640
+        canvas.height = wide ? Number((request.height as ConstrainULongRange).ideal) : 480
         const context = canvas.getContext('2d')!
         let n = 0
         const draw = () => {
           context.fillStyle = 'hsl(' + (n++ % 360) + ',80%,50%)'
-          context.fillRect(0, 0, 640, 480)
+          context.fillRect(0, 0, canvas.width, canvas.height)
         }
         draw()
         const stream = canvas.captureStream(30)
+        if (wide) {
+          Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+            configurable: true,
+            value: async () => [
+              { deviceId: 'synthetic', kind: 'videoinput', label: 'Synthetic Camera' },
+            ],
+          })
+          Object.defineProperty(stream.getVideoTracks()[0], 'getSettings', {
+            value: () => ({ deviceId: 'synthetic' }),
+          })
+        }
         const timer = setInterval(draw, 30)
         for (const track of stream.getTracks()) {
           const stop = track.stop.bind(track)
@@ -569,5 +582,50 @@ test('authorized identity preview requests verification only with consent and ne
   await page.getByTestId('identity-preview-toggle').uncheck()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toHaveCount(0)
   await expect(page.getByText('KAMERA AKTIF', { exact: true })).toBeVisible()
+  expect(requests.filter((url) => url.includes('/leases'))).toEqual([])
+})
+
+test('authorized identity preview retries on the same camera in 4:3 and respects a manual format', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(
+    browserName !== 'chromium' || process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1',
+    'desktop with production worker',
+  )
+  await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
+    route.fulfill({
+      contentType: 'application/javascript',
+      body: `self.onmessage=({data})=>{
+      if(data.type==='initialize') self.postMessage({type:'ready',delegate:'CPU'});
+      if(data.type==='frame'){
+        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        data.bitmap.close();
+      }
+    }`,
+    }),
+  )
+  const requests = await prepare(page, false, 'AI_WEB_CENTRAL', '', true)
+  await page.goto('/app/camera-preview?wideTest')
+  const sizes: number[] = []
+  await page.route('**/api/v1/browser-capture/identity-preview?supervised=true', async (route) => {
+    sizes.push(await page.locator('video').evaluate((v) => (v as HTMLVideoElement).videoWidth))
+    await route.fulfill({
+      json:
+        sizes.length <= 2
+          ? { outcome: 'retry', reason: 'face_not_verified' }
+          : { outcome: 'verified', student_name: 'QA', student_number: '001', class_names: ['QA'] },
+    })
+  })
+  const picker = page.getByLabel('Format kamera')
+  await expect(picker).toBeVisible()
+  await page.getByTestId('identity-preview-toggle').check()
+  await expect(page.getByText('Identitas terverifikasi')).toBeVisible({ timeout: 18000 })
+  expect(sizes).toEqual([1280, 1280, 640])
+  await picker.selectOption('wide')
+  await expect.poll(() => sizes.length).toBe(4)
+  expect(sizes[3]).toBe(1280)
+  await page.getByTestId('identity-preview-toggle').uncheck()
+  await expect(page.getByText('Identitas terverifikasi')).toHaveCount(0)
   expect(requests.filter((url) => url.includes('/leases'))).toEqual([])
 })
