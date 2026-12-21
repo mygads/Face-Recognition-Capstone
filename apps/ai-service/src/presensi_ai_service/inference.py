@@ -188,7 +188,9 @@ class RecognitionRunner:
                     reset_track(track_id)
 
 
-def build_model_runner(settings: AISettings) -> RecognitionRunner | None:
+def build_model_runner(
+    settings: AISettings, *, browser_burst: bool = False
+) -> RecognitionRunner | None:
     """Build local model adapters only when explicitly provisioned and calibrated."""
     model_paths = (settings.yunet_model_path, settings.sface_model_path)
     if all(path is None for path in model_paths):
@@ -252,6 +254,7 @@ def build_model_runner(settings: AISettings) -> RecognitionRunner | None:
                 sample_every_n_frames=settings.sample_every_n_frames,
                 best_frame_count=settings.best_frame_count,
                 max_history_frames=settings.max_history_frames,
+                allow_single_blur_gap=browser_burst,
             )
         ),
     )

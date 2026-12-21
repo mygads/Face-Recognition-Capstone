@@ -9,7 +9,9 @@ browser Web Worker. In AI_EDGE it samples the agent's existing camera stream
 without opening a second camera; in AI_WEB_CENTRAL it uses the authorized
 browser camera stream. The worker prefers GPU and falls back to CPU.
 
-This model only supplies visualization landmarks. It does not identify a
+The web capture UI also uses the mesh to time a blink. The private AI
+service independently runs the pinned landmark submodel with LiteRT on
+the selected web subject to check for bilateral eyelid motion. It does not identify a
 student, create an attendance decision, replace YuNet/SFace, or persist camera
 frames. The AI_EDGE agent remains the owner of its camera; Web Central uses the browser
 stream. In both profiles recognition-core/API rules remain unchanged.

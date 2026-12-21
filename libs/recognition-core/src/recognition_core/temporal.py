@@ -35,6 +35,7 @@ class TemporalDecisionConfig:
     best_frame_count: int = 5
     max_history_frames: int = 10
     track_ttl_seconds: float = 3.0
+    allow_single_blur_gap: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -73,6 +74,7 @@ class _FrameEvidence:
 
 @dataclass(slots=True)
 class _TrackState:
+    blur_gap_used: bool = False
     frames_seen: int = 0
     sampled_frames: int = 0
     last_observed_at: datetime | None = None
@@ -192,6 +194,27 @@ class MultiFrameDecisionEngine:
         liveness_score = liveness.live_score
 
         if not quality.acceptable:
+            # For an isolated web burst only, one focus fluctuation may
+            # interrupt the track. It never votes or returns a previous match.
+            # All subsequent votes still require a fresh live identity match.
+            if (
+                self.config.allow_single_blur_gap
+                and self.config.sample_every_n_frames == 1
+                and quality.reason_codes == ("frame_blurry",)
+                and liveness.required
+                and liveness.state == "inconclusive"
+                and liveness.reason_code == "quality_rejected"
+                and not matches
+                and state.evidence
+                and not state.blur_gap_used
+            ):
+                state.blur_gap_used = True
+                state.last_decision = self._collecting_decision(
+                    observation.track_id,
+                    observation_count=state.sampled_frames,
+                    reason_code="frame_blurry",
+                )
+                return state.last_decision
             return self._reset_with_retry(
                 observation.track_id,
                 state,

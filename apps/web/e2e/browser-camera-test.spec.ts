@@ -1,3 +1,4 @@
+import { blinkWorker, webkitBlink } from './syntheticBlink'
 import { expect, test, type Page } from '@playwright/test'
 import { readdirSync } from 'node:fs'
 
@@ -479,49 +480,16 @@ test('authorized identity preview requests verification only with consent and ne
 }) => {
   test.skip(process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1', 'requires production worker asset')
   if (browserName === 'webkit') {
-    // Windows WebKit has no MediaStream or canvas.captureStream. Supply the
-    // same moving synthetic source as the worker test, on the DOM path.
-    await page.addInitScript(() => {
-      if (typeof MediaStream !== 'undefined') return
-      const track = { stop() {}, addEventListener() {}, getSettings: () => ({}) }
-      const stream = { getTracks: () => [track], getVideoTracks: () => [track] }
-      Object.defineProperty(navigator, 'mediaDevices', {
-        value: { getUserMedia: async () => stream, enumerateDevices: async () => [] },
-      })
-      Object.defineProperties(HTMLVideoElement.prototype, {
-        srcObject: { writable: true, value: null },
-        videoWidth: { get: () => 640 },
-        videoHeight: { get: () => 480 },
-        readyState: { get: () => 4 },
-        currentTime: { get: () => performance.now() / 1000 },
-        play: { value: async () => undefined },
-      })
-      const draw = CanvasRenderingContext2D.prototype.drawImage
-      CanvasRenderingContext2D.prototype.drawImage = function (
-        this: CanvasRenderingContext2D,
-        ...args: unknown[]
-      ) {
-        if (!(args[0] instanceof HTMLVideoElement)) return Reflect.apply(draw, this, args)
-        this.fillStyle = 'hsl(' + (Math.floor(performance.now() / 5) % 360) + ',80%,50%)'
-        this.fillRect(0, 0, this.canvas.width, this.canvas.height)
-      }
-    })
-    await page.route('**/assets/domFaceLandmarker-*.js', (route) =>
-      route.fulfill({
-        contentType: 'application/javascript',
-        body: `export async function createDomFaceLandmarker() {
-          return { close(){}, detect(){return {faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:640,height:480}} }
-        }`,
-      }),
-    )
+    await webkitBlink(page)
   }
   await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
     route.fulfill({
       contentType: 'application/javascript',
-      body: `self.addEventListener('message', ({data}) => {
+      body: `${blinkWorker}
+self.addEventListener('message', ({data}) => {
       if(data.type === 'initialize') self.postMessage({type:'ready',delegate:'CPU'});
       if(data.type === 'frame') {
-        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        self.postMessage({type:'result',faces:[sampleFace()],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
       }
     });`,
@@ -596,10 +564,11 @@ test('authorized identity preview retries on the same camera in 4:3 and respects
   await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
     route.fulfill({
       contentType: 'application/javascript',
-      body: `self.onmessage=({data})=>{
+      body: `${blinkWorker}
+self.onmessage=({data})=>{
       if(data.type==='initialize') self.postMessage({type:'ready',delegate:'CPU'});
       if(data.type==='frame'){
-        self.postMessage({type:'result',faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        self.postMessage({type:'result',faces:[sampleFace()],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
       }
     }`,

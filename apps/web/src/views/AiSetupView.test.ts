@@ -14,6 +14,12 @@ const api = vi.hoisted(() => ({
   saveGatewayDeviceConfiguration: vi.fn(),
 }))
 
+vi.mock('../api/browserCapture', () => ({
+  getCaptureCapabilities: vi
+    .fn()
+    .mockResolvedValue({ deployment_profile: 'AI_WEB_CENTRAL', enabled: true }),
+}))
+
 vi.mock('../api/client', () => ({
   ApiError: class ApiError extends Error {
     code?: string
@@ -292,6 +298,31 @@ describe('AI_EDGE recognition setup', () => {
         }),
       )
       expect(wrapper.text()).not.toContain('Mode uji')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps all five samples available for web blink verification', async () => {
+    api.getAiReadiness.mockResolvedValue({ deployment_profile: 'AI_WEB_CENTRAL' })
+    api.getCentralRecognitionConfiguration.mockResolvedValue({
+      revision: 1,
+      settings: edgeRuntimeConfiguration.settings,
+    })
+    const wrapper = mountAiSetup()
+    try {
+      await flushPromises()
+      await wrapper
+        .findAll('button')
+        .find((b) => b.text() === 'Pengenalan global')!
+        .trigger('click')
+      expect(wrapper.text()).toContain('Kelima gambar diperiksa')
+      expect(wrapper.text()).not.toContain('Sampling setiap N frame')
+      await wrapper.get('.ai-setup-view__central-form').trigger('submit')
+      await flushPromises()
+      expect(api.saveCentralRecognitionConfiguration).toHaveBeenCalledWith(
+        expect.objectContaining({ sample_every_n_frames: 1 }),
+      )
     } finally {
       wrapper.unmount()
     }

@@ -23,6 +23,7 @@ import {
   burstStream,
   canStreamCapture,
   captureFrameBurst,
+  StalledCameraError,
   delay,
   ensureCaptureEligible,
 } from '../utils/browserCaptureFrames'
@@ -33,7 +34,8 @@ import {
   previewGuidanceText,
   retryGuidance,
 } from '../utils/captureGuidance'
-import { retryExplicitBusy } from '../utils/browserCaptureRetry'
+import { blinkCapture } from '../utils/blinkCapture'
+import { focusRange, setFocus } from '../utils/webcamFocus'
 
 const props = defineProps<{
   previewOnly?: boolean
@@ -80,6 +82,10 @@ let previewEpoch = 0
 let previewArmed = true
 
 type Framing = 'auto' | 'wide' | 'standard'
+const focusLabel = import.meta.env.VITE_WEBCAM_FOCUS_LABEL?.trim()
+const focusDistance = Number(import.meta.env.VITE_WEBCAM_FOCUS_DISTANCE)
+const focusAvailable = ref(false)
+const useStableFocus = ref(true)
 const framing = ref<Framing>('auto')
 const autoStandard = ref(false)
 let framingRetries = 0
@@ -184,6 +190,7 @@ const error = ref('')
 const notice = ref('Aktifkan kamera untuk memulai.')
 const receipt = shallowRef<CaptureReceipt | null>(null)
 const autoScan = ref(true)
+watch(autoScan, () => clearBlink())
 const armed = ref(true)
 let lastBlur = false
 const guidance = captureGuidance()
@@ -195,7 +202,34 @@ let allowStreaming = true
 const absent = ref(0)
 // The worker already bounds its rate and keeps a single frame in flight.
 // Use the shared visual budget rather than forcing four landmark updates per second.
-const landmarks = useFaceLandmarks(video, enabled)
+const blink = blinkCapture()
+const snapshot = document.createElement('canvas')
+const blinkHint = ref('')
+function clearBlink() {
+  blink.reset()
+  blinkHint.value = ''
+  snapshot.width = 0
+}
+const landmarks = useFaceLandmarks(video, enabled, {
+  snapshot: () =>
+    !scanning.value &&
+    (props.previewOnly
+      ? canPreviewIdentity.value &&
+        identityPreviewReady.value &&
+        previewAgreed.value &&
+        previewArmed &&
+        !previewWait.value
+      : !diagnosticMode.value && armed.value && !!lease.value && (autoScan.value || retryPending))
+      ? snapshot
+      : undefined,
+})
+function blinkFrames() {
+  const face = selection.value.targets[0]
+  if (!face || !snapshot.width || scanning.value) return
+  const frames = blink.sample(face, snapshot, performance.now())
+  blinkHint.value = frames ? '' : 'Kedipkan kedua mata perlahan, lalu buka kembali.'
+  return frames
+}
 let generation = 0
 let controller = new AbortController()
 let renewTimer: ReturnType<typeof setInterval> | undefined
@@ -226,7 +260,7 @@ const help = computed(() =>
         ? notice.value
         : landmarks.state.value !== 'ready'
           ? landmarks.state.value === 'unavailable'
-            ? 'Panduan wajah belum tersedia. Pindai secara manual.'
+            ? 'Muat ulang panduan wajah atau minta petugas mencatat kehadiran.'
             : 'Menyiapkan deteksi wajah…'
           : faceCount.value > 1
             ? 'Pastikan hanya satu peserta berada di depan kamera.'
@@ -236,7 +270,9 @@ const help = computed(() =>
                 ? notice.value
                 : faceCount.value === 0
                   ? 'Arahkan satu wajah ke kamera.'
-                  : positionHint.value || 'Posisikan wajah di tengah dan tahan sebentar.',
+                  : blinkHint.value ||
+                    positionHint.value ||
+                    'Posisikan wajah di tengah dan tahan sebentar.',
 )
 
 function message(err: unknown) {
@@ -249,6 +285,7 @@ function message(err: unknown) {
 }
 
 function clearIdentityPreview(rearm = true) {
+  clearBlink()
   previewEpoch++
   previewController?.abort()
   if (previewController) scanning.value = false
@@ -262,7 +299,7 @@ function clearIdentityPreview(rearm = true) {
   previewArmed = rearm
 }
 
-async function scanIdentityPreview() {
+async function scanIdentityPreview(initial: HTMLCanvasElement[]) {
   if (
     performance.now() < previewQuotaUntil ||
     !canPreviewIdentity.value ||
@@ -292,6 +329,7 @@ async function scanIdentityPreview() {
     faceCount.value === 1
   scanning.value = true
   previewArmed = false
+  snapshot.width = 0
   const retryBlur = previewReceipt.value?.reason === 'frame_blurry'
   previewReceipt.value = null
   previewWait.value = 0
@@ -308,6 +346,8 @@ async function scanIdentityPreview() {
       },
       selection.value.targets[0],
       retryBlur,
+      undefined,
+      initial,
     )
     ensureCaptureEligible(signal, eligible)
     capturePercent.value = null
@@ -347,6 +387,12 @@ async function scanIdentityPreview() {
           : previewGuidanceText(result.reason)
   } catch (err) {
     if (epoch === previewEpoch && !signal.aborted) {
+      if (err instanceof StalledCameraError) {
+        previewRetryAt = performance.now() + retryDelay(previewRetries++)
+        previewMessage.value = 'Menunggu gambar baru. Kamera akan mencoba lagi otomatis.'
+        previewGuidance.reset()
+        return
+      }
       if (err instanceof ApiError && err.status === 429) {
         pausePreview(err.retryAfterSeconds ?? 60)
         previewWait.value = Math.ceil((previewQuotaUntil - performance.now()) / 1000)
@@ -368,7 +414,7 @@ async function scanIdentityPreview() {
 function retryIdentityPreview() {
   previewRetryAt = 0
   previewArmed = true
-  void scanIdentityPreview()
+  previewMessage.value = ''
 }
 watch(previewAgreed, () => {
   framingRetries = 0
@@ -464,10 +510,19 @@ async function start(localTest = false) {
   const grant = props.kioskMode ? props.kioskGrant : undefined
   try {
     const selected = cameraId.value
+    const useProfile =
+      !!focusLabel &&
+      Number.isFinite(focusDistance) &&
+      (canPreviewIdentity.value || !localTest) &&
+      window.matchMedia('(pointer: fine)').matches
+    const preset =
+      useProfile &&
+      framing.value === 'auto' &&
+      cameras.value.some((c) => c.deviceId === selected && c.label === focusLabel)
     const media = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
-        ...(canPreviewIdentity.value && standardFrame.value
+        ...(preset || (canPreviewIdentity.value && standardFrame.value)
           ? { width: { ideal: 640 }, height: { ideal: 480 }, aspectRatio: { ideal: 4 / 3 } }
           : { width: { ideal: 1280 }, height: { ideal: 720 } }),
         frameRate: { ideal: 30, max: 30 },
@@ -485,6 +540,35 @@ async function start(localTest = false) {
       return
     }
     stream.value = media
+    const track = media.getVideoTracks()[0]
+    focusAvailable.value = false
+    if (useProfile && track?.label === focusLabel) {
+      try {
+        const range = focusRange(track)
+        if (range && range.min === 0 && range.max === 1023 && range.step === 1) {
+          if (framing.value === 'auto' && !preset) {
+            await track.applyConstraints({
+              width: { ideal: 640 },
+              height: { ideal: 480 },
+              aspectRatio: { ideal: 4 / 3 },
+              frameRate: { ideal: 30, max: 30 },
+            })
+          }
+          if (active !== generation) return
+          const applied = await setFocus(track, useStableFocus.value ? focusDistance : null)
+          if (active !== generation) return
+          focusAvailable.value = applied
+          if (!applied) await setFocus(track, null)
+          if (applied && useStableFocus.value) await delay(450, signal)
+        }
+      } catch {
+        if (active === generation) {
+          focusAvailable.value = false
+          await setFocus(track, null).catch(() => false)
+        }
+      }
+      if (active !== generation || signal.aborted) return
+    }
     if (!video.value) throw new Error('Elemen video belum siap.')
     video.value.srcObject = media
     await video.value.play()
@@ -572,7 +656,7 @@ async function resolveReceipt(
   throw new Error('Hasil belum terkonfirmasi. Periksa catatan sesi sebelum memindai ulang.')
 }
 
-async function scan() {
+async function scan(initial: HTMLCanvasElement[]) {
   const current = lease.value
   if (
     !enabled.value ||
@@ -585,12 +669,13 @@ async function scan() {
     document.hidden
   )
     return
-  if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
+  if (landmarks.state.value !== 'ready' || faceCount.value !== 1) return
   const active = generation
   const signal = controller.signal
   const grant = leaseGrant
   let submitted = false
   let receiptUnresolved = false
+  snapshot.width = 0
   const retryBlur = needsManualRetry.value && lastBlur
   lastBlur = false
   const scanStarted = performance.now()
@@ -600,14 +685,14 @@ async function scan() {
   continuousFace.value = landmarks.state.value === 'ready' && faceCount.value === 1
   scanning.value = true
   retryInterrupted = false
-  const requiresLocalGuidance = landmarks.state.value === 'ready'
   const eligible = () =>
     active === generation &&
     enabled.value &&
     lease.value?.id === current.id &&
     !document.hidden &&
-    (!requiresLocalGuidance ||
-      (!retryInterrupted && landmarks.state.value === 'ready' && faceCount.value === 1))
+    !retryInterrupted &&
+    landmarks.state.value === 'ready' &&
+    faceCount.value === 1
   needsManualRetry.value = false
   waitingForNextParticipant.value = false
   armed.value = false
@@ -615,102 +700,78 @@ async function scan() {
   receipt.value = null
   if (receiptTimer) clearTimeout(receiptTimer)
   try {
-    const result = await retryExplicitBusy(
-      async () => {
-        const attempt = crypto.randomUUID()
-        if (!video.value) throw new Error('Kamera tidak tersedia.')
-        capturePercent.value = 0
-        scanStage.value = 'Memindai wajah'
-        notice.value = 'Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
-        const count = current.frames_per_attempt ?? 5
-        const upload = allowStreaming && canStreamCapture() ? burstStream(count) : null
-        let pending: Promise<{ value: CaptureReceipt } | { error: unknown }> | undefined
-        let bytes: ArrayBuffer
-        try {
-          bytes = await captureFrameBurst(
-            video.value,
-            current.frames_per_attempt ?? 5,
-            signal,
-            eligible,
-            (done, total) => {
-              if (active === generation) updateProgress(done, total)
-            },
-            landmarks.state.value === 'ready' ? selection.value.targets[0] : undefined,
-            retryBlur,
-            upload
-              ? (frame) => {
-                  upload.push(frame)
-                  pending ??= sendCaptureAttempt(
-                    current.id,
-                    attempt,
-                    upload.body,
-                    signal,
-                    grant,
-                  ).then(
-                    (value) => ({ value }),
-                    (error) => ({ error }),
-                  )
-                }
-              : undefined,
-          )
-          ensureCaptureEligible(signal, eligible)
-        } catch (err) {
-          upload?.abort()
-          throw err
-        }
-        capturePercent.value = null
-        scanStage.value = 'Memverifikasi wajah'
-        notice.value = 'Tunggu konfirmasi presensi.'
-        let result: CaptureReceipt
-        try {
-          submitted = true
-          receiptUnresolved = true
-          if (upload && pending) {
-            upload.finish(bytes)
-            const response = await pending
-            if ('error' in response) {
-              allowStreaming = false
-              // Some HTTP/2 proxies reject streaming POST. Retry the identical
-              // packet once under the same idempotency key while still eligible.
-              const failure = response.error
-              if (
-                !(failure instanceof ApiError) ||
-                ![0, 411, 501].includes(failure.status) ||
-                !eligible()
+    const attempt = crypto.randomUUID()
+    if (!video.value) throw new Error('Kamera tidak tersedia.')
+    capturePercent.value = 0
+    scanStage.value = 'Memindai wajah'
+    notice.value = 'Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
+    const count = current.frames_per_attempt ?? 5
+    const upload = allowStreaming && canStreamCapture() ? burstStream(count) : null
+    let pending: Promise<{ value: CaptureReceipt } | { error: unknown }> | undefined
+    let bytes: ArrayBuffer
+    try {
+      bytes = await captureFrameBurst(
+        video.value,
+        current.frames_per_attempt ?? 5,
+        signal,
+        eligible,
+        (done, total) => {
+          if (active === generation) updateProgress(done, total)
+        },
+        landmarks.state.value === 'ready' ? selection.value.targets[0] : undefined,
+        retryBlur,
+        upload
+          ? (frame) => {
+              upload.push(frame)
+              pending ??= sendCaptureAttempt(current.id, attempt, upload.body, signal, grant).then(
+                (value) => ({ value }),
+                (error) => ({ error }),
               )
-                throw failure
-              result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
-            } else result = response.value
-          } else result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
-        } catch (err) {
-          signal.throwIfAborted()
-          if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
-          scanStage.value = 'Memeriksa catatan presensi'
-          notice.value = 'Koneksi terganggu. Jangan pindai ulang dulu.'
-          result = await resolveReceipt(current.id, attempt, signal, grant)
-        }
-        if (result.outcome === 'checking') {
-          scanStage.value = 'Memeriksa catatan presensi'
-          result = await resolveReceipt(current.id, attempt, signal, grant)
-        }
-        receiptUnresolved = false
-        return result
-      },
-      signal,
-      () =>
-        active === generation &&
-        enabled.value &&
-        lease.value?.id === current.id &&
-        !document.hidden &&
-        !retryInterrupted &&
-        landmarks.state.value === 'ready' &&
-        faceCount.value === 1,
-      () => {
-        capturePercent.value = null
-        scanStage.value = 'Menunggu giliran'
-        notice.value = 'Server sibuk. Menunggu sebentar untuk mencoba ulang.'
-      },
-    )
+            }
+          : undefined,
+        initial,
+      )
+      ensureCaptureEligible(signal, eligible)
+    } catch (err) {
+      upload?.abort()
+      throw err
+    }
+    capturePercent.value = null
+    scanStage.value = 'Memverifikasi wajah'
+    notice.value = 'Tunggu konfirmasi presensi.'
+    let result: CaptureReceipt
+    try {
+      submitted = true
+      receiptUnresolved = true
+      if (upload && pending) {
+        upload.finish(bytes)
+        const response = await pending
+        if ('error' in response) {
+          allowStreaming = false
+          // Some HTTP/2 proxies reject streaming POST. Retry the identical
+          // packet once under the same idempotency key while still eligible.
+          const failure = response.error
+          if (
+            !(failure instanceof ApiError) ||
+            ![0, 411, 501].includes(failure.status) ||
+            !eligible()
+          )
+            throw failure
+          result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
+        } else result = response.value
+      } else result = await sendCaptureAttempt(current.id, attempt, bytes, signal, grant)
+    } catch (err) {
+      signal.throwIfAborted()
+      if (!(err instanceof ApiError) || ![0, 502, 503, 504].includes(err.status)) throw err
+      scanStage.value = 'Memeriksa catatan presensi'
+      notice.value = 'Koneksi terganggu. Jangan pindai ulang dulu.'
+      result = await resolveReceipt(current.id, attempt, signal, grant)
+    }
+    if (result.outcome === 'checking') {
+      scanStage.value = 'Memeriksa catatan presensi'
+      result = await resolveReceipt(current.id, attempt, signal, grant)
+    }
+    receiptUnresolved = false
     if (active !== generation) return
     receipt.value = result
     lastBlur = result.outcome === 'retry' && result.reason === 'frame_blurry'
@@ -739,8 +800,8 @@ async function scan() {
       result.outcome === 'retry' || result.outcome === 'busy' || result.outcome === 'unavailable'
     if (
       props.kioskMode &&
-      result.outcome === 'retry' &&
-      autoRetryReasons.has(result.reason ?? '') &&
+      (result.outcome === 'busy' ||
+        (result.outcome === 'retry' && autoRetryReasons.has(result.reason ?? ''))) &&
       landmarks.state.value === 'ready'
     ) {
       retryAt.value =
@@ -769,6 +830,12 @@ async function scan() {
     }, 4500)
   } catch (err) {
     if (active === generation) {
+      if (props.kioskMode && !submitted && !signal.aborted && err instanceof StalledCameraError) {
+        needsManualRetry.value = true
+        retryAt.value = performance.now() + retryDelay(retryCount++)
+        notice.value = 'Menunggu gambar baru. Kamera akan mencoba lagi otomatis.'
+        return
+      }
       if (props.kioskMode && !submitted && retryInterrupted && !signal.aborted) {
         armed.value = true
         positionHint.value = ''
@@ -796,22 +863,21 @@ async function scan() {
 
 function retryCapture() {
   if (scanning.value || !needsManualRetry.value || unresolvedReceipt.value) return
-  if (landmarks.state.value === 'ready' && faceCount.value !== 1) return
+  if (landmarks.state.value !== 'ready' || faceCount.value !== 1) return
   armed.value = true
   retryAt.value = 0
-  if (landmarks.state.value === 'ready') {
-    guidance.reset()
-    retryPending = true
-    faceSeenAt = undefined
-    receipt.value = null
-    error.value = ''
-    notice.value = 'Tahan posisi sebentar.'
-    positionHint.value = notice.value
-    return
-  }
-  void scan()
+  guidance.reset()
+  retryPending = true
+  faceSeenAt = undefined
+  receipt.value = null
+  error.value = ''
+  notice.value = 'Tahan posisi sebentar.'
+  positionHint.value = notice.value
 }
 
+function armOnce() {
+  retryPending = true
+}
 function prepareNextParticipant() {
   if (!waitingForNextParticipant.value || unresolvedReceipt.value) return
   waitingForNextParticipant.value = false
@@ -826,6 +892,7 @@ watch(landmarks.faces, () => {
     measuredAt = performance.now()
     qualityHint.value = frameHint(detailMeter(video.value, face))
   }
+  if (faceCount.value !== 1 || landmarks.state.value !== 'ready') clearBlink()
   if (props.previewOnly && enabled.value) {
     if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
       previewWait.value = 0
@@ -844,8 +911,17 @@ watch(landmarks.faces, () => {
         previewGuidance.reset()
       }
       positionHint.value = previewGuidance.update(selection.value.targets, now, cameraRatio.value)
-      if (previewArmed && !previewWait.value && previewAgreed.value && !positionHint.value)
-        void scanIdentityPreview()
+      if (
+        previewArmed &&
+        !previewWait.value &&
+        previewAgreed.value &&
+        !positionHint.value &&
+        identityPreviewReady.value &&
+        !scanning.value
+      ) {
+        const frames = blinkFrames()
+        if (frames) void scanIdentityPreview(frames)
+      } else if (positionHint.value) clearBlink()
     }
     return
   }
@@ -884,7 +960,15 @@ watch(landmarks.faces, () => {
     }
     if ((autoScan.value || retryPending) && armed.value && faceCount.value === 1) faceSeenAt ??= now
     positionHint.value = guidance.update(selection.value.targets, now, cameraRatio.value)
-    if ((autoScan.value || retryPending) && armed.value && !positionHint.value) void scan()
+    if (
+      (autoScan.value || retryPending) &&
+      armed.value &&
+      faceCount.value === 1 &&
+      !positionHint.value
+    ) {
+      const frames = blinkFrames()
+      if (frames) void scan(frames)
+    } else if (positionHint.value) clearBlink()
   }
 })
 // Automatic preview is a camera lifecycle feature, not biometric consent.
@@ -1182,6 +1266,20 @@ onBeforeUnmount(() => {
             <option value="wide">16:9</option>
           </select>
         </label>
+        <label
+          v-if="canPreviewIdentity && focusAvailable && !fullscreenActive"
+          class="capture-camera-picker preview-framing"
+        >
+          <select
+            v-model="useStableFocus"
+            aria-label="Fokus kamera"
+            :disabled="scanning || starting"
+            @change="changeCamera"
+          >
+            <option :value="true">Fokus stabil</option>
+            <option :value="false">Fokus otomatis</option>
+          </select>
+        </label>
         <label v-if="!kioskMode && showCameraPicker" class="capture-camera-picker">
           Kamera
           <select
@@ -1250,6 +1348,9 @@ onBeforeUnmount(() => {
           :confirmed="receiptSuccess && continuousFace && faceCount === 1 && !scanning"
           :box-only="false"
         />
+        <div v-if="previewOnly && blinkHint && !scanning" class="live-hint" role="status">
+          {{ blinkHint }}
+        </div>
         <div v-if="!enabled" class="camera-placeholder">
           {{ starting ? 'Menyiapkan kamera...' : 'Kamera belum aktif' }}
         </div>
@@ -1266,6 +1367,7 @@ onBeforeUnmount(() => {
             >✓ Sudah tercatat · {{ receipt?.student_name }}</template
           >
           <template v-else-if="unresolvedReceipt">Tunggu konfirmasi petugas</template>
+          <template v-else-if="retryAt && !receipt">{{ notice }}</template>
           <template v-else-if="retryAt">{{
             faceCount > 1
               ? 'Satu orang saja'
@@ -1363,7 +1465,7 @@ onBeforeUnmount(() => {
               Centang persetujuan untuk memeriksa identitas.
             </p>
             <template v-else>
-              <p v-if="previewMessage">
+              <p v-if="previewMessage && !blinkHint">
                 {{
                   !scanning &&
                   previewReceipt?.outcome === 'retry' &&
@@ -1470,11 +1572,14 @@ onBeforeUnmount(() => {
             !diagnosticMode &&
             !needsManualRetry &&
             !unresolvedReceipt &&
-            (!kioskMode || landmarks.state.value === 'unavailable')
+            !kioskMode &&
+            !autoScan &&
+            !retryPending &&
+            landmarks.state.value === 'ready'
           "
           type="button"
           :disabled="scanning || !armed || (landmarks.state.value === 'ready' && faceCount !== 1)"
-          @click="scan"
+          @click="armOnce"
         >
           Pindai peserta
         </button>
@@ -1488,7 +1593,7 @@ onBeforeUnmount(() => {
             ((!armed && !retryAt) || landmarks.state.value !== 'ready')
           "
           type="button"
-          :disabled="landmarks.state.value === 'ready' && faceCount !== 1"
+          :disabled="landmarks.state.value !== 'ready' || faceCount !== 1"
           @click="retryCapture"
         >
           Coba lagi
@@ -1635,7 +1740,7 @@ video {
   pointer-events: none;
 }
 @media (min-width: 761px) {
-  .live-hint:not(.confirmed) {
+  .capture-page--kiosk .live-hint:not(.confirmed) {
     display: none;
   }
 }

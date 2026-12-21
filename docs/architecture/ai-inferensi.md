@@ -108,6 +108,12 @@ akses dibatasi jaringan operasi). Liveness default disabled.
 Core menerima capture biner dari browser berizin, memvalidasi lease dan roster,
 lalu menghubungi AI Service privat. Worker pool melakukan inference dan
 mengembalikan keputusan kepada Core; tidak membuat attendance record sendiri.
+Untuk profil web, AI menghitung ulang bukaan kedua mata pada gambar pertama,
+kedua dan terakhir dengan model landmark lokal. Ketiganya harus lolos
+pemeriksaan kualitas, keaslian dan kecocokan pada subjek yang sama.
+Satu gambar buram di antara kedipan dan gambar terakhir boleh dilewati
+tanpa menyumbang suara. Wajah berganti, keaslian gagal atau hasil ambigu
+menggagalkan verifikasi. Bukti kedip tidak dibawa ke percobaan berikutnya.
 Preview identitas berizin tidak membuat catatan presensi. Monitoring agregat
 membedakan kualitas capture, liveness, matching, consensus dan alasan lain.
 Lihat [panduan Web Central](../ai-web-central.md) untuk kontrak, alur kiosk

@@ -58,7 +58,12 @@ export async function createDomFaceLandmarker(signal: AbortSignal) {
     signal.throwIfAborted()
   }
   return {
-    detect(source: LandmarkSource, width: number, height: number, timestamp: number) {
+    detect(
+      source: LandmarkSource | HTMLCanvasElement,
+      width: number,
+      height: number,
+      timestamp: number,
+    ) {
       if (closed) throw new Error('Landmark session closed')
       const size = getFaceMeshInputSize(width, height, 320, 76_800)
       if (input.width !== size.width || input.height !== size.height) {

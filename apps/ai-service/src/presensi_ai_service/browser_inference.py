@@ -13,8 +13,10 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -24,12 +26,19 @@ from pydantic import BaseModel, ConfigDict, Field
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.image_decode import ImageDecodeError, decode_image_bytes
 from presensi_ai_service.inference import RecognitionRunner, build_model_runner
+from recognition_core.blink import EyeMeter, Eyes, blink_pattern
 from recognition_core.browser_protocol import (
     MAX_FRAME_BYTES,
     burst_feedback,
     unpack_internal,
 )
-from recognition_core.domain import FaceEmbedding, FrameObservation, GalleryEntry
+from recognition_core.domain import (
+    CandidateMatch,
+    FaceDetection,
+    FaceEmbedding,
+    FrameObservation,
+    GalleryEntry,
+)
 from recognition_core.opencv_models import SFaceModel
 from recognition_core.prepared_matching import PreparedExactMatcher
 
@@ -126,6 +135,7 @@ class BrowserStageMetrics:
                 "liveness",
                 "embed",
                 "match",
+                "motion",
                 "inference",
                 "total",
             )
@@ -173,6 +183,7 @@ class BrowserStageMetrics:
             "spoof",
             "liveness_rejected",
             "liveness_inconclusive",
+            "liveness_motion",
             "liveness_below_threshold",
             "liveness_score_missing",
         }:
@@ -227,6 +238,8 @@ class BrowserPool:
         settings: AISettings,
         workers: list[RecognitionRunner],
         *,
+        meters: Sequence[Callable[[Any, FaceDetection], Eyes | None]],
+        closed_ratio: float,
         max_waiting: int = 6,
         wait_seconds: float = 0.25,
     ) -> None:
@@ -238,6 +251,12 @@ class BrowserPool:
             or not 0 <= wait_seconds <= 0.25
         ):
             raise ValueError("Invalid bounded browser worker admission.")
+        if not 0 < closed_ratio < 1 or settings.sample_every_n_frames != 1:
+            raise ValueError(
+                "Web blink verification requires a valid ratio and stride one."
+            )
+        self._meters = dict(zip(workers, meters, strict=True))
+        self._closed_ratio = closed_ratio
         self._condition = threading.Condition()
         self._waiters: deque[object] = deque()
         self._max_waiting = max_waiting
@@ -410,7 +429,17 @@ class BrowserPool:
                     )
 
             phase = time.monotonic()
+            selected: list[
+                tuple[FaceDetection, bool, CandidateMatch | None] | None
+            ] = []
+
+            def target(
+                face: FaceDetection, switched: bool, best: CandidateMatch | None
+            ) -> None:
+                selected[-1] = (face, switched, best)
+
             for index, image in enumerate(decoded):
+                selected.append(None)
                 if (
                     time.monotonic() - started
                     >= self.settings.inference_timeout_seconds
@@ -423,6 +452,7 @@ class BrowserPool:
                         track_id, captured + timedelta(milliseconds=100 * index)
                     ),
                     timing_observer=observe,
+                    target_observer=target,
                 )
                 frame_reasons.append(
                     "matched"
@@ -443,10 +473,42 @@ class BrowserPool:
                 and self.settings.liveness_required
                 and self.settings.liveness_enabled
             )
+            # Open, blink, then fresh open samples. Never trust a client flag.
+            # Only check the same continuously selected, live, matching subject.
+            rejection = result.reason_code
+            if accepted:
+                start_motion = time.monotonic()
+                meter = self._meters[runner]
+                evidence: list[Eyes | None] = []
+                for i, item in enumerate(selected):
+                    if not item or item[1]:
+                        break
+                    face, _, best = item
+                    if frame_reasons[i] == "frame_blurry" and 1 < i < len(selected) - 1:
+                        continue
+                    if (
+                        frame_reasons[i] not in {"matched", "awaiting_consensus"}
+                        or best is None
+                        or best.student_id != result.student_id
+                    ):
+                        break
+                    if i in (0, 1, len(selected) - 1):
+                        evidence.append(meter(decoded[i], face))
+                if len(evidence) != 3 or not blink_pattern(
+                    evidence[0], evidence[1], evidence[2], self._closed_ratio
+                ):
+                    accepted = False
+                    rejection = "liveness_motion"
+                timings["motion"] = time.monotonic() - start_motion
+                if (
+                    time.monotonic() - started
+                    >= self.settings.inference_timeout_seconds
+                ):
+                    raise HTTPException(504, "inference_timeout")
             outcome = "processed"
             self.metrics.record_frames(frame_reasons, accepted)
             if not accepted:
-                self.metrics.record_rejection(result.reason_code)
+                self.metrics.record_rejection(rejection)
             return {
                 "attempt_id": str(data.attempt_id),
                 "revision": data.revision,
@@ -494,11 +556,18 @@ def build_browser_pool(settings: AISettings) -> BrowserPool | None:
     cv2.setNumThreads(1)
     workers = []
     for _ in range(count):
-        runner = build_model_runner(settings)
+        runner = build_model_runner(settings, browser_burst=True)
         if runner is None:
             return None
         workers.append(runner)
-    return BrowserPool(settings, workers)
+    path = os.environ.get("PRESENSI_WEB_BLINK_MODEL_PATH", "").strip()
+    ratio = float(os.environ.get("PRESENSI_WEB_BLINK_CLOSED_RATIO", "0"))
+    if not path or not 0 < ratio < 1:
+        raise ValueError(
+            "Configure a local landmark model and blink ratio for Web Central."
+        )
+    meters = [EyeMeter(Path(path)) for _ in workers]
+    return BrowserPool(settings, workers, meters=meters, closed_ratio=ratio)
 
 
 @router.post("/internal/web-capture/burst")

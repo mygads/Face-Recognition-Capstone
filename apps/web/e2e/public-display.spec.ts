@@ -1,3 +1,4 @@
+import { blinkWorker, webkitBlink } from './syntheticBlink'
 import { expect, test } from '@playwright/test'
 
 test.beforeEach(async ({ page }) => {
@@ -703,7 +704,7 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
         const context = canvas.getContext('2d')!
         let n = 0
         const draw = () => {
-          context.fillStyle = 'hsl(' + (n++ % 360) + ',70%,50%)'
+          context.fillStyle = 'hsl(' + ((n++ * 17) % 360) + ',70%,50%)'
           context.fillRect(0, 0, 640, 480)
         }
         draw()
@@ -777,7 +778,9 @@ test('Web Central public kiosk auto-starts one camera and never grants a guest a
 
 test('PIN grant activates Web Central presensi without staff login and survives refresh', async ({
   page,
+  browserName,
 }) => {
+  if (browserName === 'webkit') await webkitBlink(page)
   await page.setViewportSize({ width: 390, height: 844 })
   // Simulate a proxy that accepts HTTP/2 but requires Content-Length on POST.
   // Only synthetic camera pixels are used in this test.
@@ -877,6 +880,7 @@ test('PIN grant activates Web Central presensi without staff login and survives 
     return route.fulfill({ status: 503, json: { error: { code: 'unavailable' } } })
   })
   await page.addInitScript(() => {
+    if (typeof MediaStream === 'undefined') return
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
       value: async () => {
@@ -990,10 +994,11 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   await page.route(/\/faceLandmarker\.worker(?:-[\w-]+\.js|\.ts\?.*)$/, (route) =>
     route.fulfill({
       contentType: 'application/javascript',
-      body: `self.addEventListener('message', ({data}) => {
+      body: `${blinkWorker}
+self.addEventListener('message', ({data}) => {
       if(data.type === 'initialize') setTimeout(()=>self.postMessage({type:'ready',delegate:'CPU'}),850);
       if(data.type === 'frame') {
-        self.postMessage({type:'result',faces:[{x:.03,y:.1,width:.11,height:.12},{x:.25,y:.25,width:.5,height:.5,acceptable:true,landmarks:Array.from({length:478},(_,i)=>[.4+(i%13)/100,.4+(i%17)/100])}],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
+        self.postMessage({type:'result',faces:[{x:.03,y:.1,width:.11,height:.12},sampleFace()],width:data.bitmap.width,height:data.bitmap.height,inferenceMs:1,delegate:'CPU'});
         data.bitmap.close();
       }
     });`,
@@ -1007,10 +1012,11 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   initialHeight = await videoHeight()
   expect(initialHeight).toBeGreaterThan(0)
   await expect(page.getByText(/Pindai secara manual/)).toHaveCount(0)
-  await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible()
-  expect(
-    await page.evaluate(() => performance.getEntriesByName('test-identical-retry').length),
-  ).toBe(1)
+  await expect(page.getByText(/Gambar buram.*otomatis/)).toBeVisible({ timeout: 12000 })
+  if (browserName === 'chromium')
+    expect(
+      await page.evaluate(() => performance.getEntriesByName('test-identical-retry').length),
+    ).toBe(1)
   await expect(page.getByRole('button', { name: 'Coba lagi', exact: true })).toHaveCount(0)
   await expect(page.locator('.live-hint')).toBeVisible()
   expect(await videoHeight()).toBe(initialHeight)
@@ -1061,6 +1067,8 @@ test('PIN grant activates Web Central presensi without staff login and survives 
   expect(attempts).toBe(3)
   await expect(page.getByRole('heading', { name: 'Sudah melakukan presensi' })).toBeVisible()
   await expect(page.getByText(/Dikonfirmasi dalam .* sejak wajah terdeteksi/)).toBeVisible()
+  await page.getByRole('button', { name: 'Ganti layar' }).click()
+  await expect(page.getByTestId('display-pin-input')).toBeVisible()
   expect(staffRefreshes).toBe(0)
   expect(forbiddenRequests).toEqual([])
 })

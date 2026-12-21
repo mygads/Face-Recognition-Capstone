@@ -22,8 +22,10 @@ grant capture khusus lab, bukan akses staf. Tanpa sesi aktif, kamera menunggu.
 Refresh tab memulihkan grant yang belum kedaluwarsa. Ganti layar jika perlu
 mengubah lab; rotasi PIN membatalkan grant lama.
 
-Jika verifikasi gagal, pastikan wajah terlihat utuh dan tahan posisi sebentar
-untuk pemindaian ulang otomatis. Arah pandangan mata tidak menjadi syarat.
+Saat panduan muncul, kedipkan kedua mata perlahan dan buka kembali.
+Tetap lihat layar seperti biasa. Jika verifikasi gagal, pastikan seluruh wajah
+terlihat dan ikuti panduan kedip berikutnya. Petugas dapat mencatat presensi
+secara manual bila peserta kesulitan berkedip atau panduan tidak tersedia.
 Setelah presensi berhasil atau sudah tercatat, kosongkan area kamera untuk
 peserta berikutnya. Catatan pertama tidak ditimpa. Jika hasil belum
 terkonfirmasi, periksa catatan sesi sebelum mencoba ulang. Presensi manual
@@ -61,6 +63,31 @@ Jangan gabungkan overlay STB. Rahasia dan kredensial di luar Git; gunakan
 [contoh environment](../infra/deployment/ai-web-central.env.example).
 Hanya origin web HTTPS yang dipublikasikan; database, AI dan endpoint internal
 tetap privat. Browser membutuhkan HTTPS kecuali localhost.
+
+### Persiapan pemeriksaan kedipan
+
+Jalankan `npm run build` dari `apps/web`. Salin `public/models/face_landmarker.task`
+dari hasil penyiapan model ke direktori bobot yang dipasang sebagai `/models`
+di AI Service. Periksa SHA-256 sesuai [daftar model](models.md). Ulangi saat
+memperbarui aset. Gunakan image AI yang menyertakan LiteRT. Konfigurasikan
+`PRESENSI_WEB_BLINK_CLOSED_RATIO` dari pengukuran lokal (lebih dari 0 dan
+kurang dari 1) dan gunakan sampling setiap satu gambar. Tanpa berkas atau
+konfigurasi valid, pengenalan web tidak siap.
+
+Untuk pilot ini rasio 0,50 dipakai sebagai nilai uji. Pada satu relawan,
+bukaan mata relatif terhadap lebarnya sekitar 0,35 saat terbuka dan sempat
+di bawah 0,10 saat berkedip. Periksa kembali pada kamera dan peserta lain.
+Uji foto cetak, tampilan HP dan pemutaran video secara terpisah. Pemeriksaan
+ini tidak menjamin penolakan video, kamera virtual atau kiriman yang direkayasa.
+Pengawasan petugas tetap diperlukan.
+
+Profil fokus desktop bersifat opsional. Atur `VITE_WEBCAM_FOCUS_LABEL`
+sesuai nama persis kamera dan `VITE_WEBCAM_FOCUS_DISTANCE` sesuai hasil uji
+sebelum membangun web. Nilai ini terlihat di browser. Profil uji meminta
+640 x 480 dalam mode otomatis dan memakai fokus 300 hanya pada webcam
+yang sesuai dengan rentang 0 sampai 1023 dan langkah 1. Pilihan Fokus
+otomatis di pratinjau mengembalikan pengaturan ke kamera. Perangkat lain
+mengikuti pengaturan browser.
 
 ### Batas resource pilot
 
@@ -114,7 +141,9 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 ## Aliran data dan batas
 
 - Capture mengirim lima JPEG berbeda dalam framing biner, sisi panjang
-  maksimum 960 px. Jeda target 100 ms antar-frame. Persentase menunjukkan
+  maksimum 960 px. Dua gambar pertama menangkap mata terbuka dan saat
+  berkedip. Setelah mata kembali terbuka, browser memilih tiga gambar
+  berikutnya dalam jendela sekitar 100 ms per gambar. Persentase menunjukkan
   pengambilan gambar saja. Sesudahnya browser menunggu keputusan server.
   Untuk wajah besar, browser mengecilkan seluruh gambar dengan sisi panjang
   hingga 640 px atau 512 px saat mengulang setelah buram. Wajah kecil
@@ -130,8 +159,8 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 - Galeri sesi dibatasi 3.000 template dan minimal dua identitas terdaftar.
   AI Service memproses frame dalam RAM; template tidak diberikan ke browser.
 - Worker pool terbatas, maksimum enam penunggu pada konfigurasi pilot,
-  batas tunggu 250 ms. Saat server menyatakan sibuk, klien mencoba ulang
-  maksimal dua kali. Jika status penyimpanan belum pasti, klien memeriksa
+  batas tunggu 250 ms. Saat server menyatakan sibuk, kiosk menunggu
+  kedipan baru untuk mencoba ulang. Jika status penyimpanan belum pasti, klien memeriksa
   tanda terima dengan ID yang sama tanpa mengunggah ulang gambar.
 - Setelah penolakan kualitas atau wajah belum terverifikasi, kiosk menunggu
   satu wajah stabil dan memulai pemindaian baru dengan ID baru. Jeda naik

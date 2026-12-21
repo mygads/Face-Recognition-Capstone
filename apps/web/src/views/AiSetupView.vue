@@ -474,6 +474,7 @@ async function saveEnrollment(): Promise<void> {
 }
 
 async function saveCentral(): Promise<void> {
+  if (webCentral.value) centralForm.value.sample_every_n_frames = 1
   centralForm.value.min_top1_similarity = parseThresholdText(centralTop1Text.value)
   centralForm.value.min_top1_top2_margin = parseThresholdText(centralMarginText.value)
   const invalid = sanitizeRecognitionForm(centralForm.value)
@@ -1751,10 +1752,13 @@ onBeforeUnmount(() => {
                 v-model.number="centralForm.minimum_agreeing_frames"
                 type="number"
                 min="1"
-                max="10"
+                :max="webCentral ? 5 : 10"
                 required
             /></label>
-            <label
+            <p v-if="webCentral" class="ai-setup-view__note">
+              Kelima gambar diperiksa untuk memastikan kedipan dan kecocokan wajah.
+            </p>
+            <label v-else
               >Sampling setiap N frame<UiInput
                 v-model.number="centralForm.sample_every_n_frames"
                 type="number"

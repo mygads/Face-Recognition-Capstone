@@ -8,6 +8,7 @@ from typing import Callable, Final, TypeVar
 
 from recognition_core.domain import (
     CandidateMatch,
+    FaceDetection,
     FaceQuality,
     FrameObservation,
     GalleryEntry,
@@ -90,6 +91,8 @@ class RecognitionPipeline:
         observation: FrameObservation,
         *,
         timing_observer: Callable[[str, float], None] | None = None,
+        target_observer: Callable[[FaceDetection, bool, CandidateMatch | None], None]
+        | None = None,
     ) -> TrackDecision:
         if not _timed_stage(
             timing_observer,
@@ -247,6 +250,11 @@ class RecognitionPipeline:
                         required=liveness.required,
                         passed=liveness.passed,
                     )
+
+            if target_observer is not None:
+                target_observer(
+                    detection, target_switched, matches[0] if matches else None
+                )
 
         decision = _timed_stage(
             timing_observer,

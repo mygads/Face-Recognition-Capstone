@@ -82,7 +82,7 @@ export function getSourceFrame(source: LandmarkSource): {
 export function useFaceLandmarks<TSource extends LandmarkSource>(
   image: Ref<TSource | null>,
   enabled: Readonly<Ref<boolean>>,
-  options: { frameIntervalMs?: number } = {},
+  options: { frameIntervalMs?: number; snapshot?: () => HTMLCanvasElement | undefined } = {},
 ) {
   const frameIntervalMs = Math.max(FRAME_INTERVAL_MS, options.frameIntervalMs ?? 0)
   const faces = shallowRef<OverlayFace[]>([])
@@ -207,13 +207,38 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
       return
     }
 
+    // Freeze the exact video sample used for this mesh until the result arrives.
+    // Only opted-in web capture uses this single reusable canvas.
+    const snapshot = options.snapshot?.()
+    if (snapshot && 'videoWidth' in source) {
+      const scale = Math.min(1, 960 / Math.max(frame.width, frame.height))
+      try {
+        const w = Math.round(frame.width * scale)
+        const h = Math.round(frame.height * scale)
+        if (snapshot.width !== w) snapshot.width = w
+        if (snapshot.height !== h) snapshot.height = h
+        const context = snapshot.getContext('2d')
+        if (!context) throw new Error()
+        context.drawImage(source, 0, 0, w, h)
+      } catch {
+        snapshot.width = 0
+        fail('Gambar kamera tidak tersedia. Muat ulang panduan wajah.')
+        return
+      }
+    }
+    const input = snapshot ?? source
     frameInFlight = true
     frameStartedAt = performance.now()
     if (activeDomMesh) {
       // Synchronous MediaPipe inference on the DOM thread. Use small frames,
       // one inference at a time, and at least as much rest as work.
       try {
-        const result = activeDomMesh.detect(source, frame.width, frame.height, frameStartedAt)
+        const result = activeDomMesh.detect(
+          input,
+          snapshot?.width ?? frame.width,
+          snapshot?.height ?? frame.height,
+          frameStartedAt,
+        )
         if (activeGeneration !== generation || activeDomMesh !== domMesh) return
         publishResult(result.faces, result.width, result.height)
         const elapsed = performance.now() - frameStartedAt
@@ -236,8 +261,8 @@ export function useFaceLandmarks<TSource extends LandmarkSource>(
       const meshSize = getFaceMeshInputSize(frame.width, frame.height)
       bitmap =
         meshSize.width === frame.width && meshSize.height === frame.height
-          ? await createImageBitmap(source)
-          : await createImageBitmap(source, {
+          ? await createImageBitmap(input)
+          : await createImageBitmap(input, {
               resizeWidth: meshSize.width,
               resizeHeight: meshSize.height,
               resizeQuality: 'low',

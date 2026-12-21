@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import {
   burstStream,
+  StalledCameraError,
   frameHint,
   measureDetail,
   captureFrameBurst,
@@ -15,6 +16,33 @@ function jpeg(value: number): ArrayBuffer {
 }
 
 describe('browser capture binary framing', () => {
+  it('discards a duplicate blink sample before the final upload', async () => {
+    const canvas = {
+      getContext: () => ({ drawImage: vi.fn() }),
+      toBlob: (resolve: (blob: unknown) => void) =>
+        resolve({ size: 5, arrayBuffer: () => jpeg(1) }),
+    }
+    vi.stubGlobal('document', { createElement: () => canvas })
+    try {
+      const chunk = vi.fn()
+      const seed = canvas as unknown as HTMLCanvasElement
+      const burst = captureFrameBurst(
+        { videoWidth: 640, videoHeight: 480 } as HTMLVideoElement,
+        5,
+        new AbortController().signal,
+        undefined,
+        undefined,
+        undefined,
+        false,
+        chunk,
+        [seed, seed],
+      )
+      await expect(burst).rejects.toBeInstanceOf(StalledCameraError)
+      expect(chunk).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
   it('selects the clearer image even in the final window before completing the burst', async () => {
     vi.useFakeTimers()
     try {
@@ -31,7 +59,7 @@ describe('browser capture binary framing', () => {
       const ctx = {
         drawImage: vi.fn(),
         clearRect: vi.fn(),
-        getImageData: () => ({ data: performance.now() === 248 ? texture : flat }),
+        getImageData: () => ({ data: performance.now() === 234 ? texture : flat }),
       }
       const canvas = {
         getContext: () => ctx,
@@ -48,7 +76,8 @@ describe('browser capture binary framing', () => {
         { x: 0.2, y: 0.2, width: 0.4, height: 0.5 } as import('./faceBoxFit').NormalizedBox,
       )
       await vi.advanceTimersByTimeAsync(300)
-      expect(await burst).toEqual(packCaptureFrames([jpeg(48), jpeg(148), jpeg(248)]))
+      expect(await burst).toEqual(packCaptureFrames([jpeg(68), jpeg(168), jpeg(268)]))
+      expect(ctx.clearRect).toHaveBeenCalledTimes(9)
       expect(ctx.drawImage.mock.calls.filter((args) => args.length === 5)).toHaveLength(4)
     } finally {
       vi.unstubAllGlobals()

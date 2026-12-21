@@ -101,6 +101,12 @@ export async function delay(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
+export class StalledCameraError extends Error {
+  constructor() {
+    super('Gambar kamera tidak berubah. Periksa kamera lalu coba lagi.')
+  }
+}
+
 async function waitForFreshFrame(video: HTMLVideoElement, previous: number, signal: AbortSignal) {
   const deadline = performance.now() + 2500
   while (performance.now() < deadline) {
@@ -114,7 +120,7 @@ async function waitForFreshFrame(video: HTMLVideoElement, previous: number, sign
       return video.currentTime
     await delay(35, signal)
   }
-  throw new Error('Kamera tidak mengirim frame baru.')
+  throw new StalledCameraError()
 }
 
 export function ensureCaptureEligible(signal: AbortSignal, eligible: () => boolean): void {
@@ -153,6 +159,7 @@ export async function captureFrameBurst(
   targetFace?: { width: number; height: number },
   retryBlur = false,
   onChunk?: (frame: ArrayBuffer) => void,
+  initial: HTMLCanvasElement[] = [],
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
@@ -170,7 +177,8 @@ export async function captureFrameBurst(
       const remaining = nextCaptureAt - performance.now()
       if (remaining > 0) await delay(Math.ceil(remaining), signal)
       ensureCaptureEligible(signal, eligible)
-      previous = await waitForFreshFrame(video, previous, signal)
+      const seed = initial[frames.length]
+      if (!seed) previous = await waitForFreshFrame(video, previous, signal)
       ensureCaptureEligible(signal, eligible)
 
       const width = Math.max(1, Math.round(video.videoWidth * scale))
@@ -178,24 +186,31 @@ export async function captureFrameBurst(
       if (canvas.width !== width) canvas.width = width
       if (canvas.height !== height) canvas.height = height
       // Match the 100 ms observation interval used by browser inference.
-      nextCaptureAt = performance.now() + 100
-      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      nextCaptureAt = seed ? 0 : performance.now() + 100
+      context.drawImage(seed ?? video, 0, 0, canvas.width, canvas.height)
       // Keep one full frame per window. Compare only local face detail, never identity.
       // The last frame also contributes to the server's final decision.
-      if (meter && targetFace) {
-        const first = meter(video, targetFace as NormalizedBox)
-        if (first) {
-          await delay(48, signal)
-          ensureCaptureEligible(signal, eligible)
-          if (video.currentTime > previous) {
-            const next = meter(video, targetFace as NormalizedBox)
-            if (
-              next &&
-              next.detail > first.detail &&
-              Math.abs(next.brightness - 128) <= Math.abs(first.brightness - 128) + 12
-            ) {
-              previous = video.currentTime
-              context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      if (!seed && meter && targetFace) {
+        let best = meter(video, targetFace as NormalizedBox)
+        if (best) {
+          // Sample within the existing 100ms slot. A brief autofocus
+          // adjustment should not force us to send the softest frame.
+          const baseline = best.brightness
+          for (const offset of [34, 68]) {
+            const remaining = nextCaptureAt - 100 + offset - performance.now()
+            if (remaining > 0) await delay(Math.ceil(remaining), signal)
+            ensureCaptureEligible(signal, eligible)
+            if (video.currentTime > previous) {
+              const next = meter(video, targetFace as NormalizedBox)
+              if (
+                next &&
+                next.detail > best.detail &&
+                Math.abs(next.brightness - 128) <= Math.abs(baseline - 128) + 12
+              ) {
+                best = next
+                previous = video.currentTime
+                context.drawImage(video, 0, 0, canvas.width, canvas.height)
+              }
             }
           }
         }
@@ -215,8 +230,7 @@ export async function captureFrameBurst(
           return bytes.every((value, i) => existing[i] === value)
         })
       ) {
-        if (++repeats > count)
-          throw new Error('Gambar kamera tidak berubah. Periksa kamera lalu coba lagi.')
+        if (seed || ++repeats > count) throw new StalledCameraError()
         continue
       }
       frames.push(encoded)

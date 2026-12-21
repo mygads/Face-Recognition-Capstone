@@ -20,6 +20,7 @@ from presensi_ai_service.browser_inference import BrowserPool
 from presensi_ai_service.config import AISettings
 from presensi_ai_service.inference import RecognitionRunner
 from presensi_ai_service.main import create_app
+from recognition_core.blink import blink_pattern
 from recognition_core.browser_protocol import burst_feedback, pack_internal
 from recognition_core.domain import (
     BoundingBox,
@@ -107,10 +108,21 @@ def _pool(
                 sample_every_n_frames=1,
                 best_frame_count=5,
                 max_history_frames=10,
+                allow_single_blur_gap=True,
             )
         ),
     )
-    return BrowserPool(_settings(tmp_path), [RecognitionRunner(pipeline)])
+
+    def meter(image: Any, _: FaceDetection) -> tuple[float, float]:
+        opening = 0.05 if image[0, 0, 2] in range(15, 26) else 0.3
+        return opening, opening
+
+    return BrowserPool(
+        _settings(tmp_path),
+        [RecognitionRunner(pipeline)],
+        meters=[meter],
+        closed_ratio=0.5,
+    )
 
 
 def _input() -> tuple[dict[str, Any], tuple[bytes, ...]]:
@@ -327,6 +339,61 @@ def test_browser_gallery_identity_boundaries(tmp_path: Path, case: str) -> None:
             assert result[field] is None
 
 
+@pytest.mark.parametrize(
+    ("sequence", "accepted"),
+    [
+        ("ggbgg", True),
+        ("ggbbg", False),
+        ("ggbgb", False),
+        ("ggsgg", False),
+        ("sgggg", False),
+        ("gsggg", False),
+        ("gbggg", False),
+        ("ggmgg", False),
+        ("ggngg", False),
+        ("ggbgs", False),
+        ("ggbgt", False),
+    ],
+)
+def test_browser_focus_gap_requires_fresh_live_consensus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sequence: str, accepted: bool
+) -> None:
+    pool = _pool(tmp_path)
+    pipeline = pool._available.queue[0].pipeline
+    good = FaceQuality(score=0.95, acceptable=True)
+    blur = FaceQuality(score=0.1, acceptable=False, reason_codes=("frame_blurry",))
+    first = FaceDetection(box=BoundingBox(10, 10, 32, 32), confidence=0.99)
+    second = FaceDetection(box=BoundingBox(60, 60, 32, 32), confidence=0.99)
+    steps = iter(sequence)
+    step = ""
+
+    def detect(_: object) -> tuple[FaceDetection, ...]:
+        nonlocal step
+        step = next(steps)
+        if step == "n":
+            return ()
+        if step == "m":
+            return (first, second)
+        return (second if step == "t" else first,)
+
+    monkeypatch.setattr(pipeline.detector, "detect", detect)
+    monkeypatch.setattr(
+        pipeline.quality_assessor, "assess", lambda *_: blur if step == "b" else good
+    )
+    monkeypatch.setattr(
+        pipeline.liveness_model,
+        "evaluate",
+        lambda *_: (
+            LivenessDecision(state="spoof", live_score=0.1)
+            if step == "s"
+            else LivenessDecision(state="live", live_score=0.95)
+        ),
+    )
+    result = pool.infer(pack_internal(*_input()))
+    assert result["accepted"] is accepted
+    assert result["student_id"] == (str(FIRST) if accepted else None)
+
+
 def test_trailing_blur_is_diagnosed_without_reusing_stale_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -355,3 +422,27 @@ def test_separate_background_keeps_foreground_liveness(
     result = pool.infer(pack_internal(*_input()))
     assert result["accepted"] is not spoof
     assert result["student_id"] == (None if spoof else str(FIRST))
+
+
+def test_blink_needs_both_eyes_to_close_and_reopen() -> None:
+    eyes = (0.30, 0.35)
+    shut = (0.04, 0.06)
+    assert blink_pattern(eyes, shut, eyes, 0.5)
+    for wrong in (eyes, None, (0.04, 0.34), (float("nan"), 0.04), (0.15, 0.10)):
+        assert not blink_pattern(eyes, wrong, eyes, 0.5)
+    assert not blink_pattern(eyes, shut, shut, 0.5)
+    assert not blink_pattern(shut, shut, eyes, 0.5)
+
+
+def test_no_identity_from_static_burst_even_if_passive_pad_passes(
+    tmp_path: Path,
+) -> None:
+    pool = _pool(tmp_path)
+    worker = pool._available.queue[0]
+    pool._meters[worker] = lambda *_: (0.3, 0.3)
+    response = pool.infer(pack_internal(*_input()))
+    assert not response["accepted"]
+    assert response["reason"] == "face_not_verified"
+    for key in ("student_id", "confidence", "margin", "liveness_score"):
+        assert response[key] is None
+    assert pool.metrics.snapshot()["rejection_counts"]["liveness"] == 1
