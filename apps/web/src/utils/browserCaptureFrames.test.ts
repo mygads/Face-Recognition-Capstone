@@ -178,6 +178,11 @@ describe('browser capture binary framing', () => {
 
 it('keeps full framing and scales down large faces, including portrait cameras', () => {
   expect(captureScale(960, 720)).toBe(1)
+  const close = { width: 0.4, height: 0.5 }
+  expect(captureScale(800, 600, close, false, true)).toBe(1)
+  expect(captureScale(800, 600, close, true, true)).toBe(1)
+  expect(captureScale(800, 600, close, false)).toBe(0.8)
+  expect(captureScale(1280, 720, close, false, true)).toBe(0.5)
   expect(captureScale(960, 720, { width: 0.4, height: 0.5 }, true)).toBeCloseTo(512 / 960)
   expect(captureScale(960, 720, { width: 0.1, height: 0.2 }, true)).toBe(1)
   expect(captureScale(720, 960, { width: 0.45, height: 0.5 })).toBeCloseTo(640 / 960)

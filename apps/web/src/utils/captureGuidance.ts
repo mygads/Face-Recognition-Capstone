@@ -101,6 +101,19 @@ export function retryGuidance(reason?: string | null, automatic = false) {
   }
 }
 
+// Show guidance for the actual contour, never the padded mesh box. Keep
+// sampling while the user adjusts, without adding a gaze or pose requirement.
+export function blinkCue(face: OverlayFace, nearBottom = false) {
+  const chin = face.landmarks?.[152]?.[1]
+  const low = chin !== undefined && chin > (nearBottom ? 0.85 : 0.9)
+  return {
+    low,
+    text: low
+      ? 'Dagu dekat tepi bawah. Duduk lebih tegak, lalu kedip perlahan.'
+      : 'Kedipkan kedua mata perlahan, lalu buka kembali.',
+  }
+}
+
 // Staff preview uses the operator's gallery independently of attendance sessions.
 export function previewGuidanceText(reason?: string | null) {
   switch (reason) {
@@ -117,7 +130,7 @@ export function previewGuidanceText(reason?: string | null) {
     case 'no_face':
       return 'Wajah belum terlihat jelas. Geser ke tengah layar.'
     case 'face_not_verified':
-      return 'Identitas belum terverifikasi. Sisakan ruang di bawah dagu. Kedip perlahan saat diminta. Anda tetap bisa melihat layar.'
+      return 'Identitas belum terverifikasi. Anda tetap bisa melihat layar. Ikuti panduan pada video.'
     default:
       return 'Identitas belum terverifikasi. Pastikan wajah terlihat utuh dan tahan posisi sebentar.'
   }

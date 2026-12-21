@@ -84,10 +84,13 @@ Pengawasan petugas tetap diperlukan.
 Profil fokus desktop bersifat opsional. Atur `VITE_WEBCAM_FOCUS_LABEL`
 sesuai nama persis kamera dan `VITE_WEBCAM_FOCUS_DISTANCE` sesuai hasil uji
 sebelum membangun web. Nilai ini terlihat di browser. Profil uji meminta
-640 x 480 dalam mode otomatis dan memakai fokus 300 hanya pada webcam
+800 × 600 dalam mode otomatis dan memakai fokus 300 hanya pada webcam
 yang sesuai dengan rentang 0 sampai 1023 dan langkah 1. Pilihan Fokus
 otomatis di pratinjau mengembalikan pengaturan ke kamera. Perangkat lain
-mengikuti pengaturan browser.
+mengikuti pengaturan browser. Jika kamera profil menghasilkan 800 × 600,
+seluruh rangkaian gambar dikirim pada ukuran itu, termasuk saat mencoba
+ulang. Tampilan video dan titik wajah mengikuti arah cermin untuk kamera
+depan. Gambar untuk pemeriksaan tetap mengikuti orientasi asli kamera.
 
 ### Batas resource pilot
 

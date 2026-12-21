@@ -28,6 +28,7 @@ import {
   ensureCaptureEligible,
 } from '../utils/browserCaptureFrames'
 import {
+  blinkCue,
   foreground,
   cameraCue,
   captureGuidance,
@@ -85,6 +86,8 @@ type Framing = 'auto' | 'wide' | 'standard'
 const focusLabel = import.meta.env.VITE_WEBCAM_FOCUS_LABEL?.trim()
 const focusDistance = Number(import.meta.env.VITE_WEBCAM_FOCUS_DISTANCE)
 const focusAvailable = ref(false)
+const mirrorVideo = ref(true)
+const profileSize = { width: { ideal: 800 }, height: { ideal: 600 }, aspectRatio: { ideal: 4 / 3 } }
 const useStableFocus = ref(true)
 const framing = ref<Framing>('auto')
 const autoStandard = ref(false)
@@ -205,7 +208,9 @@ const absent = ref(0)
 const blink = blinkCapture()
 const snapshot = document.createElement('canvas')
 const blinkHint = ref('')
+const lowChin = ref(false)
 function clearBlink() {
+  lowChin.value = false
   blink.reset()
   blinkHint.value = ''
   snapshot.width = 0
@@ -227,7 +232,9 @@ function blinkFrames() {
   const face = selection.value.targets[0]
   if (!face || !snapshot.width || scanning.value) return
   const frames = blink.sample(face, snapshot, performance.now())
-  blinkHint.value = frames ? '' : 'Kedipkan kedua mata perlahan, lalu buka kembali.'
+  const cue = blinkCue(face, lowChin.value)
+  lowChin.value = cue.low
+  blinkHint.value = frames ? '' : cue.text
   return frames
 }
 let generation = 0
@@ -348,6 +355,7 @@ async function scanIdentityPreview(initial: HTMLCanvasElement[]) {
       retryBlur,
       undefined,
       initial,
+      focusAvailable.value,
     )
     ensureCaptureEligible(signal, eligible)
     capturePercent.value = null
@@ -535,9 +543,11 @@ async function start(localTest = false) {
     const media = await navigator.mediaDevices.getUserMedia({
       audio: false,
       video: {
-        ...(preset || (canPreviewIdentity.value && standardFrame.value)
-          ? { width: { ideal: 640 }, height: { ideal: 480 }, aspectRatio: { ideal: 4 / 3 } }
-          : { width: { ideal: 1280 }, height: { ideal: 720 } }),
+        ...(preset
+          ? profileSize
+          : canPreviewIdentity.value && standardFrame.value
+            ? { width: { ideal: 640 }, height: { ideal: 480 }, aspectRatio: { ideal: 4 / 3 } }
+            : { width: { ideal: 1280 }, height: { ideal: 720 } }),
         frameRate: { ideal: 30, max: 30 },
         ...(preset ? nativeSize : {}),
         ...(selected ? { deviceId: { exact: selected } } : { facingMode: { ideal: 'user' } }),
@@ -555,6 +565,7 @@ async function start(localTest = false) {
     }
     stream.value = media
     const track = media.getVideoTracks()[0]
+    mirrorVideo.value = track?.getSettings?.().facingMode !== 'environment'
     focusAvailable.value = false
     if (useProfile && track?.label === focusLabel) {
       try {
@@ -563,9 +574,7 @@ async function start(localTest = false) {
           if (framing.value === 'auto' && !preset) {
             await track.applyConstraints({
               ...nativeSize,
-              width: { ideal: 640 },
-              height: { ideal: 480 },
-              aspectRatio: { ideal: 4 / 3 },
+              ...profileSize,
               frameRate: { ideal: 30, max: 30 },
             })
           }
@@ -745,6 +754,7 @@ async function scan(initial: HTMLCanvasElement[]) {
             }
           : undefined,
         initial,
+        focusAvailable.value,
       )
       ensureCaptureEligible(signal, eligible)
     } catch (err) {
@@ -1346,6 +1356,7 @@ onBeforeUnmount(() => {
       <div class="capture-video" :style="{ '--camera-ratio': String(cameraRatio) }">
         <video
           ref="video"
+          :class="{ mirrored: mirrorVideo }"
           autoplay
           muted
           playsinline
@@ -1357,13 +1368,19 @@ onBeforeUnmount(() => {
           v-if="enabled"
           class="capture-overlay"
           :faces="selection.overlay"
+          :mirrored="mirrorVideo"
           :image-width="video?.videoWidth"
           :image-height="video?.videoHeight"
           fit="contain"
           :confirmed="receiptSuccess && continuousFace && faceCount === 1 && !scanning"
           :box-only="false"
         />
-        <div v-if="previewOnly && blinkHint && !scanning" class="live-hint" role="status">
+        <div
+          v-if="previewOnly && blinkHint && !scanning"
+          class="live-hint"
+          :class="{ 'above-face': lowChin }"
+          role="status"
+        >
           {{ blinkHint }}
         </div>
         <div v-if="!enabled" class="camera-placeholder">
@@ -1372,7 +1389,7 @@ onBeforeUnmount(() => {
         <div
           v-if="kioskMode && enabled && !diagnosticMode"
           class="live-hint"
-          :class="{ confirmed: receiptSuccess }"
+          :class="{ confirmed: receiptSuccess, 'above-face': lowChin && !receiptSuccess }"
           aria-hidden="true"
         >
           <template v-if="scanning">{{
@@ -1734,6 +1751,9 @@ video {
   object-fit: contain;
   display: block;
 }
+video.mirrored {
+  transform: scaleX(-1);
+}
 .capture-overlay {
   position: absolute;
   inset: 0;
@@ -1753,6 +1773,9 @@ video {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+.live-hint.above-face {
+  inset-block: 0.75rem auto;
 }
 @media (min-width: 761px) {
   .capture-page--kiosk .live-hint:not(.confirmed) {

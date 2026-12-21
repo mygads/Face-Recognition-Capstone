@@ -1,5 +1,6 @@
 import { it, expect } from 'vitest'
 import {
+  blinkCue,
   foreground,
   cameraCue,
   captureGuidance,
@@ -7,6 +8,18 @@ import {
   retryGuidance,
 } from './captureGuidance'
 const box = { x: 0.35, y: 0.3, width: 0.3, height: 0.4 }
+it('only prompts for chin clearance near the edge without blocking a blink', () => {
+  const landmarks = Array.from({ length: 478 }, () => [0.5, 0.5])
+  const face = { ...box, y: 0.6, landmarks }
+  expect(blinkCue(face).low).toBe(false)
+  landmarks[152][1] = 0.94
+  expect(blinkCue(face).text).toContain('Dagu')
+  landmarks[152][1] = 0.88
+  expect(blinkCue(face, true).low).toBe(true)
+  landmarks[152][1] = 0.8
+  expect(blinkCue(face, true).text).toContain('Kedipkan')
+  expect(blinkCue(box).low).toBe(false)
+})
 it('waits for a stable face and resets after motion, a second person or a gap', () => {
   const g = captureGuidance()
   expect(g.update([box], 0)).toBeTruthy()

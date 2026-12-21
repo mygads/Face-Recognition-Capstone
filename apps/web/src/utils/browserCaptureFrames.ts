@@ -134,8 +134,11 @@ export function captureScale(
   height: number,
   targetFace?: { width: number; height: number },
   retryBlur = false,
+  webcamProfile = false,
 ) {
   const normal = Math.min(1, 960 / Math.max(width, height))
+  // The tested desktop profile loses face detail if resampled to VGA.
+  if (webcamProfile && width === 800 && height === 600) return 1
   // A VGA retry should never throw away detail from the source webcam.
   if (Math.max(width, height) <= 640) return 1
   if (!targetFace) return normal
@@ -162,6 +165,7 @@ export async function captureFrameBurst(
   retryBlur = false,
   onChunk?: (frame: ArrayBuffer) => void,
   initial: HTMLCanvasElement[] = [],
+  webcamProfile = false,
 ): Promise<ArrayBuffer> {
   if (count < 3 || count > 5) throw new Error('Konfigurasi frame tidak valid.')
   const canvas = document.createElement('canvas')
@@ -169,7 +173,13 @@ export async function captureFrameBurst(
   if (!context) throw new Error('Browser tidak mendukung capture gambar.')
   const frames: ArrayBuffer[] = []
   const meter = targetFace && 'x' in targetFace && 'y' in targetFace ? cameraMeter() : undefined
-  const scale = captureScale(video.videoWidth, video.videoHeight, targetFace, retryBlur)
+  const scale = captureScale(
+    video.videoWidth,
+    video.videoHeight,
+    targetFace,
+    retryBlur,
+    webcamProfile,
+  )
   let repeats = 0
   let previous = -1
   let nextCaptureAt = 0
