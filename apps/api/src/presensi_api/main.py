@@ -228,6 +228,12 @@ app.state.device_requests_per_minute = _positive_integer_setting(
 app.state.enrollment_requests_per_minute = _positive_integer_setting(
     "PRESENSI_ENROLLMENT_REQUESTS_PER_MINUTE", 10
 )
+app.state.enrollment_reads_per_minute = _positive_integer_setting(
+    "PRESENSI_ENROLLMENT_READS_PER_MINUTE", 60
+)
+app.state.identity_previews_per_minute = _positive_integer_setting(
+    "PRESENSI_IDENTITY_PREVIEWS_PER_MINUTE", 12
+)
 app.state.login_email_attempts_per_minute = _positive_integer_setting(
     "PRESENSI_AUTH_LOGIN_EMAIL_ATTEMPTS_PER_MINUTE", 10
 )

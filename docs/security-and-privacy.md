@@ -77,7 +77,12 @@ does not record attendance. Aggregate diagnostics stay private. See
   in logs. Lookalike warnings carry no other student's identity or similarity.
 - `PRESENSI_DEVICE_API_REQUESTS_PER_MINUTE` defaults to 120 per authenticated
   device. `PRESENSI_ENROLLMENT_REQUESTS_PER_MINUTE` defaults to 10 per authorized
-  operator. Login is guarded before Argon2/audit cost: at most
+  operator for review, confirmation and revocation together. Roster and template
+  metadata share a separate read budget (`PRESENSI_ENROLLMENT_READS_PER_MINUTE`,
+  default 60). Supervised identity preview has a separate per-operator budget
+  (`PRESENSI_IDENTITY_PREVIEWS_PER_MINUTE`, default 12). Enrollment and identity
+  preview return the remaining wait in seconds in `Retry-After` on HTTP 429.
+  Login is guarded before Argon2/audit cost: at most
   `PRESENSI_AUTH_LOGIN_EMAIL_ATTEMPTS_PER_MINUTE` (default 10) attempts/minute
   per account email and `PRESENSI_AUTH_LOGIN_IP_ATTEMPTS_PER_MINUTE` (default
   120) per client IP, answering 429 + `Retry-After: 60` with no audit row (a

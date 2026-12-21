@@ -170,6 +170,10 @@ let reviewedCaptures: readonly Blob[] | null = null
 let reviewAbort: AbortController | null = null
 let verificationAbort: AbortController | null = null
 let activeTemplatesAbort: AbortController | null = null
+let templateRetryTimer: number | undefined
+const templateWait = ref(0)
+let confirmationTimer: number | undefined
+const confirmationWait = ref(0)
 let reviewIdleTimer: number | undefined
 let reviewRetentionElapsed = false
 const captureReview = ref<EnrollmentCaptureReview | null>(null)
@@ -258,7 +262,14 @@ const nextEnrollmentStudent = computed(() => {
       .find((student) => student.template_status !== 'enrolled') ?? null
   )
 })
-const capturePoseStep = computed(() => capturePoseSteps[captureIndex.value - 1] ?? null)
+const capturePoseStep = computed(() =>
+  addingReference.value
+    ? {
+        label: 'Tatap lensa kamera kedua',
+        guidance: 'Jaga wajah tetap di tengah dan sejajar dengan kamera. Tidak perlu menoleh.',
+      }
+    : (capturePoseSteps[captureIndex.value - 1] ?? null),
+)
 const deviceFaceMesh = useFaceLandmarks(
   videoElement,
   computed(() => cameraSource.value === 'device' && stream.value !== null),
@@ -1290,6 +1301,8 @@ async function startEnrollment(): Promise<void> {
 }
 
 function clearReview(): void {
+  window.clearInterval(confirmationTimer)
+  confirmationWait.value = 0
   reviewAbort?.abort()
   reviewAbort = null
   if (reviewIdleTimer !== undefined) window.clearTimeout(reviewIdleTimer)
@@ -1441,6 +1454,7 @@ async function confirmReviewedEnrollment(): Promise<void> {
   const captures = reviewedCaptures
   if (
     capturePhase.value !== 'review' ||
+    confirmationWait.value > 0 ||
     (cameraSource.value === 'device' && document.hidden) ||
     !review ||
     !captures ||
@@ -1482,6 +1496,15 @@ async function confirmReviewedEnrollment(): Promise<void> {
       checkExistingEnrollment()
       return
     }
+    if (error instanceof ApiError && error.status === 429 && !reviewRetentionElapsed) {
+      capturePhase.value = 'review'
+      confirmationWait.value = error.retryAfterSeconds ?? 60
+      confirmationTimer = window.setInterval(() => {
+        if (--confirmationWait.value <= 0) window.clearInterval(confirmationTimer)
+      }, 1000)
+      await focusReview()
+      return
+    }
     const transportUnknown =
       !(error instanceof ApiError) ||
       error.status === 0 ||
@@ -1507,6 +1530,8 @@ async function confirmReviewedEnrollment(): Promise<void> {
 
 function selectStudent(student: EnrollmentStudentStatus): void {
   if (isSelectionLocked.value || pendingRevokeRefresh.value?.studentId === student.id) return
+  if (selectedStudentId.value === student.id && (isLoadingTemplates.value || templateWait.value))
+    return
   pendingRevokeRefresh.value = null
   pageError.value = null
   selectedStudentId.value = student.id
@@ -1516,6 +1541,8 @@ function selectStudent(student: EnrollmentStudentStatus): void {
 }
 
 function clearActiveTemplateRead(): void {
+  window.clearInterval(templateRetryTimer)
+  templateWait.value = 0
   activeTemplatesAbort?.abort()
   activeTemplatesAbort = null
   activeTemplates.value = []
@@ -1523,7 +1550,7 @@ function clearActiveTemplateRead(): void {
   isLoadingTemplates.value = false
 }
 
-async function loadActiveTemplates(studentId: string): Promise<void> {
+async function loadActiveTemplates(studentId: string, autoRetry = true): Promise<void> {
   clearActiveTemplateRead()
   const controller = new AbortController()
   const classId = selectedClassId.value
@@ -1539,6 +1566,16 @@ async function loadActiveTemplates(studentId: string): Promise<void> {
     if (isCurrent()) activeTemplates.value = templates
   } catch (error) {
     if (isCurrent()) {
+      if (autoRetry && error instanceof ApiError && error.status === 429) {
+        templateWait.value = error.retryAfterSeconds ?? 60
+        templateRetryTimer = window.setInterval(() => {
+          if (--templateWait.value > 0) return
+          window.clearInterval(templateRetryTimer)
+          if (selectedClassId.value === classId && selectedStudentId.value === studentId)
+            void loadActiveTemplates(studentId, false)
+        }, 1000)
+        return
+      }
       activeTemplatesLoadError.value = 'Daftar acuan belum bisa dimuat. ' + formatError(error)
     }
   } finally {
@@ -2253,6 +2290,10 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               Sistem menemukan kemungkinan kemiripan dengan acuan siswa lain. Ini bukan kepastian
               identitas. Pastikan identitas siswa benar sebelum menyimpan.
             </p>
+            <p v-if="confirmationWait" role="status">
+              Foto masih tersedia. Coba simpan kembali dalam {{ confirmationWait }} detik tanpa
+              mengambil ulang.
+            </p>
             <div class="enrollment-view__review-actions">
               <UiButton
                 v-if="!confirmationUncertain"
@@ -2274,6 +2315,7 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
                 variant="primary"
                 type="button"
                 data-testid="confirm-enrollment-captures"
+                :disabled="confirmationWait > 0"
                 @click="confirmReviewedEnrollment"
                 >{{
                   confirmationUncertain
@@ -2414,11 +2456,13 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               {{
                 pendingRevokeRefresh
                   ? 'menunggu verifikasi'
-                  : isLoadingTemplates
-                    ? 'memuat…'
-                    : activeTemplatesLoadError
-                      ? 'belum tersedia'
-                      : activeTemplates.length
+                  : templateWait
+                    ? 'daftar dimuat ulang otomatis dalam ' + templateWait + ' detik'
+                    : isLoadingTemplates
+                      ? 'memuat…'
+                      : activeTemplatesLoadError
+                        ? 'belum tersedia'
+                        : activeTemplates.length
               }}
             </p>
             <p v-if="activeTemplatesLoadError" class="st-alert st-alert--error" role="alert">
@@ -2455,8 +2499,8 @@ function statusLabel(status: EnrollmentStudentStatus['template_status']): string
               {{ addingReference ? 'Batalkan tambahan' : 'Tambah acuan dari kamera lain' }}
             </UiButton>
             <p v-if="addingReference">
-              Acuan lama tetap aktif. Gunakan kamera kedua dan pastikan siswa yang sama berada di
-              depan kamera.
+              Acuan lama tetap aktif. Gunakan kamera kedua dan tatap lensa tanpa menoleh. Minimal 3
+              dari 4 foto harus cocok dengan acuan siswa ini.
             </p>
             <UiButton
               v-if="!addingReference"

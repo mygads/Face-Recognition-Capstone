@@ -148,10 +148,21 @@ tetap diperlukan. Jangan menurunkan threshold berdasarkan tebakan.
 Untuk siswa yang sudah terdaftar, petugas dapat memilih **Tambah acuan dari
 kamera lain** di Pendaftaran Wajah. Gunakan kamera kedua, periksa nama dan
 konfirmasi hasilnya. Maksimal dua batch aktif untuk model dan versi yang sama.
-Semua sampel terpilih harus cocok dengan acuan lama menggunakan ambang
-`PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD`. Jika ada kemiripan
-dengan siswa lain atau acuan lama berubah, proses ditolak. Acuan lama tetap
+Saat menambah acuan, tatap lensa kamera kedua tanpa menoleh. Sedikitnya tiga
+foto berbeda harus lolos kualitas dan cocok dengan acuan lama pada ambang
+`PRESENSI_ENROLLMENT_DUPLICATE_WARNING_THRESHOLD`. Satu foto terpilih yang
+tidak cocok dapat disisihkan. Jika dua atau lebih tidak cocok, ulangi.
+Pemeriksaan konflik dengan siswa lain tetap mencakup foto yang disisihkan.
+Jika terjadi konflik, pilihan foto berubah saat konfirmasi, atau kelompok
+acuan lama berubah, proses ditolak. Acuan lama tetap
 tersedia. Uji ambang ini dengan pasangan lintas kamera sebelum operasional.
+
+Setiap akun mendapat kuota terpisah untuk membaca kelas dan acuan, mengubah
+acuan, dan memeriksa identitas di pratinjau. Pratinjau mengikuti jeda dari
+server (`X-Preview-Interval` dalam detik) dan menunggu `Retry-After` jika
+kuota habis. Kamera tetap berjalan. Setelah jeda, foto baru diambil hanya
+jika petugas masih menyetujui pemeriksaan dan wajah siap. Pratinjau tidak
+mencatat presensi.
 
 Kiosk membandingkan detail wajah dan cahaya secara lokal untuk memilih
 frame utuh dalam setiap jendela pengambilan kecuali frame terakhir. Jika

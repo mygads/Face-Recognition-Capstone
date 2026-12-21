@@ -50,6 +50,7 @@ class ReviewFacts:
     template_count: int
     has_duplicate_warning: bool
     existing_batch: str = ""
+    selected_photos: tuple[int, ...] = ()
 
     def proof(self, key: bytes, batch_id: UUID) -> bytes:
         payload = json.dumps(
@@ -61,6 +62,7 @@ class ReviewFacts:
                 self.template_count,
                 self.has_duplicate_warning,
                 self.existing_batch,
+                self.selected_photos,
             ),
             separators=(",", ":"),
             ensure_ascii=True,

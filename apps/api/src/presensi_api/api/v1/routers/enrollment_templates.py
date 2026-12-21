@@ -5,7 +5,7 @@ import json
 import math
 import os
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
@@ -181,17 +181,11 @@ async def review_enrollment_captures(
     uploaded_frames = await _read_enrollment_captures(captures)
     processed = _process_enrollment_captures(processor, uploaded_frames)
     keyring = require_face_template_keyring()
-    existing = _check_enrollment_mode(
+    reviewed = _check_enrollment_mode(
         session, student_id, processed, keyring, additional
     )
     duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
-    if existing and duplicate_count:
-        raise ApiProblem(
-            409,
-            "additional_conflict",
-            "Acuan mirip siswa lain. Periksa identitas bersama petugas.",
-        )
-    facts = processed.review_facts(duplicate_count, existing)
+    facts = reviewed.review_facts(duplicate_count)
     token, expires_at = issue_review_token(
         principal.id, student_id, uploaded_frames, facts
     )
@@ -204,7 +198,7 @@ async def review_enrollment_captures(
         rejected_frames=facts.rejected_frames,
         template_count=facts.template_count,
         duplicate_warnings=_duplicate_warnings(duplicate_count),
-        frame_issues=processed.frame_issues,
+        frame_issues=reviewed.frame_issues,
     )
 
 
@@ -263,18 +257,12 @@ async def confirm_enrollment_captures(
 
     processed = _process_enrollment_captures(processor, uploaded_frames)
     keyring = require_face_template_keyring()
-    existing = _check_enrollment_mode(
+    reviewed = _check_enrollment_mode(
         session, student_id, processed, keyring, additional
     )
     _lock_enrollment_model(session, processed)
     duplicate_count = _compare_enrollment(session, keyring, student_id, processed)
-    if existing and duplicate_count:
-        raise ApiProblem(
-            409,
-            "additional_conflict",
-            "Acuan mirip siswa lain. Periksa identitas bersama petugas.",
-        )
-    facts = processed.review_facts(duplicate_count, existing)
+    facts = reviewed.review_facts(duplicate_count)
     receipt.assert_matches(facts)
     _authorize_enrollment(session, principal, student_id)
     receipt.assert_fresh()
@@ -284,7 +272,7 @@ async def confirm_enrollment_captures(
         student_id,
         receipt.batch_id,
         keyring,
-        processed,
+        reviewed,
         duplicate_count,
     )
 
@@ -340,8 +328,16 @@ class _ProcessedCaptures:
     rejected_frames: int
     chosen: list[EnrollmentFrameResult]
     frame_issues: list[ErrorDetail]
+    photo_numbers: tuple[int, ...]
+    existing_batch: str = ""
 
-    def review_facts(self, duplicate_count: int, existing: str) -> ReviewFacts:
+    def review_facts(self, duplicate_count: int) -> ReviewFacts:
+        if self.existing_batch and duplicate_count:
+            raise ApiProblem(
+                409,
+                "additional_conflict",
+                "Acuan mirip siswa lain. Periksa identitas bersama petugas.",
+            )
         return ReviewFacts(
             model_name=self.model_name,
             model_version=self.model_version,
@@ -349,13 +345,15 @@ class _ProcessedCaptures:
             rejected_frames=self.rejected_frames,
             template_count=len(self.chosen),
             has_duplicate_warning=bool(duplicate_count),
-            existing_batch=existing,
+            existing_batch=self.existing_batch,
+            selected_photos=tuple(sorted(self.photo_numbers)),
         )
 
 
 # Only known, actionable diagnostics leave the processor. Never return raw
 # image bytes, landmarks, vectors, arbitrary exception text or model scores.
 _FRAME_GUIDANCE = {
+    "reference_unmatched": "Foto kurang cocok dengan acuan lama dan tidak disimpan.",
     "duplicate_capture": "Gambar berulang. Pastikan kamera bergerak dan ambil ulang.",
     "no_face": (
         "Wajah tidak terdeteksi. Hadap kamera dan pastikan wajah terlihat jelas."
@@ -422,7 +420,7 @@ def _process_enrollment_captures(
             "Minimal tiga gambar berbeda diperlukan. Periksa preview lalu ambil ulang.",
             details=issues,
         )
-    results: list[EnrollmentFrameResult] = []
+    results: list[tuple[int, EnrollmentFrameResult]] = []
     for index, data in unique_frames:
         try:
             result = processor.process(data, model_version="configured")
@@ -432,10 +430,11 @@ def _process_enrollment_captures(
                 "capture_processing_failed",
                 "Salah satu capture tidak dapat diproses.",
             ) from exc
-        results.append(result)
-        if not result.accepted:
+        if result.accepted:
+            results.append((index, result))
+        else:
             issues.extend(_rejected_frame_issues(index, result))
-    accepted = [result for result in results if result.accepted]
+    accepted = [result for _, result in results]
     issues.sort(key=lambda item: int(item.field.split()[-1]))
     if len(accepted) < MIN_ACCEPTED_TEMPLATES:
         raise ApiProblem(
@@ -453,9 +452,10 @@ def _process_enrollment_captures(
             "Model recognition berubah selama pemrosesan enrollment.",
         )
     model_name, model_version = next(iter(model_pairs))
-    chosen = sorted(accepted, key=lambda item: item.quality_score, reverse=True)[
+    ranked = sorted(results, key=lambda item: item[1].quality_score, reverse=True)[
         :MAX_STORED_TEMPLATES
     ]
+    chosen = [result for _, result in ranked]
     if any(result.embedding is None for result in chosen):
         raise ApiProblem(
             503,
@@ -469,6 +469,7 @@ def _process_enrollment_captures(
         len(uploaded_frames) - len(accepted),
         chosen,
         issues,
+        tuple(index for index, _ in ranked),
     )
 
 
@@ -478,7 +479,7 @@ def _check_enrollment_mode(
     processed: _ProcessedCaptures,
     keyring: FaceTemplateKeyring,
     additional: bool,
-) -> str:
+) -> _ProcessedCaptures:
     rows = session.scalars(
         select(FaceTemplate).where(
             FaceTemplate.student_id == student_id,
@@ -494,7 +495,7 @@ def _check_enrollment_mode(
                 "templates_already_enrolled",
                 "Template aktif sudah ada. Gunakan tambah acuan atau daftar ulang.",
             )
-        return ""
+        return processed
     batches = {row.enrollment_batch_id for row in rows}
     if len(batches) != 1:
         raise ApiProblem(
@@ -542,13 +543,29 @@ def _check_enrollment_mode(
             raise ApiProblem(
                 503, "face_template_unavailable", "Acuan lama tidak dapat diperiksa."
             ) from exc
-    if len(matched) != len(candidates):
+    missed = set(range(len(candidates))) - matched
+    if len(matched) < MIN_ACCEPTED_TEMPLATES or len(missed) > 1:
         raise ApiProblem(
             409,
             "additional_identity_mismatch",
-            "Wajah belum cocok dengan acuan lama. Periksa siswa dan kamera.",
+            "Belum cukup foto yang cocok dengan acuan lama. Foto baru tidak disimpan. "
+            "Periksa nama siswa, sejajarkan kamera dengan mata, lalu lihat lurus "
+            "ke lensa dengan cahaya dari depan. Acuan lama tetap aktif.",
         )
-    return str(next(iter(batches)))
+    # Keep the original set intact for the cross-student conflict check,
+    # including the outlier. Only verified photos may reach persistence.
+    issues = processed.frame_issues + [
+        _frame_issue(processed.photo_numbers[i], "reference_unmatched") for i in missed
+    ]
+    return replace(
+        processed,
+        existing_batch=str(next(iter(batches))),
+        chosen=[processed.chosen[i] for i in sorted(matched)],
+        photo_numbers=tuple(processed.photo_numbers[i] for i in sorted(matched)),
+        frame_issues=sorted(issues, key=lambda item: int(item.field.split()[-1])),
+        accepted_frames=processed.accepted_frames - len(missed),
+        rejected_frames=processed.rejected_frames + len(missed),
+    )
 
 
 def _lock_enrollment_model(session: Session, processed: _ProcessedCaptures) -> None:

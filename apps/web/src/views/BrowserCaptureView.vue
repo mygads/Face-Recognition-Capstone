@@ -129,6 +129,12 @@ let retryPending = false
 const retryAt = ref(0)
 let retryCount = 0
 let previewRetryAt = 0
+// This quota follows the operator even when the face disappears or consent changes.
+let previewQuotaUntil = 0
+const previewWait = ref(0)
+function pausePreview(seconds: number) {
+  previewQuotaUntil = Math.max(previewQuotaUntil, performance.now() + seconds * 1000)
+}
 let previewRetries = 0
 const previewGuidance = captureGuidance()
 const autoRetryReasons = new Set([
@@ -242,12 +248,14 @@ function clearIdentityPreview(rearm = true) {
   previewAbsent = 0
   previewGuidance.reset()
   previewRetryAt = 0
+  previewWait.value = 0
   previewRetries = 0
   previewArmed = rearm
 }
 
 async function scanIdentityPreview() {
   if (
+    performance.now() < previewQuotaUntil ||
     !canPreviewIdentity.value ||
     !identityPreviewReady.value ||
     !previewAgreed.value ||
@@ -292,7 +300,7 @@ async function scanIdentityPreview() {
     ensureCaptureEligible(signal, eligible)
     capturePercent.value = null
     previewMessage.value = 'Memverifikasi wajah...'
-    const result = await verifyPreviewIdentity(bytes, signal)
+    const result = await verifyPreviewIdentity(bytes, signal, pausePreview)
     if (!eligible() || signal.aborted) return
     previewReceipt.value = result
     if (result.outcome === 'retry' || result.outcome === 'busy') {
@@ -306,9 +314,18 @@ async function scanIdentityPreview() {
           ? 'Menunggu giliran. Kamera tetap aktif.'
           : 'Tatap lensa. Pemeriksaan diulang otomatis.'
   } catch (err) {
-    if (epoch === previewEpoch && !signal.aborted)
+    if (epoch === previewEpoch && !signal.aborted) {
+      if (err instanceof ApiError && err.status === 429) {
+        pausePreview(err.retryAfterSeconds ?? 60)
+        previewWait.value = Math.ceil((previewQuotaUntil - performance.now()) / 1000)
+        previewRetryAt = previewQuotaUntil
+        previewMessage.value = ''
+        previewGuidance.reset()
+        return
+      }
       previewMessage.value =
         err instanceof ApiError ? err.message : 'Pemeriksaan identitas gagal. Coba lagi.'
+    }
   } finally {
     if (epoch === previewEpoch) {
       scanning.value = false
@@ -774,6 +791,7 @@ watch(landmarks.faces, () => {
   }
   if (props.previewOnly && enabled.value) {
     if (faceCount.value !== 1 || landmarks.state.value !== 'ready') {
+      previewWait.value = 0
       if (previewController || previewReceipt.value) clearIdentityPreview(true)
       previewGuidance.reset()
       if (faceCount.value === 0) {
@@ -783,13 +801,18 @@ watch(landmarks.faces, () => {
     } else {
       previewAbsent = 0
       const now = performance.now()
+      previewWait.value =
+        previewAgreed.value && !scanning.value && previewReceipt.value?.outcome !== 'verified'
+          ? Math.max(0, Math.ceil((previewQuotaUntil - now) / 1000))
+          : 0
       if (previewRetryAt && now >= previewRetryAt && !scanning.value) {
         previewArmed = true
         previewRetryAt = 0
         previewGuidance.reset()
       }
       positionHint.value = previewGuidance.update(selection.value.targets, now, cameraRatio.value)
-      if (previewArmed && previewAgreed.value && !positionHint.value) void scanIdentityPreview()
+      if (previewArmed && !previewWait.value && previewAgreed.value && !positionHint.value)
+        void scanIdentityPreview()
     }
     return
   }
@@ -865,6 +888,7 @@ watch([sessionId, () => props.kioskGrant], () => {
 watch(
   () => auth.account?.id,
   () => {
+    previewQuotaUntil = 0
     if (props.kioskMode) return
     if (props.previewOnly) {
       previewAgreed.value = false
@@ -1284,6 +1308,9 @@ onBeforeUnmount(() => {
             </p>
             <p v-else-if="identityPreviewReady && !previewAgreed">
               Identitas diperiksa otomatis setelah persetujuan.
+            </p>
+            <p v-else-if="previewWait" data-testid="identity-preview-wait">
+              Kamera aktif. Periksa otomatis dalam {{ previewWait }} detik.
             </p>
             <template v-else-if="previewMessage">
               <p>{{ previewMessage }}</p>

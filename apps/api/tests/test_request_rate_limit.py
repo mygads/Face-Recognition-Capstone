@@ -1,5 +1,7 @@
 """Unit tests for the amortized sliding-window rate limiter."""
 
+import pytest
+
 from presensi_api.api.security.request_rate_limit import SlidingWindowRateLimiter
 
 
@@ -19,6 +21,14 @@ def test_window_slides_and_keys_are_independent() -> None:
     assert limiter.allow("a", limit=1, now=61.0) is True
 
 
+def test_retry_seconds_round_up_and_denials_do_not_extend_the_window() -> None:
+    limiter = SlidingWindowRateLimiter()
+    assert limiter.reserve("read", limit=1, now=0) == 0
+    assert limiter.reserve("read", limit=1, now=10.2) == 50
+    assert limiter.reserve("read", limit=1, now=59.9) == 1
+    assert limiter.reserve("read", limit=1, now=60) == 0
+
+
 def test_expired_keys_are_eventually_evicted() -> None:
     limiter = SlidingWindowRateLimiter()
     for i in range(300):
@@ -29,6 +39,19 @@ def test_expired_keys_are_eventually_evicted() -> None:
         limiter.allow(f"device:{i}", limit=1, now=61.0)
     assert len(limiter._requests) <= 300
     assert all(len(bucket) == 1 for bucket in limiter._requests.values())
+
+
+def test_paced_preview_stays_inside_window_after_face_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(
+        "presensi_api.api.security.request_rate_limit.monotonic", lambda: now
+    )
+    limiter = SlidingWindowRateLimiter()
+    for _ in range(60):
+        assert limiter.reserve("preview", limit=12) == 0
+        now += limiter.pacing_seconds("preview", limit=12) + 0.5
 
 
 def test_burst_then_quiet_keeps_only_live_buckets() -> None:

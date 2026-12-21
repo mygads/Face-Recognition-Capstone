@@ -420,6 +420,34 @@ def test_identity_preview_is_read_only_and_approved(
         ]
 
 
+def test_identity_preview_waits_for_free_slot_without_inference(
+    preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _, _ = preview_admin
+    now = 0.0
+    monkeypatch.setattr(
+        "presensi_api.api.security.request_rate_limit.monotonic", lambda: now
+    )
+    monkeypatch.setattr(app.state, "identity_previews_per_minute", 1)
+    monkeypatch.setattr(browser_capture, "request_inference", _fake)
+    path = ROOT + "/identity-preview?supervised=true"
+    first = client.post(path, content=BODY, headers=BINARY)
+    assert first.status_code == 200
+    assert first.headers["x-preview-interval"] == "60"
+    now = 53.2
+    with monkeypatch.context() as blocked:
+        blocked.setattr(
+            browser_capture, "request_inference", lambda **kw: pytest.fail("over quota")
+        )
+        response = client.post(path, content=BODY, headers=BINARY)
+        assert response.status_code == 429
+        assert response.headers["retry-after"] == "7"
+        assert response.json()["error"]["code"] == "preview_rate_limit"
+    now = 60.0
+    assert client.post(path, content=BODY, headers=BINARY).status_code == 200
+
+
 def test_identity_preview_does_not_disclose_out_of_scope_response(
     preview_admin: tuple[TestClient, sessionmaker[Session], AuthenticatedUser],
     monkeypatch: pytest.MonkeyPatch,

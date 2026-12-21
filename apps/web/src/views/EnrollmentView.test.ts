@@ -31,6 +31,8 @@ vi.mock('../api/client', () => ({
       readonly status?: number,
       code?: string,
       message?: string,
+      _details?: unknown,
+      readonly retryAfterSeconds?: number,
     ) {
       super(message)
       if (code !== undefined) this.code = code
@@ -371,6 +373,37 @@ describe('enrollment revoke dialog', () => {
     expect(wrapper.text()).toContain('Tidak ada siswa yang cocok.')
     wrapper.unmount()
   })
+
+  it.each([true, false])(
+    'backs off template reads and respects a student change (%s)',
+    async (change) => {
+      vi.useFakeTimers()
+      api.listFaceTemplates.mockRejectedValueOnce(
+        new ApiError(429, 'enrollment_rate_limit_exceeded', 'Wait', undefined, 2),
+      )
+      const wrapper = mountView()
+      try {
+        await flushPromises()
+        const select = wrapper.get('[data-testid="enrollment-select-student-enrolled"]')
+        await select.trigger('click')
+        await flushPromises()
+        expect(wrapper.text()).toContain('otomatis dalam 2 detik')
+        await select.trigger('click')
+        if (change)
+          await wrapper.get('[data-testid="enrollment-select-student-pending"]').trigger('click')
+        await vi.advanceTimersByTimeAsync(1999)
+        expect(api.listFaceTemplates).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1001)
+        await flushPromises()
+        expect(api.listFaceTemplates).toHaveBeenCalledTimes(change ? 1 : 2)
+        expect(wrapper.find('[data-testid="add-reference"]').exists()).toBe(!change)
+        expect(api.revokeFaceTemplate).not.toHaveBeenCalled()
+      } finally {
+        wrapper.unmount()
+        vi.useRealTimers()
+      }
+    },
+  )
 
   it('can retry an interrupted active-template read for the same student without writing', async () => {
     api.listFaceTemplates.mockRejectedValueOnce(
@@ -1256,6 +1289,38 @@ describe('enrollment capture progress', () => {
     })
     api.listClassEnrollmentStatus.mockResolvedValue([pendingStudent])
     api.listFaceTemplates.mockResolvedValue([])
+  })
+
+  it('retains the review during 429 without automatically resubmitting photos', async () => {
+    vi.useFakeTimers()
+    api.reviewEnrollmentCaptures.mockResolvedValue(reviewResult)
+    api.confirmEnrollmentCaptures
+      .mockRejectedValueOnce(
+        new ApiError(429, 'enrollment_rate_limit_exceeded', 'Wait', undefined, 2),
+      )
+      .mockResolvedValueOnce(savedResult)
+    const wrapper = mountView()
+    try {
+      await takeCaptures(wrapper)
+      const button = wrapper.get('[data-testid="confirm-enrollment-captures"]')
+      await button.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('simpan kembali dalam 2 detik')
+      expect(
+        wrapper.get('[data-testid="confirm-enrollment-captures"]').attributes('disabled'),
+      ).toBeDefined()
+      await vi.advanceTimersByTimeAsync(2100)
+      expect(api.confirmEnrollmentCaptures).toHaveBeenCalledOnce()
+      await wrapper.get('[data-testid="confirm-enrollment-captures"]').trigger('click')
+      await flushPromises()
+      expect(api.confirmEnrollmentCaptures.mock.calls[0]).toEqual(
+        api.confirmEnrollmentCaptures.mock.calls[1],
+      )
+      expect(api.reviewEnrollmentCaptures).toHaveBeenCalledOnce()
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('discards a lab capture interrupted by a confirmed camera pause on the same lease', async () => {

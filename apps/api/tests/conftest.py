@@ -13,6 +13,8 @@ _REQUEST_LIMIT_DEFAULTS = {
     for name in (
         "device_requests_per_minute",
         "enrollment_requests_per_minute",
+        "enrollment_reads_per_minute",
+        "identity_previews_per_minute",
         "login_email_attempts_per_minute",
         "login_ip_attempts_per_minute",
     )

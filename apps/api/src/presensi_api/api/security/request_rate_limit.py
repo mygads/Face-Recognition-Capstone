@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from math import ceil
 from threading import Lock
 from time import monotonic
 from typing import Annotated
@@ -43,11 +44,24 @@ class SlidingWindowRateLimiter:
         window_seconds: float = 60.0,
         now: float | None = None,
     ) -> bool:
+        return (
+            self.reserve(key, limit=limit, window_seconds=window_seconds, now=now) == 0
+        )
+
+    def reserve(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float = 60.0,
+        now: float | None = None,
+    ) -> int:
+        """Consume one slot or return seconds until the next slot is free."""
         if limit < 1 or window_seconds <= 0:
             raise ValueError("Rate limit and window must be positive.")
-        current = monotonic() if now is None else now
-        cutoff = current - window_seconds
         with self._lock:
+            current = monotonic() if now is None else now
+            cutoff = current - window_seconds
             # Amortized sweep runs before the per-key update so it can never
             # evict the bucket this request is about to append to.
             self._calls_since_sweep += 1
@@ -65,9 +79,19 @@ class SlidingWindowRateLimiter:
                 while timestamps and timestamps[0] <= cutoff:
                     timestamps.popleft()
             if len(timestamps) >= limit:
-                return False
+                return max(1, ceil(timestamps[-limit] - cutoff))
             timestamps.append(current)
-            return True
+            return 0
+
+    def pacing_seconds(self, key: str, *, limit: int) -> int:
+        """Spread remaining requests over the minute, allowing two fast retries."""
+        with self._lock:
+            now = monotonic()
+            active = [t for t in self._requests.get(key, ()) if t > now - 60]
+            remaining = limit - len(active)
+            if not active or (len(active) < 3 and remaining > 0):
+                return 0
+            return ceil((active[0] + 60 - now) / max(1, remaining + 1))
 
 
 def rate_limited_device(
@@ -92,12 +116,21 @@ def rate_limited_enrollment_operator(
     request: Request,
 ) -> AuthenticatedUser:
     limiter: SlidingWindowRateLimiter = request.app.state.request_rate_limiter
-    limit: int = request.app.state.enrollment_requests_per_minute
-    if not limiter.allow(f"enrollment-user:{principal.id}", limit=limit):
+    reading = request.method == "GET"
+    limit: int = (
+        request.app.state.enrollment_reads_per_minute
+        if reading
+        else request.app.state.enrollment_requests_per_minute
+    )
+    group = "read" if reading else "write"
+    wait = limiter.reserve(f"enrollment-{group}:{principal.id}", limit=limit)
+    if wait:
+        action = "memuat daftar" if reading else "memproses acuan"
         raise ApiProblem(
             429,
             "enrollment_rate_limit_exceeded",
-            "Enrollment terlalu sering dikirim. Coba lagi sebentar.",
+            f"Batas permintaan untuk {action} tercapai. Coba lagi dalam {wait} detik.",
+            headers={"Retry-After": str(wait), "Cache-Control": "no-store"},
         )
     return principal
 

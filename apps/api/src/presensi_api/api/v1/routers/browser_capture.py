@@ -819,12 +819,20 @@ def identity_preview(
         != "application/octet-stream"
     ):
         raise ApiProblem(415, "binary_burst_required", "Kirim burst JPEG biner.")
-    if not request.app.state.request_rate_limiter.allow(
-        f"identity-preview:{principal.id}", limit=12
-    ):
+    limiter = request.app.state.request_rate_limiter
+    key = f"identity-preview:{principal.id}"
+    limit = request.app.state.identity_previews_per_minute
+    wait = limiter.reserve(key, limit=limit)
+    if wait:
         raise ApiProblem(
-            429, "preview_rate_limit", "Terlalu sering memeriksa identitas."
+            429,
+            "preview_rate_limit",
+            f"Kamera tetap aktif. Pemeriksaan berikutnya tersedia dalam {wait} detik.",
+            headers={"Retry-After": str(wait), "Cache-Control": "no-store"},
         )
+    response.headers["X-Preview-Interval"] = str(
+        limiter.pacing_seconds(key, limit=limit)
+    )
     if not _ADMISSION.acquire(blocking=False):
         return BrowserIdentityPreviewResponse(outcome="busy")
     try:

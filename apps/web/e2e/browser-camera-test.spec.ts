@@ -48,7 +48,8 @@ async function prepare(
     }),
   )
   await page.addInitScript((shouldDeny) => {
-    if (!navigator.mediaDevices) return
+    if (!navigator.mediaDevices || typeof HTMLCanvasElement.prototype.captureStream !== 'function')
+      return
     Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
       configurable: true,
       value: async () => {
@@ -461,8 +462,46 @@ test('device enumeration failure does not stop a functioning preview', async ({ 
 
 test('authorized identity preview requests verification only with consent and never opens attendance leases', async ({
   page,
+  browserName,
 }) => {
   test.skip(process.env.PRESENSI_E2E_PRODUCTION_CSP !== '1', 'requires production worker asset')
+  if (browserName === 'webkit') {
+    // Windows WebKit has no MediaStream or canvas.captureStream. Supply the
+    // same moving synthetic source as the worker test, on the DOM path.
+    await page.addInitScript(() => {
+      if (typeof MediaStream !== 'undefined') return
+      const track = { stop() {}, addEventListener() {}, getSettings: () => ({}) }
+      const stream = { getTracks: () => [track], getVideoTracks: () => [track] }
+      Object.defineProperty(navigator, 'mediaDevices', {
+        value: { getUserMedia: async () => stream, enumerateDevices: async () => [] },
+      })
+      Object.defineProperties(HTMLVideoElement.prototype, {
+        srcObject: { writable: true, value: null },
+        videoWidth: { get: () => 640 },
+        videoHeight: { get: () => 480 },
+        readyState: { get: () => 4 },
+        currentTime: { get: () => performance.now() / 1000 },
+        play: { value: async () => undefined },
+      })
+      const draw = CanvasRenderingContext2D.prototype.drawImage
+      CanvasRenderingContext2D.prototype.drawImage = function (
+        this: CanvasRenderingContext2D,
+        ...args: unknown[]
+      ) {
+        if (!(args[0] instanceof HTMLVideoElement)) return Reflect.apply(draw, this, args)
+        this.fillStyle = 'hsl(' + (Math.floor(performance.now() / 5) % 360) + ',80%,50%)'
+        this.fillRect(0, 0, this.canvas.width, this.canvas.height)
+      }
+    })
+    await page.route('**/assets/domFaceLandmarker-*.js', (route) =>
+      route.fulfill({
+        contentType: 'application/javascript',
+        body: `export async function createDomFaceLandmarker() {
+          return { close(){}, detect(){return {faces:[{x:.25,y:.25,width:.5,height:.5,acceptable:true}],width:640,height:480}} }
+        }`,
+      }),
+    )
+  }
   await page.route('**/assets/faceLandmarker.worker-*.js', (route) =>
     route.fulfill({
       contentType: 'application/javascript',
@@ -477,12 +516,21 @@ test('authorized identity preview requests verification only with consent and ne
   )
   await page.setViewportSize({ width: 360, height: 640 })
   let attempts = 0
+  const requestTimes: number[] = []
   const requests = await prepare(page, false, 'AI_WEB_CENTRAL', '', true)
   await page.route('**/api/v1/browser-capture/identity-preview?supervised=true', async (route) => {
     attempts++
     expect(route.request().method()).toBe('POST')
     expect(route.request().postDataBuffer()?.readUInt32BE(0)).toBe(5)
-    if (attempts === 1) return route.fulfill({ json: { outcome: 'retry' } })
+    requestTimes.push(Date.now())
+    if (attempts === 1)
+      return route.fulfill({ headers: { 'X-Preview-Interval': '2' }, json: { outcome: 'retry' } })
+    if (attempts === 2)
+      return route.fulfill({
+        status: 429,
+        headers: { 'Retry-After': '2' },
+        json: { error: { code: 'preview_rate_limit', message: 'Tunggu' } },
+      })
     await route.fulfill({
       json: {
         outcome: 'verified',
@@ -496,10 +544,18 @@ test('authorized identity preview requests verification only with consent and ne
   await expect(page.getByText('Wajah terdeteksi.', { exact: true })).toBeVisible()
   expect(attempts).toBe(0)
   await page.getByTestId('identity-preview-toggle').check()
+  await expect(page.getByTestId('identity-preview-wait')).toBeVisible({ timeout: 15000 })
+  await expect.poll(() => attempts, { timeout: 15000 }).toBe(2)
+  await expect(page.getByTestId('identity-preview-wait')).toBeVisible()
+  await page.getByTestId('identity-preview-toggle').uncheck()
+  await expect(page.getByTestId('identity-preview-wait')).toHaveCount(0)
+  await page.getByTestId('identity-preview-toggle').check()
   await expect(page.getByText('Siswa Sintetis', { exact: true })).toBeVisible({ timeout: 30000 })
   await expect(page.getByText('S-001', { exact: true })).toBeVisible()
   await expect(page.getByText('Kelas Sintetis', { exact: true })).toBeVisible()
-  expect(attempts).toBe(2)
+  expect(attempts).toBe(3)
+  expect(requestTimes[1]! - requestTimes[0]!).toBeGreaterThanOrEqual(2000)
+  expect(requestTimes[2]! - requestTimes[1]!).toBeGreaterThanOrEqual(2000)
   await expect
     .poll(() => page.evaluate(() => document.documentElement.scrollHeight - innerHeight))
     .toBeLessThanOrEqual(1)

@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -858,7 +859,7 @@ def test_template_metadata_route_is_rate_limited_per_operator(
     enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(app.state, "enrollment_requests_per_minute", 1)
+    monkeypatch.setattr(app.state, "enrollment_reads_per_minute", 1)
 
     first = _request("GET", "/api/v1/face-templates")
     second = _request("GET", "/api/v1/face-templates")
@@ -866,6 +867,27 @@ def test_template_metadata_route_is_rate_limited_per_operator(
     assert first.status_code == 200
     assert second.status_code == 429
     assert second.json()["error"]["code"] == "enrollment_rate_limit_exceeded"
+    assert 1 <= int(second.headers["Retry-After"]) <= 60
+    assert _review_then_confirm(_captures()).status_code == 201
+
+
+def test_write_limit_does_not_block_roster_or_template_status(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(app.state, "enrollment_requests_per_minute", 1)
+    files = _captures()
+    token = _review(files).json()["review_token"]
+    assert _confirm(token, files).status_code == 429
+    for _ in range(12):
+        assert (
+            _request(
+                "GET", f"/api/v1/enrollments/class-status?class_id={CLASS_ID}"
+            ).status_code
+            == 200
+        )
+        assert _request("GET", "/api/v1/face-templates").status_code == 200
+    _assert_nothing_persisted(enrollment_runtime[0])
 
 
 def test_active_template_keys_can_be_rotated_in_batches(
@@ -1118,3 +1140,71 @@ def test_additional_rejects_foreign_face_and_mode_switch(
     assert result.json()["error"]["code"] == "additional_identity_mismatch"
     with factory() as session:
         assert len(session.scalars(select(FaceTemplate)).all()) == 4
+
+
+@pytest.mark.parametrize(
+    "enrollment_db_url", [False, True], ids=["sqlite", "postgresql"], indirect=True
+)
+def test_second_camera_only_keeps_reviewed_matches_and_rechecks_outliers(
+    enrollment_runtime: tuple[sessionmaker[Session], SyntheticEnrollmentProcessor],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, processor = enrollment_runtime
+    files = _captures(4)
+    assert _review_then_confirm(files).status_code == 201
+    process = processor.process
+    outliers = {1}
+
+    def camera(image_bytes: bytes, *, model_version: str) -> EnrollmentFrameResult:
+        frame = process(image_bytes, model_version=model_version)
+        if image_bytes[0] in outliers:
+            return replace(frame, embedding=(0.0, 1.0, 0.0))
+        return frame
+
+    monkeypatch.setattr(processor, "process", camera)
+    data = {"student_id": str(TARGET_STUDENT_ID), "additional": "true"}
+    preview = _request("POST", CAPTURE_PATH + "/review", data=data, files=files)
+    assert preview.status_code == 200
+    body = preview.json()
+    assert (
+        body["accepted_frames"],
+        body["rejected_frames"],
+        body["template_count"],
+    ) == (3, 1, 3)
+    assert body["frame_issues"][0]["field"] == "Foto 2"
+    assert body["frame_issues"][0]["code"] == "reference_unmatched"
+    data.update(confirmed="true", review_token=body["review_token"])
+
+    def confirm() -> httpx.Response:
+        return _request("POST", CAPTURE_PATH + "/confirm", data=data, files=files)
+
+    outliers = {0}
+    assert confirm().json()["error"]["code"] == "enrollment_review_changed"
+    outliers = {0, 1}
+    assert confirm().json()["error"]["code"] == "additional_identity_mismatch"
+    outliers = {1}
+    with monkeypatch.context() as conflict:
+
+        def detect_conflict(
+            *args: object,
+            new_embeddings: tuple[tuple[float, ...], ...],
+            **kwargs: object,
+        ) -> int:
+            return int((0.0, 1.0, 0.0) in new_embeddings)
+
+        conflict.setattr(
+            enrollment_templates, "_count_duplicate_lookalikes", detect_conflict
+        )
+        assert confirm().json()["error"]["code"] == "additional_conflict"
+    result = confirm()
+    assert result.status_code == 201
+    assert confirm().json() == result.json()
+    with factory() as db:
+        rows = db.scalars(select(FaceTemplate)).all()
+        assert len(rows) == 7
+        batch_id = UUID(result.json()["enrollment_batch_id"])
+        assert sorted(
+            round(float(str(row.quality_metadata["score"])), 1)
+            for row in rows
+            if row.enrollment_batch_id == batch_id
+        ) == [0.7, 0.9, 1.0]

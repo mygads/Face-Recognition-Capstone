@@ -98,6 +98,7 @@ export class ApiError extends Error {
     readonly code: string,
     message: string,
     readonly details?: ErrorDetail[] | null,
+    readonly retryAfterSeconds?: number,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -193,20 +194,23 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function toApiError(status: number, payload: unknown): ApiError {
+function toApiError(status: number, payload: unknown, headers?: Headers): ApiError {
   const candidate = isRecord(payload) && isRecord(payload.error) ? payload.error : null
   const details = candidate?.details
+  const wait = status === 429 ? Number(headers?.get('Retry-After')) : 0
 
   return new ApiError(
     status,
     typeof candidate?.code === 'string' ? candidate.code : 'request_failed',
     typeof candidate?.message === 'string' ? candidate.message : 'Permintaan tidak dapat diproses.',
     Array.isArray(details) ? (details as ErrorEnvelope['error']['details']) : undefined,
+    Number.isSafeInteger(wait) && wait > 0 ? wait : undefined,
   )
 }
 
 function unwrap<T>(result: ApiResult<T>): T {
-  if (!result.response.ok) throw toApiError(result.response.status, result.error)
+  if (!result.response.ok)
+    throw toApiError(result.response.status, result.error, result.response.headers)
   if (result.data === undefined) {
     throw new ApiError(result.response.status, 'empty_response', 'Respons server kosong.')
   }
@@ -1616,6 +1620,7 @@ export async function browserCaptureRequest<T>(
   body?: ArrayBuffer | ReadableStream<Uint8Array> | Record<string, unknown>,
   signal?: AbortSignal,
   kioskGrant?: string,
+  onResponseHeaders?: (headers: Headers) => void,
 ): Promise<T> {
   const headers = new Headers()
   const token = kioskGrant ?? authHandlers.getAccessToken()
@@ -1652,7 +1657,8 @@ export async function browserCaptureRequest<T>(
   if (response.status === 401 && !kioskGrant) authHandlers.onUnauthorized()
   if (response.status === 204) return undefined as T
   const payload: unknown = await response.json().catch(() => null)
-  if (!response.ok) throw toApiError(response.status, payload)
+  if (!response.ok) throw toApiError(response.status, payload, response.headers)
   if (!payload) throw new ApiError(502, 'invalid_response', 'Respons server tidak dapat dibaca.')
+  onResponseHeaders?.(response.headers)
   return payload as T
 }

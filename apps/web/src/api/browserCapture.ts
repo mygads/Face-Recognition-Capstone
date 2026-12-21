@@ -66,10 +66,19 @@ export const getCaptureReceipt = (
 
 export type IdentityPreviewReceipt = components['schemas']['BrowserIdentityPreviewResponse']
 
-export const verifyPreviewIdentity = (bytes: ArrayBuffer, signal?: AbortSignal) =>
+export const verifyPreviewIdentity = (
+  bytes: ArrayBuffer,
+  signal?: AbortSignal,
+  onInterval?: (seconds: number) => void,
+) =>
   browserCaptureRequest<IdentityPreviewReceipt>(
     'identity-preview?supervised=true',
     'POST',
     bytes,
     signal,
+    undefined,
+    (headers) => {
+      const seconds = Number(headers.get('X-Preview-Interval'))
+      if (Number.isSafeInteger(seconds) && seconds > 0) onInterval?.(seconds)
+    },
   )
